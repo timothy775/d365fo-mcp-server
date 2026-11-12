@@ -35,7 +35,17 @@ import {
   AX_TABLE_ELEMENT_ORDER,
   AX_TABLE_NON_EXISTENT_PROPERTIES,
   upsertAxTableProperty,
+  upsertAxTableSubscriberAccessLevel,
 } from '../../utils/axTablePropertyOrder.js';
+import {
+  DEFAULT_SUBSCRIBER_ACCESS_LEVEL,
+  describeSubscriberAccessLevel,
+  parseSubscriberAccessLevel,
+  readSubscriberAccessLevel,
+  sameSubscriberAccessLevel,
+} from '../../utils/subscriberAccessLevel.js';
+import { expectedTableBpDefaults, tableBpInputsFromXml } from '../../utils/bpCreateDefaults.js';
+import { applyTableBpDefaults, type TableBpDefaultsOptions } from './tableBpDefaults.js';
 
 /** Keys of `properties` that are handled by their own bridge parameter, not as elements. */
 const STRUCTURAL_TABLE_KEYS = new Set(
@@ -64,8 +74,10 @@ const AX_TABLE_ENUM_VALUES: Record<string, readonly string[]> = {
   TableGroup: [
     'Miscellaneous', 'Parameter', 'Group', 'Main', 'Transaction',
     'WorksheetHeader', 'WorksheetLine', 'TransactionHeader', 'TransactionLine',
-    'Reference', 'Framework',
+    'Reference', 'Framework', 'Staging',
   ],
+  // The three values shipped metadata uses. xppbp names each one as an expected value.
+  OperationalDomain: ['Company', 'Shared', 'Local'],
   CacheLookup: ['None', 'NotInTTS', 'Found', 'FoundAndEmpty', 'EntireTable'],
   TableType: ['Regular', 'RegularTable', 'InMemory', 'TempDB'],
   ValidTimeStateFieldType: ['None', 'Date', 'UtcDateTime'],
@@ -82,10 +94,31 @@ const NO_YES_PROPERTIES = new Set(['SaveDataPerCompany', 'SupportInheritance', '
  * Values the AxTable serializer omits because they ARE the default. Requesting one
  * of these and getting no element back is not a dropped parameter — writing it would
  * add an element no shipped table has.
+ *
+ * Every entry is measured against the 6,995 AxTable files in
+ * PackagesLocalDirectory: the omitted default is the member that NEVER appears
+ * while its siblings do. Seven of the eight checked out. `CacheLookup` did not,
+ * and it cost two defects in opposite directions — a redundant element written on
+ * every "None" and a silently ignored "NotInTTS":
+ *
+ *   • reflection over Microsoft.Dynamics.AX.Metadata.Core.dll:
+ *     RecordCacheLevel.None = 0 — the .NET type default, which the serializer omits;
+ *   • the census agrees: of 1,444 shipped `<CacheLookup>` elements, ZERO say None
+ *     (Found 758 · NotInTTS 301 · FoundAndEmpty 209 · EntireTable 176), and 95 of
+ *     the 231 shipped Transaction tables carry no element at all — which IS None.
+ *
+ * So `<CacheLookup>None</CacheLookup>` was an element the platform never writes:
+ * the create patched it in, every later metadata round trip normalised it away
+ * again, and the 2026-08-31 capture run read that as "a bridge modify destroys
+ * properties this server wrote". Meanwhile a caller asking for NotInTTS — a real,
+ * non-default value — was told it had been honoured and got None.
+ *
+ * `TableType: Regular` appears twice in 6,995 files, which is hand-authored noise
+ * rather than a counter-example; the alias `RegularTable` never appears.
  */
 const AX_TABLE_OMITTED_DEFAULTS: Record<string, readonly string[]> = {
   TableGroup: ['Miscellaneous'],
-  CacheLookup: ['NotInTTS'],
+  CacheLookup: ['None'],
   TableType: ['Regular', 'RegularTable'],
   ValidTimeStateFieldType: ['None'],
   SaveDataPerCompany: ['Yes'],
@@ -93,6 +126,9 @@ const AX_TABLE_OMITTED_DEFAULTS: Record<string, readonly string[]> = {
   SystemTable: ['No'],
   Visible: ['Yes'],
 };
+
+/** The omitted-default table, for guards that must not "restore" an absent default. */
+export const AX_TABLE_SERIALIZER_DEFAULTS: Record<string, readonly string[]> = AX_TABLE_OMITTED_DEFAULTS;
 
 /**
  * Structural collections that travel as their own bridge parameter, and the AxTable
@@ -146,6 +182,8 @@ export interface TableCreateReconcileResult {
   unhonoured: UnhonouredCreateProperty[];
   /** Structural collections (indexes/relations/field groups) missing from the written XML. */
   droppedCollections: DroppedCollection[];
+  /** Best-practice defaults this reconcile wrote (bpCreateDefaults.ts, tableBpDefaults.ts). */
+  bpDefaults: string[];
 }
 
 /** Contents of `<Container>…</Container>`, or '' when the element is empty or absent. */
@@ -228,14 +266,33 @@ function elementPresent(xml: string, element: string): boolean {
 export function reconcileTableCreateProperties(
   xml: string,
   properties: Record<string, unknown> | undefined,
+  bpOptions: TableBpDefaultsOptions = {},
 ): TableCreateReconcileResult {
-  const result: TableCreateReconcileResult = { xml, patched: [], unhonoured: [], droppedCollections: [] };
-  if (!properties || !/<AxTable[\s>]/.test(xml)) return result;
+  const result: TableCreateReconcileResult = { xml, patched: [], unhonoured: [], droppedCollections: [], bpDefaults: [] };
+  if (!/<AxTable[\s>]/.test(xml)) return result;
 
+  if (properties) reconcileScalarProperties(result, xml, properties);
+
+  // After the caller's scalars, because TableType, TableGroup and SaveDataPerCompany decide the defaults.
+  reconcileSubscriberAccessLevel(result, properties);
+  reconcileOperationalDomain(result, properties);
+
+  const structural = applyTableBpDefaults(result.xml, bpOptions);
+  result.xml = structural.xml;
+  result.bpDefaults.push(...structural.notes);
+  return result;
+}
+
+function reconcileScalarProperties(
+  result: TableCreateReconcileResult,
+  xml: string,
+  properties: Record<string, unknown>,
+): void {
   result.droppedCollections = findDroppedTableCollections(xml, properties);
 
   for (const [key, rawValue] of Object.entries(properties)) {
     if (rawValue === undefined || rawValue === null) continue;
+    if (key.toLowerCase() === 'subscriberaccesslevel') continue; // reconciled above
     if (!['string', 'number', 'boolean'].includes(typeof rawValue)) continue;
     if (STRUCTURAL_TABLE_KEYS.has(key.toLowerCase())) continue;
     if (String(rawValue).length === 0) continue;
@@ -295,8 +352,85 @@ export function reconcileTableCreateProperties(
       });
     }
   }
+}
 
-  return result;
+/**
+ * OperationalDomain on a new table. The scalar reconcile writes the caller's
+ * value. Without one, an absent element gets what xppbp expects
+ * (bpCreateDefaults.ts). No writer sets it on its own: the bridge's
+ * SetAxTableProperty() has no case for it.
+ */
+function reconcileOperationalDomain(
+  result: TableCreateReconcileResult,
+  properties: Record<string, unknown> | undefined,
+): void {
+  if (properties && Object.keys(properties).some(k => k.toLowerCase() === 'operationaldomain')) return;
+  if (/^[ \t]*<OperationalDomain>/m.test(result.xml.slice(0, propertyBlockEnd(result.xml)))) return;
+  const expected = expectedTableBpDefaults(tableBpInputsFromXml(result.xml));
+  const patched = upsertAxTableProperty(result.xml, 'OperationalDomain', expected.operationalDomain);
+  if (patched) {
+    result.xml = patched;
+    result.bpDefaults.push(`OperationalDomain=${expected.operationalDomain} (xppbp expects it because ${expected.reason})`);
+  }
+}
+
+/** Where an AxTable's property block ends: the first collection element. */
+function propertyBlockEnd(xml: string): number {
+  const m = /^[ \t]*<(DeleteActions|FieldGroups|Fields|FullTextIndexes|Indexes|Mappings|Relations|StateMachines)[\s/>]/m.exec(xml);
+  return m ? m.index : xml.length;
+}
+
+/**
+ * SubscriberAccessLevel on a new table (issue #1073). The bridge's create writes
+ * Read=Allow (Visual Studio's default) or none, so this is where the final value
+ * lands for every writer: the caller's value when one was passed, otherwise what
+ * xppbp expects (bpCreateDefaults.ts): No Access on a TempDB, InMemory or Staging
+ * table, Read=Allow on any other. A default is listed with the BP defaults.
+ */
+function reconcileSubscriberAccessLevel(
+  result: TableCreateReconcileResult,
+  properties: Record<string, unknown> | undefined,
+): void {
+  const key = properties && Object.keys(properties).find(k => k.toLowerCase() === 'subscriberaccesslevel');
+  const raw = key ? properties![key] : undefined;
+  const current = readSubscriberAccessLevel(result.xml);
+
+  if (raw === undefined || raw === null) {
+    // A writer's Visual Studio default (Read=Allow) is replaced when xppbp expects
+    // something else. Any other value already in the document was chosen and is kept.
+    const expected = expectedTableBpDefaults(tableBpInputsFromXml(result.xml));
+    const isVsDefault = sameSubscriberAccessLevel(current, DEFAULT_SUBSCRIBER_ACCESS_LEVEL);
+    if (Object.keys(current).length > 0 && !isVsDefault) return;
+    if (sameSubscriberAccessLevel(current, expected.subscriberAccessLevel)) return;
+    const patched = upsertAxTableSubscriberAccessLevel(result.xml, expected.subscriberAccessLevel);
+    if (patched) {
+      result.xml = patched;
+      result.bpDefaults.push(
+        `SubscriberAccessLevel=${describeSubscriberAccessLevel(expected.subscriberAccessLevel)} ` +
+        `(xppbp expects it because ${expected.reason})`,
+      );
+    }
+    return;
+  }
+
+  const shown = typeof raw === 'string' ? raw : JSON.stringify(raw);
+  const parsed = parseSubscriberAccessLevel(raw);
+  if (!parsed.ok) {
+    result.unhonoured.push({ name: key!, value: shown, detail: parsed.error });
+    return;
+  }
+  if (sameSubscriberAccessLevel(current, parsed.level)) return;
+  const patched = upsertAxTableSubscriberAccessLevel(result.xml, parsed.level);
+  if (patched) {
+    result.xml = patched;
+    result.patched.push({ name: key!, element: 'SubscriberAccessLevel', value: describeSubscriberAccessLevel(parsed.level) });
+  } else {
+    result.unhonoured.push({
+      name: key!,
+      value: shown,
+      detail: 'The AxTable property block has no element to place <SubscriberAccessLevel> before, so it was NOT written.',
+    });
+  }
 }
 
 /**
@@ -320,10 +454,15 @@ export function renderTableCreateHonestyReport(result: TableCreateReconcileResul
   if (result.patched.length > 0) {
     parts.push(
       `\n🔧 Written after the create (the metadata writer dropped ${result.patched.length === 1 ? 'it' : 'them'}): ` +
-        result.patched.map(p => `<${p.element}>${p.value}</${p.element}>`).join(', ') +
+        result.patched
+          .map(p => (p.element === 'SubscriberAccessLevel' ? `<SubscriberAccessLevel> (${p.value})` : `<${p.element}>${p.value}</${p.element}>`))
+          .join(', ') +
         `\n   The C# bridge's SetAxTableProperty() does not know ${result.patched.map(p => p.element).join('/')}; ` +
         `the value was written into the AxTable XML in canonical element order instead.`,
     );
+  }
+  if (result.bpDefaults.length > 0) {
+    parts.push(`\n📋 BP defaults written after the create:\n${result.bpDefaults.map(n => `   • ${n}`).join('\n')}`);
   }
   if (result.unhonoured.length > 0) {
     parts.push(

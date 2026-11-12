@@ -71,13 +71,13 @@ Set in the `env` block. The legacy `"context": {...}` block is **deprecated** �
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `MCP_SERVER_MODE` | `full` | `full` (20 tools) / `read-only` (Azure) / `write-only` (hybrid companion) |
-| `MCP_TOOL_PROFILE` | `full` | `full` (all 20) / `core` (15-tool create-and-build loop) — shrinks the catalogue when the workspace already runs other MCP servers |
+| `MCP_SERVER_MODE` | `full` | `full` (22 tools) / `read-only` (Azure) / `write-only` (hybrid companion) |
+| `MCP_TOOL_PROFILE` | `full` | `full` (all 22) / `core` (17-tool create-and-build loop) — shrinks the catalogue when the workspace already runs other MCP servers. `axdb_sql` and `trace_d365fo` are published in either only once configured |
 | `MCP_EXTRA_TOOLS` | — | comma-separated tool names added back on top of `core` (e.g. `security_info,run_systest_class`) |
 | `DB_PATH` / `LABELS_DB_PATH` | repo `data/` | absolute paths to the SQLite databases — **required in stdio mode** |
 | `GROUNDING_ENFORCE` | off | fail-closed grounding gate for write tools — opt in |
 | `GROUNDING_SECRET` | — | shared secret → HMAC-signed portable grounding tokens; required for enforcement in hybrid / scaled-out deployments |
-| `FORM_PATTERN_ENFORCE` | on | block form writes on structural pattern violations (FP001–FP010) |
+| `FORM_PATTERN_ENFORCE` | on | block form writes on violations the compiler rejects (FP001–FP005, FP007, FP011) |
 | `DEBUG_LOGGING` | off | verbose JSON-RPC trace (`[VS→MCP]` / `[MCP→VS]`) on stderr |
 | `LOG_FILE` | — | tee all stderr (incl. trace) to a file, append mode, session banner per start |
 | `MCP_TOOL_TIMEOUT_MS` | 120000 | catch-all per-request timeout |
@@ -101,7 +101,7 @@ Get-Content "C:\Temp\d365fo-bridge.log" -Encoding UTF8 -Wait -Tail 50
 
 **Write target (traditional):** tool argument `packagePath` → `D365FO_PACKAGE_PATH` → derived from `D365FO_WORKSPACE_PATH` → drive scan for `<drive>:\AosService\PackagesLocalDirectory`
 
-The drive scan walks C: to Z: and keeps every volume that has an `AosService\PackagesLocalDirectory`, preferring one that looks populated over an empty stub. That is what makes the server work unconfigured on any VM image — K: on cloud-hosted environments, C: on the downloadable VHD, J: on newer images — without a hardcoded drive letter anywhere. `d365fo-mcp doctor` prints what it found.
+The drive scan walks C: to Z: and keeps every volume that has an `AosService\PackagesLocalDirectory`, preferring one that looks populated over an empty stub. That is what makes the server work unconfigured on any VM image — K: on cloud-hosted environments, C: on the downloadable VHD, J: on newer images — without a hardcoded drive letter anywhere. The scan is bounded: C:, K:, J: and I: are probed first and always, the other letters only inside a 2 s budget, because one stat on a disconnected mapped network drive stalls for the SMB timeout and the scan runs on the first tool call of a session. `D365FO_SCAN_DRIVES` (e.g. `C,K`) pins the probed letters on a machine where that happens. `d365fo-mcp doctor` prints what it found, what it skipped, and which probe was slow.
 
 **Write target (UDE):** explicit env paths → XPP config auto-detection (`%LOCALAPPDATA%\Microsoft\Dynamics365\XPPConfig\`, selected by `XPP_CONFIG_NAME` or newest) → `D365FO_PACKAGE_PATH` fallback (the legacy `PACKAGES_PATH` spelling still works)
 
@@ -118,9 +118,13 @@ Two servers, one merged tool list — Copilot/Claude routes calls automatically:
 | Instance | Host | Mode | Exposes |
 |----------|------|------|---------|
 | `d365fo-azure` | App Service | `read-only` | search & analysis tools |
-| `d365fo-local` | Windows VM (stdio) | `write-only` | write tools + bridge-backed reads + `get_workspace_info`/`verify_d365fo_project` |
+| `d365fo-local` | Windows VM (stdio) | `write-only` | write tools + bridge-backed reads + `get_workspace_info`/`verify_d365fo_project` + `find_references` from `DYNAMICSXREFDB` |
 
 The write-only companion skips database download entirely — it starts in under a second and needs no Blob.
+
+Both instances publish `find_references`. The companion's answers come from the developer's cross-reference database through the C# bridge (on a traditional VM set `D365FO_XREF_DB_NAME=DYNAMICSXREFDB` in its `env` block; UDE reads it from the XPP config), current as of the last Visual Studio build with cross-references. The App Service's answers come from its index, by name. To use only one, hide the other in the client: in the VS Code / Visual Studio tool picker uncheck it under that server, in Claude Code add `mcp__<server>__find_references` to `permissions.deny`.
+
+Extension name formats ([CUSTOM_EXTENSIONS.md § Extension name formats](CUSTOM_EXTENSIONS.md#extension-name-formats)) name extensions on **both** instances: the companion writes them (`d365fo_file`), the App Service names them in `generate_object` and checks them in `validate_object_naming` / `prepare`. Give both the same `EXTENSION_*_NAME_FORMAT*` values. The name never depends on the index (the companion has none), so the same environment gives the same name on both. For several customers on one machine, add one companion entry per customer (`d365fo-local-<customer>`), each with its own values.
 
 Startup logs confirm the filtering:
 

@@ -6,8 +6,8 @@
  * A label written through `labels(action="create")` lands as a line in
  * `<model>\AxLabelFile\LabelResources\<lang>\<file>.<lang>.label.txt`. Nothing
  * reads that text file at compile time: the compiler and the best-practice
- * checker resolve `@Model:Id` against the compiled resource assembly at
- * `<model>\Resources\<model>.dll`, which only labelc.exe produces.
+ * checker resolve `@LabelFile:Id` against the compiled resource assembly at
+ * `<model>\Resources\<LabelFile>.dll`, which only labelc.exe produces.
  *
  * This server never ran labelc, so on a model whose labels had only ever been
  * created through the MCP tools the `Resources` folder did not exist at all —
@@ -46,9 +46,14 @@ export interface CompileLabelsResult {
 // Toolchain discovery
 //
 // labelc shells out to csc.exe, al.exe and resgen.exe and finds them on PATH
-// when not told otherwise — which is what VS relies on. The MCP server does not
-// control the PATH it inherits, so pass explicit directories when they can be
-// located and fall back to VS's behaviour when they cannot.
+// — which is what VS relies on. The MCP server does not control the PATH it
+// inherits, so the directories are located here and put first on labelc's own
+// PATH, falling back to the inherited PATH when they cannot be found.
+//
+// They are NOT passed as -CompilerPath / -SdkToolsPath. labelc 7.0.8199.32
+// lists both in its usage text but does not parse them: given either, with or
+// without spaces in the value, it prints the usage text and compiles nothing.
+// PATH is the lookup every labelc version falls back to.
 // ---------------------------------------------------------------------------
 
 const CSC_DIRS = [
@@ -130,9 +135,12 @@ export async function findLabelFileDirs(packageDir: string): Promise<string[]> {
   return hits;
 }
 
-/** Newest mtime anywhere under `dirs`, or 0 when they hold nothing readable. */
-async function newestMtime(dirs: string[]): Promise<number> {
-  let newest = 0;
+/**
+ * Newest source mtime per label file ID under `dirs`: its
+ * `<id>.<lang>.label.txt` files and its `<id>_<lang>.xml` descriptors.
+ */
+async function newestSourcePerLabelFile(dirs: string[]): Promise<Map<string, number>> {
+  const newest = new Map<string, number>();
   const stack = [...dirs];
   while (stack.length > 0) {
     const dir = stack.pop()!;
@@ -148,9 +156,11 @@ async function newestMtime(dirs: string[]): Promise<number> {
         stack.push(full);
         continue;
       }
+      const id = /^(.+)\.[^.]+\.label\.txt$/i.exec(entry.name)?.[1] ?? /^(.+)_[^_]+\.xml$/i.exec(entry.name)?.[1];
+      if (!id) continue;
       try {
         const { mtimeMs } = await stat(full);
-        if (mtimeMs > newest) newest = mtimeMs;
+        if (mtimeMs > (newest.get(id) ?? 0)) newest.set(id, mtimeMs);
       } catch { /* vanished mid-scan */ }
     }
   }
@@ -168,36 +178,61 @@ async function newestMtime(dirs: string[]): Promise<number> {
 export async function labelAssembliesAreStale(
   labelDirs: string[],
   resourcesDir: string,
-  moduleName: string,
 ): Promise<boolean> {
-  let builtAt: number;
-  try {
-    builtAt = (await stat(path.join(resourcesDir, `${moduleName}.dll`))).mtimeMs;
-  } catch {
-    return true; // never compiled
+  // labelc emits one assembly per LABEL FILE — Resources\<LabelFileId>.dll —
+  // not one per module. Looking for Resources\<module>.dll found nothing on any
+  // model whose label file is named differently (VLTBase / VLTLabel on the VM),
+  // so labelc ran on every build and rewrote Resources. Each assembly is held
+  // to its OWN sources: on that model the other nine label files' assemblies
+  // are older than VLTLabel's latest edit, and measured against the model's
+  // newest source they would keep it stale forever.
+  const sources = await newestSourcePerLabelFile(labelDirs);
+  // An AxLabelFile folder with no label sources (its last label file deleted,
+  // or a model scaffolded with the empty folder) has nothing to compile:
+  // answering "stale" ran labelc on every build for no output.
+  if (sources.size === 0) return false;
+  for (const [id, newestSource] of sources) {
+    try {
+      if (newestSource > (await stat(path.join(resourcesDir, `${id}.dll`))).mtimeMs) return true;
+    } catch {
+      return true; // this label file was never compiled
+    }
   }
-  return (await newestMtime(labelDirs)) > builtAt;
+  return false;
 }
 
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
 
-/** Arguments VS passes, plus explicit toolchain directories when we found them. */
+/** The arguments VS passes. */
 export function labelcArgs(
   customPackagesPath: string,
   modelName: string,
   resourcesDir: string,
-  cscDir: string | null,
-  sdkToolsDir: string | null,
 ): string[] {
   return [
     `-Metadata=${customPackagesPath}`,
     `-Output=${resourcesDir}`,
     `-ModelModule=${modelName}`,
-    ...(cscDir ? [`-CompilerPath=${cscDir}`] : []),
-    ...(sdkToolsDir ? [`-SdkToolsPath=${sdkToolsDir}`] : []),
   ];
+}
+
+/** `env` with the located toolchain directories first on its PATH. */
+export function labelcEnv(
+  env: NodeJS.ProcessEnv,
+  cscDir: string | null,
+  sdkToolsDir: string | null,
+): NodeJS.ProcessEnv {
+  const toolDirs = [cscDir, sdkToolsDir].filter((d): d is string => !!d);
+  if (toolDirs.length === 0) return env;
+  // Windows env names are case-insensitive, but a copied env object is not:
+  // reuse whatever spelling the inherited PATH has, so it is not duplicated.
+  const pathKey = Object.keys(env).find(k => k.toUpperCase() === 'PATH') ?? 'PATH';
+  const inherited = env[pathKey];
+  // ';' rather than path.delimiter: labelc only runs on Windows, and the
+  // result must not depend on the host the tests run on.
+  return { ...env, [pathKey]: [...toolDirs, ...(inherited ? [inherited] : [])].join(';') };
 }
 
 /** The lines worth keeping out of labelc's verbose progress report. */
@@ -232,7 +267,7 @@ export async function compileModelLabels(
     return { skipped: true, success: true, message: `${modelName} has no label files` };
   }
 
-  if (!force && !(await labelAssembliesAreStale(labelDirs, resourcesDir, modelName))) {
+  if (!force && !(await labelAssembliesAreStale(labelDirs, resourcesDir))) {
     return { skipped: true, success: true, message: 'label assemblies are up to date' };
   }
 
@@ -247,24 +282,26 @@ export async function compileModelLabels(
     };
   }
 
-  const args = labelcArgs(
-    customPackagesPath,
-    modelName,
-    resourcesDir,
-    await findCscDir(),
-    await findSdkToolsDir(),
-  );
+  const args = labelcArgs(customPackagesPath, modelName, resourcesDir);
 
   try {
     const { stdout, stderr } = await execFileAsync(labelcExe, args, {
       timeout: LABELC_TIMEOUT_MS,
       windowsHide: true,
+      env: labelcEnv(process.env, await findCscDir(), await findSdkToolsDir()),
     });
     const output = [stdout, stderr].filter(Boolean).join('\n');
     // labelc can report a non-zero compilation result while exiting 0, so the
     // trailing status line is authoritative rather than the process exit code.
     const reported = /Completed label compilation in .* with exit code (\d+)/i.exec(output);
-    if (reported && reported[1] !== '0') {
+    // No status line means labelc compiled nothing — given arguments it does not
+    // parse, it prints its usage text and exits 0. Reporting that as success is
+    // how unrebuilt label assemblies went unnoticed behind a green build.
+    if (!reported) {
+      const excerpt = output.replace(/\s+/g, ' ').trim().slice(0, 300) || 'no output';
+      return { skipped: false, success: false, message: `labelc.exe did not report a compilation result: ${excerpt}` };
+    }
+    if (reported[1] !== '0') {
       return { skipped: false, success: false, message: `labelc.exe reported exit code ${reported[1]}: ${summarise(output)}` };
     }
     return { skipped: false, success: true, message: summarise(output) };

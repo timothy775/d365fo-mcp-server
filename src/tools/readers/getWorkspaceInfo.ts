@@ -12,13 +12,19 @@
 import type { CallToolRequest } from '@modelcontextprotocol/sdk/types.js';
 import type { XppServerContext } from '../../types/context.js';
 import * as nodePath from 'path';
+import { readFile } from 'fs/promises';
 import { getConfigManager } from '../../utils/configManager.js';
 import { getStdioSessionInfo } from '../../utils/stdioSessionInfo.js';
 import { checkIndexStaleness } from '../../utils/indexStaleness.js';
 import {
-  isCustomModel, getObjectSuffix, getExtensionNamingStyle, deriveExtensionInfix,
+  isCustomModel, getObjectSuffix, getExtensionNamingStyle, getExtensionClassNamingStyle, deriveExtensionInfix,
+  unrecognisedNamingStyleSettings, isNoPrefixMode, isAsGivenNamingMode,
 } from '../../utils/modelClassifier.js';
 import { normalizeModelToken } from '../../utils/modelToken.js';
+import {
+  classFormatFor, classFormatsActive, describeExtensionNameFormats, elementFormatActive, extensionNameFormatProblems,
+  formatClassExtensionName, formatElementExtensionName,
+} from '../../utils/extensionNameFormat.js';
 import { buildPrefixDiagnostics, modelWritesLandIn } from '../analysis/prefixDiagnostics.js';
 import {
   buildContextSnapshot, renderContextSnapshotSection, renderContextSnapshotCompact,
@@ -26,6 +32,10 @@ import {
 import { selectProject, renderSelectionFailure } from '../../workspace/projectSelector.js';
 import { projectDisplayName } from '../../workspace/projectMembership.js';
 import { activeCrossModelAllowance } from '../../utils/crossModelWriteGuard.js';
+import { parseModuleReferences } from '../../metadata/modelDescriptor.js';
+import { findModelDescriptorPath } from '../../utils/objectFileLookup.js';
+import { assertProjectPathAllowed } from '../../utils/pathContainment.js';
+import { describeXrefSource } from '../../xref/xrefSource.js';
 
 export async function getWorkspaceInfoTool(
   request: CallToolRequest,
@@ -69,11 +79,24 @@ export async function getWorkspaceInfoTool(
   }
 
   // projectPath: force-switch to specific .rnrproj
+  let switchWarning: string | null = null;
   if (args.projectPath && !selectionFailure) {
     const forced = await configManager.forceProject(args.projectPath);
     if (!forced) {
       selectionFailure =
         `❌ Could not read model name from: ${args.projectPath}\nMake sure the path points to a valid .rnrproj file.`;
+    } else if (forced.projectPath) {
+      // The switch stands — reads follow it — but a project a tool call activated is
+      // not a solution root, so every create would write its object and then report
+      // "failed to add to project". Said once, here, with the setting that fixes it.
+      const contained = await assertProjectPathAllowed(forced.projectPath).catch(() => null);
+      if (contained && !contained.ok) {
+        switchWarning =
+          `⚠️ Switched to ${forced.projectPath}, but it is outside the configured solution roots: objects ` +
+          `created from now on are still written, but NOT added to this project. ` +
+          `To register them, ask the user to set workspace.solutionsPath (D365FO_SOLUTIONS_PATH) to the folder ` +
+          `that holds it (e.g. ${nodePath.dirname(nodePath.dirname(forced.projectPath))}).`;
+      }
     }
   }
 
@@ -82,6 +105,7 @@ export async function getWorkspaceInfoTool(
     projectPath, projectSource, ambiguousProjects,
     packagePath, packageSource,
     customPackagesPath, customPackagesSource,
+    projectDetectionPending,
   } = await configManager.getWorkspaceInfoDiagnostics();
   const envType = await configManager.getDevEnvironmentType();
   const frameworkDirectory = await configManager.getMicrosoftPackagesPath();
@@ -132,7 +156,11 @@ export async function getWorkspaceInfoTool(
   // to spend another call on diagnostics=true just to learn what to pass.
   const projectDisplay = projectPath ?? (ambiguousProjects.length > 1
     ? `(not selected — ${ambiguousProjects.length} projects build this model; pass projectName to pick one)`
-    : '(not detected)');
+    : projectDetectionPending
+      // Not a problem to fix: the model is configured, so writes are already
+      // targeted; the .rnrproj scan is still running in the background.
+      ? '(still detecting — writes do not need it; the model is configured)'
+      : '(not detected)');
 
   const lines: string[] = diagnostics
     ? [
@@ -155,6 +183,49 @@ export async function getWorkspaceInfoTool(
         `Project     : ${projectDisplay}`,
         `Env         : ${envType}`,
       ];
+
+  // What the model may SEE. Diagnostics-only on purpose: this block is paid for
+  // on a cold context (see the note above the default output), and the agent
+  // needs it at the moment it reaches for a type from another model, not at
+  // session start. It is the read side of
+  // d365fo_file(objectType="model-descriptor", operation="add/remove-module-reference"),
+  // and the same parser both of those and build_d365fo_project use — so what is
+  // printed here is exactly what xppc will resolve against.
+  if (diagnostics && modelName) {
+    // The writer's own lookup, so this reads the file add/remove-module-reference
+    // write: it also finds a model inside a differently-named package and tries
+    // every configured root, where a <root>/<Model>/Descriptor probe would call
+    // an ISV model's references UNKNOWN right after a successful add.
+    const descriptorRoot = effectiveWritePath ?? packagePath ?? null;
+    const found = await findModelDescriptorPath(modelName, descriptorRoot ?? undefined).catch(() => null);
+    let refs: string[] | null = null;
+    if (found) {
+      try {
+        refs = parseModuleReferences(await readFile(found.filePath, 'utf-8'));
+      } catch { /* unreadable — UNKNOWN, reported below */ }
+    }
+    lines.push(
+      `## Module References (${modelName})`,
+      ``,
+      ...(found && refs !== null ? [`Descriptor: ${found.filePath}`] : []),
+      // null is UNKNOWN, never "references nothing" — the distinction the reader
+      // is documented to preserve, and the difference between "add a reference"
+      // and "this server is looking in the wrong place".
+      refs === null
+        ? `⚠️  No readable descriptor for ${modelName} under ${descriptorRoot ?? 'the configured packages roots'} — ` +
+          `the reference set is UNKNOWN, not empty.`
+        : refs.length === 0
+          ? `(none) — this model can see only its own package. Any type from another model is a ` +
+            `compile error until its module is referenced.`
+          : refs.map(r => `  - ${r}`).join('\n'),
+      ``,
+      `xppc resolves types against these packages and no others, so a missing entry is a ` +
+      `classStr/delegateStr/"type not found" error at COMPILE time, not a code bug. Add one with ` +
+      `d365fo_file(action="modify", objectType="model-descriptor", operation="add-module-reference", ` +
+      `params: { moduleReference: "<Package>" }) — then run a FULL build.`,
+      ``,
+    );
+  }
 
   if (diagnostics) {
     lines.push(
@@ -184,23 +255,76 @@ export async function getWorkspaceInfoTool(
   // path embeds — the model name with non-identifier characters removed (#892). The model
   // name itself stays raw everywhere else here: the write path on disk is joined with it.
   const writeModelToken = writeModel ? normalizeModelToken(writeModel) : '';
-  const sampleClassExt = extNamingStyle === 'model-name' && writeModelToken
+  // Classes may follow their own style — the sample has to show the name a write
+  // would actually produce, which is the whole reason the two are asked separately.
+  const extClassNamingStyle = getExtensionClassNamingStyle();
+  const styleClassExt = extClassNamingStyle === 'model-name' && writeModelToken
     ? `CustTable_${writeModelToken}_Extension`
-    : `CustTable${extInfix}_Extension`;
-  const sampleElemExt = extNamingStyle === 'model-name' && writeModelToken
+    : extClassNamingStyle === 'prefix-leading'
+      ? `${extInfix}CustTable_Extension`
+      : `CustTable${extInfix}_Extension`;
+  const styleElemExt = extNamingStyle === 'model-name' && writeModelToken
     ? `CustTable.${writeModelToken}`
     : `CustTable.${extInfix}Extension`;
-  if (diagnostics) {
+  // Configured name formats replace the style's samples for the family they cover.
+  // Class formats depend on the extended object's TYPE, so one sample per type.
+  const classFormatSample = (type: string, base: string) => {
+    const rule = classFormatFor(type);
+    return rule.format !== undefined ? formatClassExtensionName(rule.format, base) : `${base}: asks for the name`;
+  };
+  const classByFormat = classFormatsActive();
+  const elementByFormat = elementFormatActive();
+  const sampleClassExt = classByFormat
+    ? `${classFormatSample('class', 'SalesFormLetter')} (class) · ${classFormatSample('table', 'CustTable')} (table) · ` +
+      `${classFormatSample('form', 'CustTable')} (form)`
+    : styleClassExt;
+  const sampleElemExt = elementByFormat ? formatElementExtensionName('CustTable') : styleElemExt;
+  const formatLines = [
+    ...describeExtensionNameFormats().map(l => `  • ${l}`),
+    ...extensionNameFormatProblems().map(w => `⚠️  ${w}`),
+  ];
+  const formatAdvice = classByFormat
+    ? `  ⚠️  Extension classes: state the TYPE of the extended object — the [ExtensionOf(tableStr|formStr|classStr(…))] ` +
+      `in sourceCode, or properties.baseObjectType — the format is chosen by it, never guessed from the name.`
+    : null;
+  // A misspelled style falls back in silence; say so in both renderings, since the
+  // samples right below are then names under a style nobody configured. Not under
+  // naming.prefixSource=none, which ignores both settings: "treated as prefix" is untrue there.
+  const noPrefix = isNoPrefixMode();
+  const styleTypos = noPrefix ? [] : unrecognisedNamingStyleSettings().map(w => `⚠️  ${w}`);
+  // naming.prefixSource=as-given applies no token, so the samples above (and the
+  // "pass the BASE name" advice) would describe a rename that never happens.
+  const asGivenLine =
+    `names are kept as given (naming.prefixSource=as-given) — pass the FULL name your instruction file ` +
+    `prescribes (e.g. CustTable.<Token>, CustTable_<Token>_Extension); a bare base name is refused, not completed.`;
+  if (isAsGivenNamingMode()) {
+    // Formats still state the convention under as-given: create refuses a name they would change.
+    const asGivenFormats = formatLines.length > 0 ? [`Name formats (a name they would change is refused, not renamed):`, ...formatLines] : [];
+    if (diagnostics) lines.push(`## Extension Naming`, ``, asGivenLine, ...asGivenFormats, ``);
+    else lines.push(`Extensions  : ${asGivenLine}`, ...asGivenFormats);
+  } else if (diagnostics) {
     lines.push(
       `## Extension Naming`,
       ``,
-      `EXTENSION_NAMING_STYLE: ${process.env.EXTENSION_NAMING_STYLE?.trim() || '(not set → "prefix")'}`,
+      ...(formatLines.length > 0 ? [`Name formats (replace the style for what they cover):`, ...formatLines] : []),
+      noPrefix
+        ? `EXTENSION_NAMING_STYLE: model-name (forced by naming.prefixSource=none — there is no prefix to embed)`
+        : `EXTENSION_NAMING_STYLE: ${process.env.EXTENSION_NAMING_STYLE?.trim() || '(not set → "prefix")'}`,
+      noPrefix
+        ? `EXTENSION_CLASS_NAMING_STYLE: model-name (forced by naming.prefixSource=none)`
+        : `EXTENSION_CLASS_NAMING_STYLE: ${process.env.EXTENSION_CLASS_NAMING_STYLE?.trim() || `(not set → inherits "${extNamingStyle}")`}`,
       extNamingStyle === 'model-name'
-        ? `✅ model-name style — extension token is the MODEL NAME (Visual Studio default).`
-        : `ℹ️  prefix style (default) — extension token is the EXTENSION_PREFIX infix.`,
+        ? `✅ model-name style — element extension token is the MODEL NAME (Visual Studio default).`
+        : `ℹ️  prefix style (default) — element extension token is the EXTENSION_PREFIX infix.`,
+      extClassNamingStyle === extNamingStyle
+        ? `   Extension classes follow the same style.`
+        : `✅ Extension classes follow "${extClassNamingStyle}" instead — set separately.`,
+      ...styleTypos,
       `  • Extension class  → ${sampleClassExt}`,
       `  • Element extension → ${sampleElemExt}`,
-      `  ⚠️  Pass the BASE object name (e.g. "CustTable") to d365fo_file(action="create") and let the tool apply the token — any infix you embed will be normalised to the above.`,
+      ...(formatAdvice ? [formatAdvice] : []),
+      `  ⚠️  Pass the BASE object name (e.g. "CustTable") to d365fo_file(action="create") and let the tool apply the token — ` +
+        `a name that already carries it right after its base (CustTable${extClassNamingStyle === 'model-name' ? writeModelToken : extInfix}Credit_Extension) is kept, any other placement is normalised to the above.`,
       ``,
     );
   } else {
@@ -209,6 +333,9 @@ export async function getWorkspaceInfoTool(
     lines.push(
       `Extensions  : ${sampleClassExt} · ${sampleElemExt}  ` +
       `(pass the BASE name to d365fo_file(create) — the tool applies the token)`,
+      ...(formatLines.length > 0 ? [`Formats     :`, ...formatLines] : []),
+      ...(formatAdvice ? [formatAdvice] : []),
+      ...styleTypos,
     );
   }
 
@@ -273,6 +400,19 @@ export async function getWorkspaceInfoTool(
     lines.push(...(diagnostics ? ['', ...staleness.lines] : staleness.compactLines));
   } catch {
     // Freshness reporting is best-effort — never break get_workspace_info
+  }
+
+  // Where find_references gets its cross-references, and for an export how old they
+  // are. The compact output shows it only when an xref SQLite file is configured.
+  try {
+    const xref = describeXrefSource(context);
+    if (diagnostics) {
+      lines.push('', '## Cross-references', '', `Source   : ${xref.line}`, ...xref.detail);
+    } else if (xref.sqlite) {
+      lines.push(`Xref        : ${xref.line}`);
+    }
+  } catch {
+    // Best-effort, like the freshness check.
   }
 
   // Stdio session info — what VS 2022 sent during the MCP handshake. Debugging aid only.
@@ -426,6 +566,11 @@ export async function getWorkspaceInfoTool(
       content: [{ type: 'text', text: `${selectionFailure}\n\n---\n\n${lines.join('\n')}` }],
       isError: true,
     };
+  }
+
+  // First, like a refusal: it qualifies the switch the caller just asked for.
+  if (switchWarning) {
+    return { content: [{ type: 'text', text: `${switchWarning}\n\n---\n\n${lines.join('\n')}` }] };
   }
 
   return { content: [{ type: 'text', text: lines.join('\n') }] };

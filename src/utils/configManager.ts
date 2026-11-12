@@ -6,12 +6,13 @@
 import * as fs from 'fs/promises';
 import { existsSync, realpathSync } from 'fs';
 import * as path from 'path';
+import { findDescriptorPath } from '../metadata/modelDescriptor.js';
 import * as os from 'os';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { autoDetectD365Project, detectD365Project, scanAllD365Projects, extractModelNameFromProject, detectGitBranch, isMicrosoftDemoModel, distinctCustomModels, type D365ProjectInfo } from './workspaceDetector.js';
 import { registerCustomModel, getCustomModels } from './modelClassifier.js';
 import { XppConfigProvider, type XppEnvironmentConfig } from './xppConfigProvider.js';
-import { FALLBACK_PACKAGES_ROOT, findPackagesRoot } from './packagesRoot.js';
+import { FALLBACK_PACKAGES_ROOT, findPackagesRoot, warmPackagesRoots } from './packagesRoot.js';
 import { debugLog } from './logger.js';
 import {
   recordDetectionSuccess, reportUnresolvedDetection, resetWorkspaceDetectionStatus,
@@ -54,6 +55,13 @@ function normalizePath(p: string): string {
   }
 }
 
+/** Two spellings of one project file — case-insensitively on Windows, as its paths are. */
+function sameProjectPath(a: string, b: string): boolean {
+  const x = path.normalize(a);
+  const y = path.normalize(b);
+  return process.platform === 'win32' ? x.toLowerCase() === y.toLowerCase() : x === y;
+}
+
 class ConfigManager {
   private config: McpConfig | null = null;
   private configPath: string;
@@ -90,17 +98,33 @@ class ConfigManager {
   // Promise for the in-progress background autoDetectProject() call, awaited by
   // getWorkspaceInfoDiagnostics() when autoDetectedProject is still null.
   private detectionInProgress: Promise<void> | null = null;
+  /** A .rnrproj scan is running right now (set for the whole of autoDetectProject's work). */
+  private projectScanRunning = false;
   private xppConfigProvider: XppConfigProvider | null = null;
   private xppConfig: XppEnvironmentConfig | null = null;
-  private xppConfigLoaded: boolean = false;
+  // The one load of the XPP config. Every caller awaits this promise, so a call
+  // that arrives while the load is still running waits for it instead of reading
+  // xppConfig while it is still null.
+  private xppConfigLoad: Promise<void> | null = null;
   // Set while a TOOL call (get_workspace_info projectName/projectPath) has moved the
   // active project off the model this workspace itself resolved to. `anchorModel` is
   // that original model and it survives further switches — see getWriteAnchorModel().
   private toolForcedProject: { anchorModel: string; forcedModel: string } | null = null;
+  /** The .rnrproj forceProject() last activated — see getServerDetectedProject(). */
+  private lastForcedProjectPath: string | null = null;
+  /**
+   * The project detection itself found, as forceProject() saw it before switching.
+   * Activating THAT one through a tool call (an agent "confirming" its project) is
+   * not a caller's choice, so it keeps the solution root detection gave it.
+   */
+  private serverDetectedProjectPath: string | null = null;
   // The sources available the last time detection ran, and whether the retry that
   // a change in them buys has been spent — see ensureProjectDetection().
   private lastDetectionFingerprint: string | null = null;
   private detectionRetried = false;
+  // Model conflicts already printed, keyed by (configured, detected, project) —
+  // re-detections of the same workspace must not repeat the same warning.
+  private reportedModelConflicts = new Set<string>();
 
   constructor(configPath?: string) {
     // Default to .mcp.json in current directory or parent directories
@@ -154,7 +178,16 @@ class ConfigManager {
     if (this.autoDetectionAttempted) {
       return; // Only attempt once per workspace
     }
+    this.projectScanRunning = true;
+    try {
+      await this.runProjectDetection(workspacePath, generation);
+    } finally {
+      this.projectScanRunning = false;
+    }
+  }
 
+  /** The body of autoDetectProject; its synchronous start marks the attempt before any await. */
+  private async runProjectDetection(workspacePath?: string, generation?: number): Promise<void> {
     this.autoDetectionAttempted = true;
     this.lastDetectionFingerprint = this.detectionSourceFingerprint(workspacePath);
 
@@ -169,12 +202,12 @@ class ConfigManager {
     if (this.autoDetectionCache.has(cacheKey)) {
       this.autoDetectedProject = this.autoDetectionCache.get(cacheKey) || null;
       if (this.autoDetectedProject) {
-        console.error(`[ConfigManager] ⚡ Using cached auto-detection for: ${cacheKey}`);
+        debugLog(`[ConfigManager] ⚡ Using cached auto-detection for: ${cacheKey}`);
       }
       return;
     }
 
-    console.error('[ConfigManager] Auto-detecting D365FO project from workspace...');
+    debugLog('[ConfigManager] Auto-detecting D365FO project from workspace...');
 
     // Try to detect from provided workspace path or current directory
     let detectedProject = await autoDetectD365Project(workspacePath);
@@ -189,8 +222,18 @@ class ConfigManager {
         this.config?.servers?.context?.packagePath;
 
       if (packagePathHint) {
-        console.error(`[ConfigManager] No .rnrproj in workspace — scanning packagePath: ${packagePathHint}`);
-        const pkgScan = await detectD365Project(packagePathHint, 4);
+        // When the workspace already named the model, its .rnrproj can only be in
+        // that model's package: scan it, not every package. The whole root is
+        // hundreds of packages — 7.5 s on the dev VM, for a project that is not
+        // there when the workspace is the package folder itself. The package is the
+        // one whose descriptor declares the model, not a folder named after it:
+        // the two names differ for an ISV model (#1086).
+        const modelPackage = detectedProject?.modelName
+          ? findDescriptorPath(packagePathHint, detectedProject.modelName)?.packageName
+          : undefined;
+        const scanRoot = modelPackage ? path.join(packagePathHint, modelPackage) : packagePathHint;
+        debugLog(`[ConfigManager] No .rnrproj in workspace — scanning packagePath: ${scanRoot}`);
+        const pkgScan = await detectD365Project(scanRoot, 4);
         if (pkgScan?.projectPath) {
           detectedProject = {
             ...pkgScan,
@@ -199,9 +242,9 @@ class ConfigManager {
             packagePath: packagePathHint,
             detectionSource: 'the configured packagePath',
           };
-          console.error(`[ConfigManager] ✅ Found .rnrproj via packagePath scan: ${pkgScan.projectPath}`);
+          debugLog(`[ConfigManager] ✅ Found .rnrproj via packagePath scan: ${pkgScan.projectPath}`);
         } else {
-          console.error(`[ConfigManager] No .rnrproj found in packagePath either`);
+          debugLog(`[ConfigManager] No .rnrproj found in packagePath either`);
         }
       }
     }
@@ -240,17 +283,7 @@ class ConfigManager {
       // that allDetectedProjects is populated for future matchProjectForWorkspace calls.
     } else if (detectedProject) {
       this.autoDetectedProject = detectedProject;
-      console.error('[ConfigManager] ✅ Auto-detection successful:');
-      console.error(
-        detectedProject.ambiguousProjects
-          ? `   ProjectPath: (not auto-selected — ${detectedProject.ambiguousProjects.length} candidates share this model; pass projectPath explicitly)`
-          : `   ProjectPath: ${detectedProject.projectPath}`
-      );
-      console.error(`   ModelName: ${detectedProject.modelName}`);
-      console.error(`   SolutionPath: ${detectedProject.solutionPath}`);
-      if (detectedProject.detectionSource) {
-        console.error(`   Source: ${detectedProject.detectionSource}`);
-      }
+      this.announceDetectedProject(detectedProject, 'workspace auto-detection');
       // Recorded here rather than at each route's own return: this is the point
       // the result survives the staleness guard and becomes the answer.
       recordDetectionSuccess(
@@ -280,7 +313,7 @@ class ConfigManager {
           this.allDetectedProjects = all;
           const byModel = new Map<string, number>();
           for (const p of all) byModel.set(p.modelName, (byModel.get(p.modelName) ?? 0) + 1);
-          console.error(
+          debugLog(
             `[ConfigManager] Found ${all.length} project(s) across ${byModel.size} model(s) under D365FO_SOLUTIONS_PATH`
           );
         }
@@ -293,8 +326,25 @@ class ConfigManager {
       // a developer creates a new VS project and leaves the default model name unchanged.
       // Prefer the first custom (non-demo) model; only fall back to demo models when that
       // is ALL that was found (unusual, but possible in purely tutorial repos).
-      if (all.length > 0 && !this.autoDetectedProject && !isNowStale) {
-        const primary = all.find(p => !isMicrosoftDemoModel(p.modelName)) ?? all[0];
+      // A model the user configured decides which projects may be picked at all. The
+      // scan used to take the first project in disk order: a projects folder that
+      // also holds one stray project of another model (a mis-set <Model>, a build
+      // project) had that project selected as THE project, its model registered as
+      // custom, and every new object of the configured model registered into it —
+      // which fails that project's build. No project of the configured model under
+      // the root means nothing is picked; the configured name still sets the model.
+      const configuredModel = this.configuredModelName()?.toLowerCase();
+      const candidates = configuredModel
+        ? all.filter(p => p.modelName.toLowerCase() === configuredModel)
+        : all;
+      if (configuredModel && candidates.length === 0 && all.length > 0) {
+        console.error(
+          `[ConfigManager] ⚠️ No project under D365FO_SOLUTIONS_PATH builds the configured model ` +
+          `"${this.configuredModelName()}" — none auto-selected. Pass projectName/projectPath to target one.`
+        );
+      }
+      if (candidates.length > 0 && !this.autoDetectedProject && !isNowStale) {
+        const primary = candidates.find(p => !isMicrosoftDemoModel(p.modelName)) ?? candidates[0];
         if (isMicrosoftDemoModel(primary.modelName)) {
           console.error(
             `[ConfigManager] ⚠️ All detected projects are Microsoft demo models — using "${primary.modelName}" as fallback.`,
@@ -309,7 +359,7 @@ class ConfigManager {
         // model would break detection outright, and get_workspace_info already
         // lists every project with the projectName to switch by.
         const scannedModels = distinctCustomModels(all.map(p => p.modelName));
-        if (scannedModels.length > 1) {
+        if (scannedModels.length > 1 && !configuredModel) {
           const shown = scannedModels.slice(0, 6).join(', ');
           console.error(
             `[ConfigManager] ⚠️ D365FO_SOLUTIONS_PATH holds ${scannedModels.length} custom models ` +
@@ -346,7 +396,7 @@ class ConfigManager {
           );
         } else {
           this.autoDetectedProject = primary;
-          console.error(`[ConfigManager] ✅ Using first found project as primary: ${primary.modelName}`);
+          this.announceDetectedProject(primary, 'the D365FO_SOLUTIONS_PATH scan');
         }
         registerCustomModel(primary.modelName);
         // The project that was deliberately NOT selected is not the one detection
@@ -408,7 +458,7 @@ class ConfigManager {
       this.detectionRetried = true;
       this.autoDetectionAttempted = false;
       this.autoDetectionCache.delete(workspacePath || 'default');
-      console.error('[ConfigManager] Re-running workspace detection — sources have come up since the first pass');
+      debugLog('[ConfigManager] Re-running workspace detection — sources have come up since the first pass');
       await this.autoDetectProject(workspacePath);
     }
 
@@ -423,6 +473,75 @@ class ConfigManager {
         reportUnresolvedDetection();
       }
     }
+  }
+
+  /**
+   * A project was resolved. The routine outcome goes to the debug log; only a
+   * CONFLICT is printed unconditionally.
+   *
+   * VS Code shows every stderr line as [warning], so the four-line
+   * "Auto-detection successful" block read as four warnings on every start —
+   * on every machine, working or not — while the one line that mattered, the
+   * configured model disagreeing with the project the scan picked, was never
+   * printed at all. `get_workspace_info` and `d365fo-mcp doctor` still report
+   * the full resolution with its source; DEBUG_LOGGING=true restores the lines.
+   */
+  private announceDetectedProject(detected: D365ProjectInfo, via: string): void {
+    debugLog(`[ConfigManager] ✅ Project resolved via ${via}:`);
+    debugLog(
+      detected.ambiguousProjects
+        ? `   ProjectPath: (not auto-selected — ${detected.ambiguousProjects.length} candidates share this model; pass projectPath explicitly)`
+        : `   ProjectPath: ${detected.projectPath}`
+    );
+    debugLog(`   ModelName: ${detected.modelName}`);
+    debugLog(`   SolutionPath: ${detected.solutionPath}`);
+    if (detected.detectionSource) debugLog(`   Source: ${detected.detectionSource}`);
+    this.warnOnModelConflict(detected);
+  }
+
+  /**
+   * The model the USER named — D365FO_MODEL_NAME or modelName in the config file —
+   * not one detected from the workspace.
+   */
+  private configuredModelName(): string | undefined {
+    const fileContext = this.config?.context || this.config?.servers?.context || null;
+    return process.env.D365FO_MODEL_NAME?.trim() || fileContext?.modelName?.trim() || undefined;
+  }
+
+  /**
+   * The one detection outcome worth a warning: the model named in static
+   * configuration (D365FO_MODEL_NAME / .mcp.json) is not the model of the
+   * project the workspace scan resolved.
+   *
+   * The two are consumed by different priority chains — getModelName() takes
+   * the configured name, getProjectPath() falls through to the detected project
+   * when none is configured — so this is exactly the state where writes target
+   * one model and new files are registered into a project of another. Silent
+   * when a projectPath is configured too: the detected project is then unused
+   * and the disagreement has no effect. Printed once per distinct conflict.
+   */
+  private warnOnModelConflict(detected: D365ProjectInfo): void {
+    const fileContext = this.config?.context || this.config?.servers?.context || null;
+    const envModel = process.env.D365FO_MODEL_NAME?.trim();
+    const configured = this.configuredModelName();
+    if (!configured || configured.toLowerCase() === detected.modelName.toLowerCase()) return;
+    if (process.env.D365FO_PROJECT_PATH || fileContext?.projectPath) return;
+
+    const key = [configured, detected.modelName, detected.projectPath ?? ''].join('|').toLowerCase();
+    if (this.reportedModelConflicts.has(key)) return;
+    this.reportedModelConflicts.add(key);
+
+    const configSource = envModel ? 'D365FO_MODEL_NAME' : '.mcp.json modelName';
+    const found = detected.projectPath
+      ? `the workspace project ${path.basename(detected.projectPath)}`
+      : `the workspace scan (${detected.detectionSource ?? 'auto-detection'})`;
+    const effect = detected.projectPath
+      ? `Writes target "${configured}" while new files are registered into ${detected.projectPath}.`
+      : `Writes target "${configured}"; the scanned project is ignored for the model but still supplies paths.`;
+    console.error(
+      `[ConfigManager] ⚠️ Model conflict: ${configSource} names "${configured}", but ${found} declares model "${detected.modelName}". ` +
+      `${effect} Set projectPath to a project of "${configured}", or change modelName, so the two agree.`
+    );
   }
 
   /**
@@ -469,14 +588,12 @@ class ConfigManager {
             this.autoDetectionAttempted = true;
             this.autoDetectionCache.set(cacheKey, matched);
             recordDetectionSuccess('a known project matching the workspace path', matched.modelName, matched.projectPath ?? null);
-            console.error(`[ConfigManager] ⚡ Workspace matched known project: ${matched.modelName} (gen ${this.detectionGeneration})`);
+            this.announceDetectedProject(matched, `a known project matching the workspace path (gen ${this.detectionGeneration})`);
             return;
           }
         }
 
-        console.error(
-          `[ConfigManager] New workspace — eager auto-detect starting: ${cacheKey}`
-        );
+        debugLog(`[ConfigManager] New workspace — eager auto-detect starting: ${cacheKey}`);
         // Increment generation so any previous background scan that finishes later
         // will recognise its result as stale and discard it.
         const gen = ++this.detectionGeneration;
@@ -491,7 +608,7 @@ class ConfigManager {
         this.autoDetectedProject = this.autoDetectionCache.get(cacheKey) || null;
         this.autoDetectionAttempted = true;
         if (this.autoDetectedProject) {
-          console.error(`[ConfigManager] ⚡ Cache hit — recycled detection for: ${cacheKey}`);
+          debugLog(`[ConfigManager] ⚡ Cache hit — recycled detection for: ${cacheKey}`);
         }
       }
     }
@@ -535,7 +652,7 @@ class ConfigManager {
         recordDetectionSuccess('the workspace root path', match.modelName, match.projectPath ?? null);
         // The workspace itself resolved a project — the user moved, not the agent.
         this.toolForcedProject = null;
-        console.error(`[ConfigManager] ⚡ Root matched project: ${match.modelName} (gen ${gen}, ${match.projectPath})`);
+        this.announceDetectedProject(match, `the workspace root path (gen ${gen})`);
         return;
       }
     }
@@ -557,10 +674,10 @@ class ConfigManager {
             registerCustomModel(gitMatch.modelName);
             recordDetectionSuccess(`the git branch name "${branch}"`, gitMatch.modelName, gitMatch.projectPath ?? null);
             this.toolForcedProject = null;   // genuine workspace move — see above
-            console.error(`[ConfigManager] 🌿 Git branch "${branch}" → project: ${gitMatch.modelName} (gen ${gen})`);
+            this.announceDetectedProject(gitMatch, `the git branch name "${branch}" (gen ${gen})`);
             return;
           }
-          console.error(`[ConfigManager] 🌿 Git branch "${branch}" — no project name match (gen ${gen})`);
+          debugLog(`[ConfigManager] 🌿 Git branch "${branch}" — no project name match (gen ${gen})`);
           break; // only try git on the first root that has a branch
         }
       }
@@ -582,12 +699,12 @@ class ConfigManager {
         this.autoDetectedProject = cached ?? null;
         this.autoDetectionAttempted = true;
         if (cached) {
-          console.error(`[ConfigManager] ⚡ BFS skipped — cache hit for workspace: ${cached.modelName} (gen ${gen})`);
+          debugLog(`[ConfigManager] ⚡ BFS skipped — cache hit for workspace: ${cached.modelName} (gen ${gen})`);
           registerCustomModel(cached.modelName);
         }
         return;
       }
-      console.error(`[ConfigManager] Roots ambiguous (gen ${gen}) — BFS fallback on: ${firstPath}`);
+      debugLog(`[ConfigManager] Roots ambiguous (gen ${gen}) — BFS fallback on: ${firstPath}`);
       // Nothing cached for this root: it is a workspace this server has not resolved
       // before, and BFS is about to resolve it from scratch. Same reasoning as the
       // new-workspace branch of setRuntimeContext — an anchor from the previous
@@ -628,7 +745,7 @@ class ConfigManager {
     }
 
     if (bestMatch) {
-      console.error(`[ConfigManager] 🌿 Branch "${branchName}" → longest model match: "${bestMatch.modelName}" (${bestMatchLength} chars)`);
+      debugLog(`[ConfigManager] 🌿 Branch "${branchName}" → longest model match: "${bestMatch.modelName}" (${bestMatchLength} chars)`);
     }
     return bestMatch;
   }
@@ -667,7 +784,7 @@ class ConfigManager {
     });
 
     if (children.length === 1) {
-      console.error(`[ConfigManager] Single project under workspace — using: ${children[0].modelName}`);
+      debugLog(`[ConfigManager] Single project under workspace — using: ${children[0].modelName}`);
       return children[0];
     }
 
@@ -683,7 +800,7 @@ class ConfigManager {
         return projectFolderName === wpBase;
       });
       if (nameMatch) {
-        console.error(`[ConfigManager] ⚡ Solution-name match (${children.length} candidates): ${nameMatch.modelName}`);
+        debugLog(`[ConfigManager] ⚡ Solution-name match (${children.length} candidates): ${nameMatch.modelName}`);
         return nameMatch;
       }
       console.error(`[ConfigManager] Workspace is ancestor of ${children.length} projects — ambiguous, not switching`);
@@ -791,6 +908,13 @@ class ConfigManager {
   async ensureLoaded(): Promise<void> {
     await this.load();
 
+    // Settle the drive scan HERE, where waiting is free, rather than inside the
+    // synchronous getPackagePath() further down the same request. Both end up
+    // at the same cached answer; the difference is that a disconnected mapped
+    // drive costs its SMB timeout on the threadpool instead of on the event
+    // loop. Resolves immediately once warm, which it is after the first call.
+    await warmPackagesRoots();
+
     // Register the explicitly-configured custom models exactly once. The target
     // model resolved from configuration (D365FO_MODEL_NAME env var or a modelName
     // key in .mcp.json) is custom by definition, as are any CUSTOM_MODELS entries.
@@ -860,6 +984,29 @@ class ConfigManager {
   }
 
   /**
+   * The project path the USER configured — D365FO_PROJECT_PATH or projectPath in the
+   * config file — and nothing the server set at run time. getContext().projectPath is
+   * not that: forceProject() writes the project it activates into runtimeContext, so
+   * the merged value can name a project an earlier tool call chose.
+   */
+  /**
+   * The project the SERVER detected (cwd, workspace, well-known folders, the
+   * packages scan) — null when there is none, or when it is the one a tool call
+   * activated through forceProject(). Detection is not caller-chosen, so its
+   * folder may bound project writes; a project the caller activated may not.
+   */
+  getServerDetectedProject(): D365ProjectInfo | null {
+    const detected = this.autoDetectedProject;
+    if (!detected?.projectPath) return null;
+    if (this.lastForcedProjectPath && sameProjectPath(detected.projectPath, this.lastForcedProjectPath)) return null;
+    return detected;
+  }
+
+  getConfiguredProjectPath(): string | undefined {
+    return this.pinnedPath('projectPath')?.path.trim() || undefined;
+  }
+
+  /**
    * Run fn inside an isolated per-request AsyncLocalStorage context.
    * All calls to getContext() within fn (and any awaited Promises it starts)
    * will see ctx merged over runtimeContext, without mutating shared state.
@@ -914,9 +1061,9 @@ class ConfigManager {
     // If packagePath is explicitly set, use it
     if (context?.packagePath) {
       const resolved = normalizePath(context.packagePath);
-      console.error(
-        `[ConfigManager] Using explicit packagePath: ${resolved}`
-      );
+      // Per call, and getPackagePath() runs on most tool paths — as a stderr
+      // line it was a [warning] in VS Code on every request, saying nothing new.
+      debugLog(`[ConfigManager] Using explicit packagePath: ${resolved}`);
       return resolved;
     }
 
@@ -932,7 +1079,7 @@ class ConfigManager {
         // Normalize path separators: D365FO paths are always Windows paths (backslashes)
         const extracted = match[1].replace(/\//g, '\\');
         const resolved = normalizePath(extracted);
-        console.error(
+        debugLog(
           `[ConfigManager] Extracted packagePath from workspacePath: ${resolved}`
         );
         return resolved;
@@ -1104,9 +1251,23 @@ class ConfigManager {
     packageSource: string;
     customPackagesPath: string | null;
     customPackagesSource: string;
+    /** The model is configured and the .rnrproj scan is still running in the background. */
+    projectDetectionPending: boolean;
   }> {
     // Ensure config is loaded and auto-detection has had a chance to run
     await this.ensureLoaded();
+    const ctx = this.config?.servers?.context;
+    const detectFrom = this.runtimeContext.workspacePath || ctx?.workspacePath;
+
+    // A model named in D365FO_MODEL_NAME or the config already answers what this
+    // call is for (where writes land, which naming applies); the scan below only
+    // adds the .rnrproj path. Waiting for it cost every first call 5 s whenever the
+    // workspace holds no .rnrproj — the scan ran on, the wait hit its cap. Let it
+    // finish in the background and say so.
+    if (this.configuredModelName()) {
+      this.ensureProjectDetection(detectFrom).catch(() => {});
+      return this.workspaceInfoDiagnostics(!this.autoDetectedProject && this.projectScanRunning);
+    }
 
     // If the D365FO_SOLUTIONS_PATH eager scan is still running, wait for it
     // first — that scan populates allDetectedProjects which setRuntimeContextFromRoots
@@ -1127,9 +1288,11 @@ class ConfigManager {
       ]);
       this.detectionInProgress = null;
     }
-    const ctx = this.config?.servers?.context;
-    await this.ensureProjectDetection(this.runtimeContext.workspacePath || ctx?.workspacePath);
+    await this.ensureProjectDetection(detectFrom);
+    return this.workspaceInfoDiagnostics(false);
+  }
 
+  private async workspaceInfoDiagnostics(projectDetectionPending: boolean): ReturnType<ConfigManager['getWorkspaceInfoDiagnostics']> {
     // Model name
     const { modelName, source: modelSource } = this.getModelNameWithSource();
 
@@ -1137,12 +1300,13 @@ class ConfigManager {
     let projectPath: string | null = null;
     let projectSource = '(not detected)';
 
+    const pinnedProject = this.pinnedPath('projectPath');
     if (this.runtimeContext.projectPath) {
       projectPath = this.runtimeContext.projectPath;
       projectSource = 'runtime context (from VS Code)';
-    } else if (this.config?.servers?.context?.projectPath) {
-      projectPath = this.config?.servers?.context?.projectPath ?? null;
-      projectSource = '.mcp.json';
+    } else if (pinnedProject) {
+      projectPath = pinnedProject.path;
+      projectSource = pinnedProject.source;
     } else if (this.autoDetectedProject?.projectPath) {
       projectPath = this.autoDetectedProject.projectPath;
       projectSource = 'auto-detected from .rnrproj';
@@ -1202,6 +1366,7 @@ class ConfigManager {
       projectPath, projectSource, ambiguousProjects,
       packagePath, packageSource,
       customPackagesPath, customPackagesSource,
+      projectDetectionPending,
     };
   }
 
@@ -1275,6 +1440,8 @@ class ConfigManager {
       // hand the caller exactly the bypass the anchor exists to deny.
       await this.awaitPendingDetection();
       const modelBeforeSwitch = this.getModelName();
+      const detectedBeforeSwitch = this.getServerDetectedProject()?.projectPath;
+      if (detectedBeforeSwitch) this.serverDetectedProjectPath = path.normalize(detectedBeforeSwitch);
       const normalizedPath = path.normalize(projectPath);
       const modelName = await extractModelNameFromProject(normalizedPath);
       if (!modelName) {
@@ -1287,6 +1454,13 @@ class ConfigManager {
         solutionPath: path.dirname(path.dirname(normalizedPath)),
       };
       this.autoDetectedProject = project;
+      // Re-selecting the project the server detected — now or before an earlier
+      // switch — leaves it detected: marking it forced took away the solution root
+      // a zero-config install registers every create through.
+      this.lastForcedProjectPath =
+        this.serverDetectedProjectPath && sameProjectPath(normalizedPath, this.serverDetectedProjectPath)
+          ? null
+          : normalizedPath;
       this.autoDetectionAttempted = true;
       // Cache under the project path key so direct lookups work.
       this.autoDetectionCache.set(normalizedPath, project);
@@ -1393,22 +1567,39 @@ class ConfigManager {
   }
 
   /**
+   * A pinned project / solution: D365FO_PROJECT_PATH / D365FO_SOLUTION_PATH, else
+   * the .mcp.json context — the same env-over-file order getContext() uses.
+   *
+   * The env var is also what `workspace.projectPath` in the config file becomes
+   * (configFile.ts loads settings into process.env), so reading only the .mcp.json
+   * context made that documented setting a no-op: the server reported
+   * "Project : (not detected)" and registered nothing, with the path configured.
+   */
+  private pinnedPath(key: 'projectPath' | 'solutionPath'): { path: string; source: string } | null {
+    const envName = key === 'projectPath' ? 'D365FO_PROJECT_PATH' : 'D365FO_SOLUTION_PATH';
+    const fromEnv = process.env[envName]?.trim();
+    if (fromEnv) return { path: fromEnv, source: `${envName} (env var or config file)` };
+    const fileContext = this.config?.context || this.config?.servers?.context || null;
+    const fromFile = fileContext?.[key];
+    return fromFile ? { path: fromFile, source: '.mcp.json' } : null;
+  }
+
+  /**
    * Get project path
-   * Priority: 1) Runtime context 2) .mcp.json config 3) Auto-detection from workspace
+   * Priority: 1) Runtime context 2) D365FO_PROJECT_PATH / .mcp.json 3) Auto-detection from workspace
    */
   async getProjectPath(): Promise<string | null> {
     // Priority 1: Runtime context
     if (this.runtimeContext.projectPath) {
       return this.runtimeContext.projectPath;
     }
-    
-    // Priority 2: Config file
-    const context = this.config?.servers?.context;
-    if (context?.projectPath) {
-      return context.projectPath;
-    }
+
+    // Priority 2: Pinned in the environment or the config file
+    const pinned = this.pinnedPath('projectPath');
+    if (pinned) return pinned.path;
 
     // Priority 3: Auto-detection
+    const context = this.config?.servers?.context;
     await this.ensureProjectDetection(this.runtimeContext.workspacePath || context?.workspacePath);
 
     return this.autoDetectedProject?.projectPath || null;
@@ -1416,19 +1607,18 @@ class ConfigManager {
 
   /**
    * Get solution path
-   * Priority: 1) Runtime context 2) .mcp.json config 3) Auto-detection from workspace
+   * Priority: 1) Runtime context 2) D365FO_SOLUTION_PATH / .mcp.json 3) Auto-detection from workspace
    */
   async getSolutionPath(): Promise<string | null> {
     // Priority 1: Runtime context
     if (this.runtimeContext.solutionPath) {
       return this.runtimeContext.solutionPath;
     }
-    
-    // Priority 2: Config file
+
+    // Priority 2: Pinned in the environment or the config file
+    const pinned = this.pinnedPath('solutionPath');
+    if (pinned) return pinned.path;
     const context = this.config?.servers?.context;
-    if (context?.solutionPath) {
-      return context.solutionPath;
-    }
 
     // Priority 3: Auto-detection
     await this.ensureProjectDetection(this.runtimeContext.workspacePath || context?.workspacePath);
@@ -1451,12 +1641,14 @@ class ConfigManager {
     return {
       modelName,
       source,
+      // Same order as getProjectPath()/getSolutionPath(): a pinned path outranks a
+      // detected one, or the snapshot names a project writes do not go to.
       projectPath:  this.runtimeContext.projectPath  ??
-                    this.autoDetectedProject?.projectPath  ??
-                    this.config?.servers?.context?.projectPath  ?? null,
+                    this.pinnedPath('projectPath')?.path  ??
+                    this.autoDetectedProject?.projectPath  ?? null,
       solutionPath: this.runtimeContext.solutionPath ??
-                    this.autoDetectedProject?.solutionPath ??
-                    this.config?.servers?.context?.solutionPath ?? null,
+                    this.pinnedPath('solutionPath')?.path ??
+                    this.autoDetectedProject?.solutionPath ?? null,
       workspacePath: this.runtimeContext.workspacePath ??
                      this.config?.servers?.context?.workspacePath ?? null,
     };
@@ -1540,28 +1732,48 @@ class ConfigManager {
   }
 
   /**
-   * Get the cross-reference database server (UDE: CrossReferencesDbServerName).
+   * Get the cross-reference database server: bridge.xrefDbServer
+   * (D365FO_XREF_DB_SERVER) when configured, else the XPP config's
+   * CrossReferencesDbServerName (UDE), else null — the bridge then uses localhost.
+   *
+   * The XPP config exists only on UDE, so on a traditional VM the configured
+   * value is the only way to point the bridge at DYNAMICSXREFDB; without it
+   * find_references always fell back to its name-based search.
    */
   async getXrefDbServer(): Promise<string | null> {
+    const configured = process.env.D365FO_XREF_DB_SERVER?.trim();
+    if (configured) return configured;
     await this.ensureXppConfig();
     return this.xppConfig?.xrefDbServer || null;
   }
 
   /**
-   * Get the cross-reference database name (UDE: CrossReferencesDatabaseName).
+   * Get the cross-reference database name: bridge.xrefDbName
+   * (D365FO_XREF_DB_NAME) when configured, else the XPP config's
+   * CrossReferencesDatabaseName (UDE), else null — cross-references stay off.
    */
   async getXrefDbName(): Promise<string | null> {
+    const configured = process.env.D365FO_XREF_DB_NAME?.trim();
+    if (configured) return configured;
     await this.ensureXppConfig();
     return this.xppConfig?.xrefDbName || null;
   }
 
-  private async ensureXppConfig(): Promise<void> {
-    if (this.xppConfigLoaded) return;
-    this.xppConfigLoaded = true;
+  private ensureXppConfig(): Promise<void> {
+    return (this.xppConfigLoad ??= this.loadXppConfig());
+  }
 
+  private async loadXppConfig(): Promise<void> {
     this.xppConfigProvider = new XppConfigProvider();
     const configName = process.env.XPP_CONFIG_NAME || undefined;
-    this.xppConfig = await this.xppConfigProvider.getActiveConfig(configName);
+    try {
+      this.xppConfig = await this.xppConfigProvider.getActiveConfig(configName);
+    } catch (err) {
+      // Every later caller awaits this same promise, so a rejection must not
+      // escape it: treat an unreadable config like a missing one.
+      console.error(`[ConfigManager] Could not read the XPP config: ${err instanceof Error ? err.message : String(err)}`);
+      return;
+    }
 
     if (this.xppConfig) {
       console.error(`[ConfigManager] XPP config loaded: ${this.xppConfig.configName} v${this.xppConfig.version}`);

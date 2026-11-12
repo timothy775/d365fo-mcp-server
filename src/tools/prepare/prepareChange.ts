@@ -22,6 +22,7 @@ import { z } from 'zod';
 import type { XppServerContext } from '../../types/context.js';
 import { createProvenanceToken } from '../../utils/provenanceStore.js';
 import { tryBridgeCocExtensions } from '../../bridge/bridgeAdapter.js';
+import { isSqliteXref, xrefSource } from '../../xref/xrefSource.js';
 import { checkObjectNaming } from '../../utils/objectNamingRules.js';
 import { lookupSymbolNocase, lookupSymbolsNocase, type SymbolHit } from '../../utils/symbolLookup.js';
 import { findDeclaringAncestor } from '../../utils/inheritanceChain.js';
@@ -32,6 +33,7 @@ import {
   renderTableDataMethodSignature,
 } from '../../knowledge/tableDataMethods.js';
 import { renderPrepareOpSpec } from '../specs/opSpecs.js';
+import { findExistingTests, renderTestFirst, testFirstOffer } from './testFirst.js';
 import { rankContext, renderRankedContext } from '../../workspace/contextRanker.js';
 
 // Schema
@@ -267,10 +269,11 @@ async function fetchCocExtensions(
   methodName: string | undefined,
   context: XppServerContext,
 ): Promise<string> {
-  // Bridge first (DYNAMICSXREFDB — authoritative)
-  if (context.bridge) {
+  // Bridge first (DYNAMICSXREFDB — authoritative), else its SQLite export
+  const xref = xrefSource(context);
+  if (xref) {
     try {
-      const result = await tryBridgeCocExtensions(context.bridge, objectName, methodName);
+      const result = await tryBridgeCocExtensions(xref, objectName, methodName);
       if (result) {
         const text = result.content
           .filter((i: any) => i?.type === 'text')
@@ -326,6 +329,8 @@ async function fetchCocExtensions(
  * fact the caller should know rather than chase.
  */
 function bridgeFallbackReason(context: XppServerContext): string {
+  // The file answers every lookup it can run, empty or not: reaching here means the query failed.
+  if (isSqliteXref(xrefSource(context))) return 'the xref SQLite file query failed';
   const bridge = context.bridge as { isReady?: boolean; xrefAvailable?: boolean } | undefined;
   if (!bridge?.isReady) return 'bridge not connected';
   if (!bridge.xrefAvailable) return 'bridge connected, but the xref database (DYNAMICSXREFDB) is not available';
@@ -672,6 +677,23 @@ export async function prepareChangeTool(request: any, context: XppServerContext)
     lines.push(`### Naming validation for \`${proposedName}\``);
     lines.push(namingText);
     lines.push('');
+  }
+
+  // The red-first offer, for a change that carries BEHAVIOUR. Placed here — after
+  // the deliverable and the discovery sections, before the ranked block — because
+  // the loop it points at was used zero times in 1,603 measured calls while this
+  // very mode ran 54 times: it is not findable from the tool list, so it has to
+  // be findable from the answer. Best-effort and additive, like the ranked block.
+  try {
+    const offer = testFirstOffer({
+      objectType: resolvedType,
+      methodName,
+      goal,
+      operation: (raw as { operation?: string | string[] })?.operation,
+    });
+    if (offer) lines.push(...renderTestFirst(offer, objectName, findExistingTests(context, objectName)));
+  } catch {
+    // omit on failure
   }
 
   // Ranked neighborhood, anchored on the target object; additive, best-effort,

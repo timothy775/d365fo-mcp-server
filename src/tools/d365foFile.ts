@@ -6,7 +6,9 @@
  *   • create   → write a NEW AOT object file into PackagesLocalDirectory (write)
  *   • modify   → edit an EXISTING object via IMetadataProvider (write)
  *   • delete   → remove an object's XML and its .rnrproj registration (write)
- *   • undo     → roll a file back to HEAD, or delete it when untracked (write)
+ *   • project  → VS project + solution operations, by `operation` (write)
+ *   • undo     → roll a file back to HEAD, or delete it when untracked; outside
+ *                git, delete only a file this session created (write)
  *
  * Like `labels`, this mixes a read-capable action (generate works on Azure
  * read-only) with write actions that need local Windows-VM filesystem access;
@@ -21,6 +23,7 @@ import type { XppServerContext } from '../types/context.js';
 import { handleGenerateD365Xml } from './xml/generateD365Xml.js';
 import { handleCreateD365File, type CreateOutcome } from './write/createD365File.js';
 import { handleDeleteD365File } from './write/deleteD365File.js';
+import { handleProject } from './write/projectAction.js';
 import { modifyD365FileTool, type ModifyOutcome } from './write/modifyD365File.js';
 import { undoLastModificationTool } from './sdlc/undoLastModification.js';
 import { upsertWrittenFileIntoIndex } from './write/inlineIndexUpsert.js';
@@ -29,10 +32,16 @@ import {
 } from './write/inlineWriteVerification.js';
 import { getConfigManager } from '../utils/configManager.js';
 import { resetRecentPrepares } from './prepare/prepare.js';
+import { testCoverageNote } from './prepare/testFirst.js';
 import * as debouncedRefresh from '../bridge/debouncedRefresh.js';
 import { truncateOnBlockBoundary } from '../utils/payloadBudget.js';
+import {
+  provisionFieldTypes, renderProvisionNotes, slotFromAddField, slotsFromFieldSpecs,
+  type FieldTypeSlot, type ProvisionResult,
+} from './write/fieldTypeProvisioning.js';
+import { writeFile } from 'fs/promises';
 
-export const D365_FILE_ACTIONS = ['generate', 'create', 'modify', 'delete', 'undo'] as const;
+export const D365_FILE_ACTIONS = ['generate', 'create', 'project', 'modify', 'delete', 'undo'] as const;
 export type D365FileAction = (typeof D365_FILE_ACTIONS)[number];
 
 const D365FileArgsSchema = z
@@ -40,8 +49,10 @@ const D365FileArgsSchema = z
     action: z.enum(D365_FILE_ACTIONS).describe(
       'generate → XML text only (no file written, Azure/Linux fallback); ' +
       'create → write a NEW object file (Windows); modify → edit an EXISTING object (Windows); ' +
+      'project → VS project ops via params.operation: create | delete | add-object | remove-object (Windows); ' +
       'delete → remove an object file and its project registration (Windows); ' +
-      'undo → roll a file back to HEAD, or delete it when untracked (Windows).',
+      'undo → roll a file back to HEAD, or delete it when untracked; outside git, delete only a file ' +
+      'created this session (Windows).',
     ),
     // Operation-specific parameters may arrive nested in `params` (the published
     // schema advertises only this object) — they are flattened before dispatch.
@@ -80,11 +91,74 @@ const MAX_OPERATION_CHARS = 4_000;
  * the create's own answer has to survive intact, isError included, with the
  * reason the edits were skipped appended to it.
  */
+/**
+ * Create the EDTs and enums the fields of this write need, before it runs: the
+ * fields of a table create, and every add-field on a table or table extension
+ * (single, or in operations[]). See write/fieldTypeProvisioning.ts. autoCorrect=false
+ * writes the fields as passed.
+ */
+async function provisionFieldTypesFor(
+  args: Record<string, unknown>,
+  operations: unknown,
+  context: XppServerContext,
+): Promise<ProvisionResult> {
+  if (args.autoCorrect === false) return { notes: [] };
+  if (args.objectType !== 'table' && args.objectType !== 'table-extension') return { notes: [] };
+  const slots: FieldTypeSlot[] = slotsFromFieldSpecs((args.properties as Record<string, unknown> | undefined)?.fields);
+  const ops = Array.isArray(operations) ? operations : typeof args.operation === 'string' ? [args] : [];
+  for (const op of ops) {
+    const slot = op && typeof op === 'object' ? slotFromAddField(op as Record<string, unknown>) : undefined;
+    if (slot) slots.push(slot);
+  }
+  return provisionFieldTypes(slots, args, context);
+}
+
+/** The refusal when a type the fields need could not be created. */
+function provisionError(p: ProvisionResult): any {
+  return {
+    content: [{
+      type: 'text',
+      text: `❌ ${p.error}\nThe fields were NOT written.${renderProvisionNotes(p)}`,
+    }],
+    isError: true,
+  };
+}
+
 function appendToResult(result: any, note: string): any {
   const content = result?.content;
   const first = Array.isArray(content) ? content[0] : undefined;
   if (!first || first.type !== 'text' || typeof first.text !== 'string') return result;
   return { ...result, content: [{ ...first, text: first.text + note }, ...content.slice(1)] };
+}
+
+/**
+ * Append the "nothing tests this" line to a write that carried X++.
+ *
+ * The TDD loop was used zero times in 1,603 measured MCP calls, so it has to be
+ * reachable from where people already are — and the moment a rule lands on disk
+ * with no test is the moment the observation is worth making. Silent by default:
+ * only a successful write, only one that carried X++ (not `add-field`), only when
+ * the index can name the target AND says nothing covers it.
+ *
+ * Never allowed to fail the write it is annotating: a note is not worth an error.
+ */
+function withTestCoverageNote(result: any, args: Record<string, unknown>, context: XppServerContext): any {
+  if (result?.isError) return result;
+  try {
+    const note = testCoverageNote(context, {
+      objectType: typeof args.objectType === 'string' ? args.objectType : undefined,
+      objectName: typeof args.objectName === 'string' ? args.objectName : undefined,
+      methodName: typeof args.methodName === 'string' ? args.methodName : undefined,
+      operation: Array.isArray(args.operations)
+        ? (args.operations as Array<{ operation?: unknown }>)
+          .map(o => (typeof o?.operation === 'string' ? o.operation : ''))
+          .filter(Boolean)
+        : (typeof args.operation === 'string' ? args.operation : undefined),
+    });
+    return note ? appendToResult(result, note) : result;
+  } catch {
+    return result;
+  }
 }
 
 /** Concatenated text of a tool result, for folding into the batch report. */
@@ -153,6 +227,7 @@ async function modifyWithExtensionAutoCreate(
   }
 
   const finalName = createOutcome.finalObjectName ?? pending.objectName;
+  outcome.createdExtension = { objectType: pending.objectType, objectName: finalName, filePath: createOutcome.filePath };
   const retry = await modifyD365FileTool(
     subRequest('modify_d365fo_file', {
       ...args,
@@ -211,8 +286,18 @@ async function modifyWithExtensionAutoCreate(
 async function runModifyBatch(
   rest: Record<string, unknown>,
   context: XppServerContext,
+  // The action the CALLER sent. create's operations[] run through here too, and a
+  // heading of action="modify" under a create reads as a different call.
+  calledAs: 'modify' | 'create' = 'modify',
 ): Promise<any> {
-  const { operations, ...shared } = rest as { operations: unknown[] } & Record<string, unknown>;
+  // `atomic` is a batch option, not an operation parameter: taken out here so it is
+  // neither spread into every entry nor reported as an ignored parameter there.
+  const { operations, atomic: atomicArg, ...shared } = rest as { operations: unknown[] } & Record<string, unknown>;
+  const atomic = atomicArg === true || atomicArg === 'true';
+  /** First pre-batch image of each file an atomic batch touched, for the rollback. */
+  const originals = new Map<string, Buffer>();
+  /** Extensions this batch created before modifying them: a rollback empties them, it does not remove them. */
+  const createdExtensions: NonNullable<ModifyOutcome['createdExtension']>[] = [];
 
   if (operations.length === 0) {
     return {
@@ -227,7 +312,7 @@ async function runModifyBatch(
     };
   }
 
-  const results: Array<{ label: string; ok: boolean; text: string }> = [];
+  const results: Array<{ label: string; ok: boolean; text: string; skipped?: boolean }> = [];
   let stoppedAt = -1;
 
   // What each operation is travelling with. An entry runs as its own modify
@@ -310,11 +395,28 @@ async function runModifyBatch(
       break;
     }
 
-    const outcome: ModifyOutcome = {};
+    const outcome: ModifyOutcome = atomic ? { captureOriginal: true } : {};
     const result = await modifyWithExtensionAutoCreate(entryArgs, context, outcome);
     const ok = !result?.isError;
-    results.push({ label: `#${i + 1} ${opName}`, ok, text: resultText(result) });
-    if (ok && outcome.filePath) written.set(outcome.filePath, outcome);
+    if (atomic && outcome.filePath && outcome.originalBytes && !originals.has(outcome.filePath)) {
+      originals.set(outcome.filePath, outcome.originalBytes);
+    }
+    if (outcome.createdExtension) createdExtensions.push(outcome.createdExtension);
+    results.push({
+      label: `#${i + 1} ${opName}`,
+      ok,
+      // A bridge skip is neither a failure nor an application: the batch carries
+      // on (there is nothing to recover from), but the header must not fold it
+      // into "applied" the way "3/3" once did for three writes that never landed.
+      skipped: ok && outcome.skipped === true,
+      text: resultText(result),
+    });
+    // A skip wrote nothing, so it must not put the file in `written`: that set
+    // drives the per-file "✅ Verified: on disk" and index trailers, and a batch
+    // in which every operation skipped would otherwise still sign off on a file
+    // it never touched. A file that ALSO had a real write stays in, from that
+    // operation's own outcome.
+    if (ok && !outcome.skipped && outcome.filePath) written.set(outcome.filePath, outcome);
 
     // Stop on the first failure. These operations are ordered on purpose — a
     // field group references a field added two operations earlier — so carrying
@@ -323,14 +425,46 @@ async function runModifyBatch(
     if (!ok) { stoppedAt = i; break; }
   }
 
-  const succeeded = results.filter(r => r.ok).length;
-  const failed = results.length - succeeded;
-  const skipped = operations.length - results.length;
+  // `ok` covers both a real write and a bridge skip, so "applied" is the ok ones
+  // MINUS the skips — otherwise a batch in which nothing whatsoever reached disk
+  // still reported every operation applied.
+  const declined = results.filter(r => r.ok && r.skipped).length;
+  const succeeded = results.filter(r => r.ok).length - declined;
+  const failed = results.filter(r => !r.ok).length;
+  const notAttempted = operations.length - results.length;
+
+  // atomic: a failure restores every file the batch changed to its bytes from before
+  // the call, so the object is left as it was instead of half-applied (one project's
+  // sessions had 11 batches stop that way, e.g. "4/13 operation(s) applied").
+  const rolledBack: string[] = [];
+  const rollbackErrors: string[] = [];
+  if (atomic && failed > 0) {
+    for (const [file, bytes] of originals) {
+      try {
+        await writeFile(file, bytes);
+        rolledBack.push(file);
+      } catch (e: any) {
+        rollbackErrors.push(`${file}: ${e?.message ?? e}`);
+      }
+    }
+    if (rolledBack.length > 0 && context.bridge) {
+      void debouncedRefresh.refresh(context.bridge);
+      await debouncedRefresh.flush();
+    }
+    for (const file of rolledBack) {
+      await upsertWrittenFileIntoIndex(file, context);
+      written.delete(file);
+    }
+  }
 
   const head =
-    `${failed === 0 ? '✅' : '⚠️'} d365fo_file(action="modify") — ${succeeded}/${operations.length} operation(s) applied` +
+    `${failed === 0 ? (declined ? '⏭️' : '✅') : '⚠️'} d365fo_file(action="${calledAs}") — ` +
+    (rolledBack.length > 0
+      ? `0/${operations.length} operation(s) applied (${succeeded} rolled back)`
+      : `${succeeded}/${operations.length} operation(s) applied`) +
+    (declined ? `, ${declined} skipped (nothing written — see below)` : '') +
     (failed ? `, failed at #${stoppedAt + 1}` : '') +
-    (skipped ? `, ${skipped} not attempted` : '');
+    (notAttempted ? `, ${notAttempted} not attempted` : '');
 
   const body = results
     .map(r => {
@@ -340,15 +474,30 @@ async function runModifyBatch(
           `\n\n> ✂️ This operation's output was truncated at ${MAX_OPERATION_CHARS} chars ` +
           `(${text.length - MAX_OPERATION_CHARS} omitted). The operation itself is unaffected.`
         : text;
-      return `\n\n### ${r.ok ? '✅' : '❌'} ${r.label}\n${kept}`;
+      return `\n\n### ${r.ok ? (r.skipped ? '⏭️' : '✅') : '❌'} ${r.label}\n${kept}`;
     })
     .join('');
 
-  const tail = failed
-    ? `\n\n> Operations run in order and stop at the first failure, because a later one usually ` +
-      `depends on an earlier one. The ${succeeded} operation(s) above it ARE applied — fix the failing ` +
-      `entry and re-send only the remaining ones.`
-    : '';
+  const tail = !failed
+    ? ''
+    : rolledBack.length > 0 || rollbackErrors.length > 0
+      ? `\n\n> atomic: the batch stopped at #${stoppedAt + 1} and restored ${rolledBack.length} file(s) to how ` +
+        `they were before its first operation, so none of its operations remain. Fix the failing entry and ` +
+        `re-send the whole batch.` +
+        (rollbackErrors.length > 0
+          ? `\n> ⚠️ Could not restore: ${rollbackErrors.join('; ')} — that file keeps the operations above.`
+          : '') +
+        createdExtensions
+          .map(c =>
+            `\n> ⚠️ ${c.objectType} "${c.objectName}" did not exist before this call. The batch created it ` +
+            `before its first operation, and the rollback leaves it as created: EMPTY, on disk and registered ` +
+            `in the project (${c.filePath}). Re-send the batch against "${c.objectName}", or remove it with ` +
+            `d365fo_file(action="delete", objectType="${c.objectType}", objectName="${c.objectName}").`)
+          .join('')
+      : `\n\n> Operations run in order and stop at the first failure, because a later one usually ` +
+        `depends on an earlier one. The ${succeeded} operation(s) above it ARE applied — fix the failing ` +
+        `entry and re-send only the remaining ones.` +
+        (succeeded > 0 && !atomic ? ' Pass atomic: true to have a failed batch restore its file(s) instead.' : '');
 
   // The per-file work, once, for the whole call — the per-operation copies are
   // suppressed inside modifyD365FileTool (see the `inBatch` block there).
@@ -412,7 +561,7 @@ export async function d365foFileTool(request: CallToolRequest, context: XppServe
   // A write changes the AOT out from under anything prepare aggregated earlier, so
   // the remembered answers stop being answers. Cleared before the write rather than
   // after: a handler that throws half-way has still touched disk.
-  if (action === 'create' || action === 'modify' || action === 'delete' || action === 'undo') {
+  if (action === 'create' || action === 'project' || action === 'modify' || action === 'delete' || action === 'undo') {
     resetRecentPrepares();
   }
 
@@ -421,6 +570,11 @@ export async function d365foFileTool(request: CallToolRequest, context: XppServe
   // objectType/objectName plumbing below applies to it.
   if (action === 'undo') {
     return undoLastModificationTool(rest, context);
+  }
+
+  // Not an AOT object: bypasses the create pipeline (prefixing, grounding, write anchor).
+  if (action === 'project') {
+    return handleProject(rest);
   }
 
   if (action === 'create') {
@@ -433,8 +587,13 @@ export async function d365foFileTool(request: CallToolRequest, context: XppServe
     // Stamped BEFORE the create so the refresh check below can tell "the bridge
     // rebuilt the provider as part of this create" from "the last rebuild was
     // some earlier call's".
+    const types = await provisionFieldTypesFor(createArgs, operations, context);
+    if (types.error) return provisionError(types);
     const createStartedAt = Date.now();
-    const created = await handleCreateD365File(subRequest('create_d365fo_file', createArgs), context, outcome);
+    const created = appendToResult(
+      await handleCreateD365File(subRequest('create_d365fo_file', createArgs), context, outcome),
+      renderProvisionNotes(types),
+    );
 
     if (!Array.isArray(operations) || operations.length === 0) return created;
     // Never run edits against an object that was not created.
@@ -482,7 +641,7 @@ export async function d365foFileTool(request: CallToolRequest, context: XppServe
       // The written name, not the requested one.
       objectName: outcome.finalObjectName,
       operations,
-    }, context);
+    }, context, 'create');
     return {
       content: [{
         type: 'text',
@@ -492,10 +651,12 @@ export async function d365foFileTool(request: CallToolRequest, context: XppServe
     };
   }
   if (action === 'modify') {
-    if (Array.isArray(rest.operations)) {
-      return runModifyBatch(rest, context);
-    }
-    return modifyWithExtensionAutoCreate(rest, context, {});
+    const types = await provisionFieldTypesFor(rest, rest.operations, context);
+    if (types.error) return provisionError(types);
+    const modified = Array.isArray(rest.operations)
+      ? await runModifyBatch(rest, context)
+      : await modifyWithExtensionAutoCreate(rest, context, {});
+    return withTestCoverageNote(appendToResult(modified, renderProvisionNotes(types)), rest, context);
   }
   if (action === 'delete') {
     return handleDeleteD365File(subRequest('delete_d365fo_file', rest), context);

@@ -37,6 +37,14 @@
  */
 
 import { escapeXml, decodeXmlEntitiesFromXppSource } from '../../utils/xmlEscape.js';
+import { extensionClassBaseOf } from '../../utils/modelClassifier.js';
+import { normalizeExtensionBaseType, readClassExtensionName } from '../../utils/extensionNameFormat.js';
+
+/** The [ExtensionOf] intrinsic for a one-argument base type. */
+const EXTENSION_OF_INTRINSIC: Record<string, string> = {
+  class: 'classStr', table: 'tableStr', form: 'formStr', view: 'viewStr', map: 'mapStr',
+  query: 'queryStr', 'data-entity': 'dataEntityViewStr',
+};
 import { readMethodCall } from '../../utils/methodBodyHint.js';
 import { ensureXppDocComment, ensureBlankLineBeforeClosingBrace } from '../../utils/xppDocGen.js';
 import { xppMethodSourceForXml, reindentXppSource } from '../../utils/xppFormat.js';
@@ -64,6 +72,38 @@ import { buildAxEdtExtensionXml } from './edtExtensionXml.js';
 import { buildAxDataEntityViewExtensionXml } from './dataEntityViewExtensionXml.js';
 import { buildAxMenuItemExtensionXml, type AxMenuItemExtensionRootElement } from './menuItemExtensionXml.js';
 import { buildAxServiceXml, buildAxServiceGroupXml } from './serviceXml.js';
+
+/**
+ * Index of the '(' that opens a method's parameter list in the text before its
+ * body: the one matching the LAST ')'.
+ *
+ * The last '(' is not it. It skips attribute parentheses above the signature
+ * (`[DataMemberAttribute('x')]`), which is why it was used, but a default
+ * argument that is a call — `date _d = dateNull()`, `str2Date('…', 123)` — puts
+ * a later '(' inside the list. The method was then named `dateNull`, and in the
+ * inner-class split a signature spread over several lines lost every line above
+ * that call. Quotes are skipped so a `')'` default does not count.
+ * Falls back to the last '(' when there is no ')'.
+ */
+export function parameterListOpenIndex(sigText: string): number {
+  const close = sigText.lastIndexOf(')');
+  if (close === -1) return sigText.lastIndexOf('(');
+  let depth = 0;
+  let quote = '';
+  for (let i = close; i >= 0; i--) {
+    const c = sigText[i];
+    if (quote) {
+      if (c === quote) quote = '';
+    } else if (c === "'" || c === '"') {
+      quote = c;
+    } else if (c === ')') {
+      depth++;
+    } else if (c === '(' && --depth === 0) {
+      return i;
+    }
+  }
+  return sigText.lastIndexOf('(');
+}
 
 /**
  * XML Templates for different D365FO object types
@@ -168,8 +208,8 @@ export class XmlTemplateGenerator {
 
       const methodSource = rest.substring(pos, bodyEnd + 1).trim();
 
-      // Extract method name: last identifier before '(' in the signature
-      const parenIdx = sigText.lastIndexOf('(');
+      // Extract method name: last identifier before the parameter list's '('
+      const parenIdx = parameterListOpenIndex(sigText);
       const nameMatch =
         parenIdx !== -1 ? sigText.substring(0, parenIdx).match(/(\w+)\s*$/) : null;
       const methodName = nameMatch ? nameMatch[1] : `method${methods.length + 1}`;
@@ -257,7 +297,7 @@ export class XmlTemplateGenerator {
       }
       if (bodyEnd === -1) break;
 
-      const parenIdx = sigText.lastIndexOf('(');
+      const parenIdx = parameterListOpenIndex(sigText);
       if (parenIdx !== -1) {
         // The block is a method (sigText contains a '(' — it's a parameter list).
         // Collect member-variable lines that appeared before the method signature.
@@ -272,7 +312,7 @@ export class XmlTemplateGenerator {
         }
 
         // Find where the actual method signature starts within sigText:
-        // walk backward from the last '(' to include attribute annotations ('[…]').
+        // walk backward from the parameter list's '(' to include attribute annotations ('[…]').
         const beforeLastParen = sigText.substring(0, parenIdx);
         const lastNewlineBeforeLastParen = beforeLastParen.lastIndexOf('\n');
         let methodStartInSig = lastNewlineBeforeLastParen !== -1
@@ -282,13 +322,40 @@ export class XmlTemplateGenerator {
         // Include any leading [Attribute] and doc-comment (///) lines that belong to this method.
         // Walking BACKWARDS through the lines that appear above the method signature:
         // we stop as soon as we hit a line that is neither empty, nor an attribute, nor a comment.
+        //
+        // An attribute block may SPAN LINES, and only the first line starts with a bracket:
+        //
+        //     [DataMemberAttribute('Query'),
+        //      AifQueryTypeAttribute('_packedQuery', queryStr(MyQuery))]
+        //     public str parmQuery(str _packedQuery = '')
+        //
+        // Testing each line in isolation stopped this walk at the continuation
+        // line, so BOTH lines were left behind — and the member-variable
+        // collector above skips anything starting with '[' or not ending in ';',
+        // so they were dropped silently. The class then compiled clean without
+        // its attributes, which are syntactically optional: a green build, a
+        // contract with no data members, and no message anywhere. It reached a
+        // committed golden that way (L3-sysoperation-dialog-attributes lost all
+        // five of the attributes its own README says it demonstrates).
+        //
+        // So the walk tracks bracket depth: once a ']' is seen, every line above
+        // belongs to the block until the '[' that opened it.
         const sigBeforeMethod = sigText.substring(0, methodStartInSig);
         const sigBeforeLines = sigBeforeMethod.split('\n').reverse();
         let droppedChars = 0;
+        let pendingClose = 0;
         for (const line of sigBeforeLines) {
           const t = line.trim();
-          if (t.length === 0 || t.startsWith('[') || t.startsWith('//') || t.startsWith('*') || t.startsWith('/*')) {
+          const opens = (t.match(/\[/g) ?? []).length;
+          const closes = (t.match(/\]/g) ?? []).length;
+          const insideAttribute = pendingClose > 0;
+          const isAttributeLine = t.startsWith('[') || closes > opens;
+          const isCommentOrBlank =
+            t.length === 0 || t.startsWith('//') || t.startsWith('*') || t.startsWith('/*');
+
+          if (insideAttribute || isAttributeLine || isCommentOrBlank) {
             droppedChars += line.length + 1; // +1 for '\n'
+            pendingClose = Math.max(0, pendingClose + closes - opens);
           } else {
             break;
           }
@@ -481,10 +548,18 @@ ${methodsXml}\t</SourceCode>
     sourceCode?: string,
     properties?: Record<string, any>
   ): string {
-    const baseClass = properties?.baseClass || extensionName.replace(/_[^_]+_Extension$/, '');
+    // Derived from the name only when the caller did not state it — through the one
+    // helper that reads all three class styles. The old `/_[^_]+_Extension$/` only
+    // fit the model-name shape: CustTableCtso_Extension "extended" itself.
+    const baseClass = properties?.baseClass || extensionClassBaseOf(extensionName, properties?.modelName);
+    // The intrinsic follows the base's type: stated (properties.baseObjectType), else
+    // the class format that named it (…_TABLE → tableStr), else classStr as before.
+    const baseType =
+      normalizeExtensionBaseType(properties?.baseObjectType) ?? readClassExtensionName(extensionName)[0]?.type;
+    const intrinsic = EXTENSION_OF_INTRINSIC[baseType ?? ''] ?? 'classStr';
 
     const defaultSource = sourceCode ||
-      `[ExtensionOf(classStr(${baseClass}))]\nfinal class ${extensionName}\n{\n    // ⚠️  ALWAYS call next <methodName>() — verify exact signature with:\n    //     ${readMethodCall('class', baseClass, '<methodName>')}\n    //\n    // Template for wrapping a method:\n    //   public ReturnType methodName(ParamType _param)\n    //   {\n    //       ReturnType result = next methodName(_param);\n    //       return result;\n    //   }\n}`;
+      `[ExtensionOf(${intrinsic}(${baseClass}))]\nfinal class ${extensionName}\n{\n    // ⚠️  ALWAYS call next <methodName>() — verify exact signature with:\n    //     ${readMethodCall('class', baseClass, '<methodName>')}\n    //\n    // Template for wrapping a method:\n    //   public ReturnType methodName(ParamType _param)\n    //   {\n    //       ReturnType result = next methodName(_param);\n    //       return result;\n    //   }\n}`;
 
     return XmlTemplateGenerator.generateAxClassXml(extensionName, defaultSource, { ...properties });
   }
@@ -531,7 +606,7 @@ ${methodsXml}\t</SourceCode>
       );
     }
 
-    const { useEnumValue, suppressExplicitValues } = resolveEnumValueMode(enumName, properties, enumValueSpecs);
+    const { useEnumValue } = resolveEnumValueMode(enumName, properties, enumValueSpecs);
 
     let enumValuesXml: string;
     if (enumValueSpecs.length === 0) {
@@ -546,8 +621,12 @@ ${methodsXml}\t</SourceCode>
         enumValuesXml += `\t\t\t<Name>${v.name}</Name>\n`;
         if (v.label) enumValuesXml += `\t\t\t<Label>${escapeXml(v.label)}</Label>\n`;
         if (v.helpText) enumValuesXml += `\t\t\t<HelpText>${escapeXml(v.helpText)}</HelpText>\n`;
-        // Omit <Value> when UseEnumValue=No (position-based ordering) or for implicit 0
-        if (intValue !== 0 && !suppressExplicitValues) enumValuesXml += `\t\t\t<Value>${intValue}</Value>\n`;
+        // Every non-zero member carries its number. Omitting it does NOT make the
+        // member take its ordinal — it makes it 0, and an enum whose members are
+        // all 0 compiles clean and is wrong only at run time. The 0 itself is
+        // omitted because that is the serialiser's type default and the shape
+        // every shipped enum uses. See resolveEnumValueMode for the two oracles.
+        if (intValue !== 0) enumValuesXml += `\t\t\t<Value>${intValue}</Value>\n`;
         enumValuesXml += `\t\t</AxEnumValue>\n`;
       }
       enumValuesXml += '\t</EnumValues>\n';
@@ -2103,6 +2182,11 @@ ${defaultParamGroupXml}
     const extends_ = properties?.extends ? `\n\t<Extends>${properties.extends}</Extends>` : '';
     const stringSize = edtType === 'AxEdtString'
       ? `\n\t<StringSize>${properties?.stringSize ?? 30}</StringSize>` : '';
+    // An enum EDT names its enum after <TableReferences />, as shipped ones do
+    // (AgreementClassificationImmutable: Extends NoYesId, EnumType NoYes). Without
+    // it the EDT has no enum at all.
+    const enumType = edtType === 'AxEdtEnum' && properties?.enumType
+      ? `\n\t<EnumType>${properties.enumType}</EnumType>` : '';
     return `<?xml version="1.0" encoding="utf-8"?>
 <AxEdt xmlns:i="http://www.w3.org/2001/XMLSchema-instance" xmlns=""
 \ti:type="${edtType}">
@@ -2110,7 +2194,7 @@ ${defaultParamGroupXml}
 \t<Label>${escapeXml(label)}</Label>${extends_}
 \t<ArrayElements />
 \t<Relations />
-\t<TableReferences />${stringSize}
+\t<TableReferences />${stringSize}${enumType}
 </AxEdt>`;
   }
 

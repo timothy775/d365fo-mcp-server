@@ -69,13 +69,24 @@ export function lookupSymbolsNocase(
   ).all(name, ...tf.params, limit) as SymbolHit[];
   if (exact.length >= limit) return exact;
 
+  // The type filter goes INTO the FTS match as well as the SQL re-check. A name
+  // shared by tens of thousands of method/field rows (`insert`, `description`)
+  // otherwise turns every FTS candidate into a random symbols-row read before the
+  // type filter can drop it: 17.6 s / 26 s cold for a `['table']` lookup that
+  // finds nothing. The FTS type phrase only narrows (`"table"` also matches
+  // `table-extension`); the exact `s.type IN (...)` below decides. Untyped
+  // lookups keep the old shape: excluding method/field inside FTS (`NOT`)
+  // measured slower, since it decodes those 1M-row doclists.
+  const typeMatch = opts.types && opts.types.length > 0
+    ? ` AND {type} : (${opts.types.map(ftsPhrase).join(' OR ')})`
+    : '';
   const fts = db.prepare(
     `SELECT ${HIT_COLS} FROM symbols_fts fts
      JOIN symbols s ON s.id = fts.rowid
      WHERE symbols_fts MATCH ?
        AND s.name = ? COLLATE NOCASE${tf.sql} AND s.parent_name IS NULL
      LIMIT ?`,
-  ).all(`{name} : ${ftsPhrase(name)}`, name, ...tf.params, limit) as SymbolHit[];
+  ).all(`{name} : ${ftsPhrase(name)}${typeMatch}`, name, ...tf.params, limit) as SymbolHit[];
 
   const key = (r: SymbolHit) => `${r.name}\0${r.type}\0${r.model ?? ''}`;
   const seen = new Set(exact.map(key));
@@ -139,4 +150,54 @@ export function distinctSymbolTypesNocase(db: DbLike, name: string, limit = 10):
     for (const r of fts) types.add(r.type);
   }
   return [...types].slice(0, limit);
+}
+
+/**
+ * Case-insensitive lookup of NON-top-level symbols by exact name — the rows
+ * `lookupSymbolsNocase` deliberately cannot see.
+ *
+ * Every helper above requires `parent_name IS NULL`, which is the index's marker
+ * for a top-level object. EXTENSION rows do not carry it: they record the object
+ * they extend in `parent_name` instead (all 278 enum extensions in a production
+ * index do). So an extension is invisible to every lookup in this module, and
+ * `prepare`'s collision check cleared `NumberSeqModule.Kitting` — an
+ * enum-extension that is right there in the index — as "no collision", moments
+ * before a write (#995).
+ *
+ * Same two-step as `lookupSymbolsNocase`, and for the same reason: the exact-case
+ * probe rides idx_name_type (0.2 ms), while `name = ? COLLATE NOCASE` alone
+ * cannot use that BINARY index and scans it — measured at 60 SECONDS on a
+ * production-size DB, which node:sqlite would spend blocking the event loop.
+ */
+export function lookupChildSymbolsNocase(
+  db: DbLike,
+  name: string,
+  limit = 3,
+): SymbolHit[] {
+  if (!name) return [];
+  const exact = db.prepare(
+    `SELECT ${HIT_COLS} FROM symbols s INDEXED BY idx_name_type
+     WHERE s.name = ? AND s.parent_name IS NOT NULL
+     LIMIT ?`,
+  ).all(name, limit) as SymbolHit[];
+  if (exact.length >= limit) return exact;
+
+  const fts = db.prepare(
+    `SELECT ${HIT_COLS} FROM symbols_fts fts
+     JOIN symbols s ON s.id = fts.rowid
+     WHERE symbols_fts MATCH ?
+       AND s.name = ? COLLATE NOCASE AND s.parent_name IS NOT NULL
+     LIMIT ?`,
+  ).all(`{name} : ${ftsPhrase(name)}`, name, limit) as SymbolHit[];
+
+  const key = (r: SymbolHit) => `${r.name}\0${r.type}\0${r.model ?? ''}`;
+  const seen = new Set(exact.map(key));
+  const merged = [...exact];
+  for (const r of fts) {
+    if (!seen.has(key(r))) {
+      seen.add(key(r));
+      merged.push(r);
+    }
+  }
+  return merged.slice(0, limit);
 }

@@ -14,7 +14,19 @@
  * ~35 existing tests are the proof that the rules did not change in the move.
  */
 
-import { getObjectSuffix, getExtensionNamingStyle, deriveExtensionInfix } from './modelClassifier.js';
+import {
+  getObjectSuffix,
+  getExtensionNamingStyle,
+  getExtensionClassNamingStyle,
+  prefixLeadingBaseOf,
+  prefixLeadingClassName,
+  endsWithInfix,
+  deriveExtensionInfix,
+  inferBaseBeforeToken,
+  isAsGivenNamingMode,
+  isNoPrefixMode,
+} from './modelClassifier.js';
+import { COC_BASE_SYMBOL_TYPES, asGivenNameProblem, normalizeObjectName } from './objectNaming.js';
 import {
   matchPrefixCandidate,
   modelWritesLandIn,
@@ -24,6 +36,20 @@ import {
   type PrefixCandidate,
 } from './effectivePrefix.js';
 import { getConfigManager } from './configManager.js';
+import {
+  applyNameFormat,
+  classFormatFor,
+  classFormatsActive,
+  elementFormatActive,
+  extensionNameFormatProblems,
+  formatClassExtensionName,
+  getExtensionNameFormats,
+  normalizeExtensionBaseType,
+  readClassExtensionName,
+  ELEMENT_FORMAT_ENV,
+  UNDEFINED_FORMAT_ENV,
+} from './extensionNameFormat.js';
+import { isReservedKeyword } from '../knowledge/compilerFacts.js';
 import { normalizeModelToken } from './modelToken.js';
 import { lookupSymbolNocase, lookupSymbolsNocase } from './symbolLookup.js';
 
@@ -46,17 +72,27 @@ const EXTENSION_COUNTERPART: Record<string, string> = {
 };
 
 /**
- * A name that can only be an extension: `Base.PrefixExtension` (element extensions) or
+ * A name that can only be an extension: `Base.Suffix` (element extensions) or
  * `BasePrefix_Extension` (class CoC).
+ *
+ * The suffix does NOT have to spell "Extension". This pattern used to require it
+ * (`\w*Extension$`), which made `NumberSeqModule.ConDemoRent` — a perfectly
+ * ordinary enum-extension name — unreadable as an extension, so it was validated
+ * as a plain enum, refused for containing a dot, and "corrected" to
+ * `ConNumberSeqModule.ConDemoRent`: a prefix on the BASE, naming an object that
+ * does not exist (#983). Shipped metadata settles it — `AppCopilotAgentType.Foundation`
+ * and `ModuleAxapta.ApplicationCommon` are Microsoft's own AxEnumExtensions.
+ *
+ * A dot is unambiguous: no non-extension AOT element name may contain one.
  */
-const DOTTED_EXTENSION = /^[A-Za-z]\w*\.\w*Extension$/;
+const DOTTED_EXTENSION = /^[A-Za-z]\w*\.[A-Za-z]\w*$/;
 const UNDERSCORE_EXTENSION = /^[A-Za-z]\w*_Extension$/;
 
 /**
  * Reinterpret `objectType` when the proposed name is unmistakably an extension.
  *
  * Callers reach for the base type — "is this a valid *form* name?" — while proposing
- * `AslFinCore_TaxTransReportChangeLog.AslFinSKExtension`. Validated as a plain form
+ * `ConCore_TaxTransReportChangeLog.ConSKExtension`. Validated as a plain form
  * that trips the "non-extension objects must not contain underscores" rule and comes
  * back as a hard ERROR, which is both wrong and a wasted round trip: run f2e7b71a
  * asked with `form`, was refused, and asked again with `form-extension` (T56 → T59).
@@ -88,6 +124,23 @@ export interface ObjectNamingInput {
   baseObjectName?: string;
   modelPrefix?: string;
   modelName?: string;
+  /**
+   * Whether the object an extension EXTENDS exists, already answered by a caller
+   * that has a better source than this one.
+   *
+   * These rules can only probe the SYMBOL INDEX, while `search`, `get_object_info`
+   * and the write path all prefer the C# bridge. On an instance indexed with
+   * `extractMode: "custom"` the index deliberately holds only custom models, so
+   * the index answer for a Microsoft base enum is "not found in symbol index —
+   * ensure it's indexed": false, and advice that re-indexing can never satisfy.
+   * `undefined` keeps the index probe, which is the only option without a bridge.
+   */
+  baseObjectExists?: boolean;
+  /**
+   * The type of the object an extension class extends (class, table, form, view,
+   * form-datasource …). Selects the extension class name format; never guessed.
+   */
+  baseObjectType?: string;
 }
 
 /** Every verdict the rules reach, before anything decides how to print it. */
@@ -104,6 +157,11 @@ export interface ObjectNamingCheck {
   extensionInfix: string;
   useModelName: boolean;
   namingStyle: string;
+  useModelNameForClass: boolean;
+  usePrefixLeadingForClass: boolean;
+  classNamingStyle: string;
+  /** Set when a configured extension name format judged the name: which rule, and the verdict. */
+  formatNote?: string;
   errors: string[];
   warnings: string[];
   suggestions: string[];
@@ -134,12 +192,27 @@ export async function checkObjectNaming(
     const reinterpreted = reinterpretExtensionType(args.objectType, name);
     if (reinterpreted) {
       args.objectType = reinterpreted.objectType as typeof args.objectType;
-      // The base is the part before the dot; supplying it here keeps the
-      // "baseObjectName is required for extension types" check from firing on a
-      // name that spells its base out.
-      if (!args.baseObjectName && name.includes('.')) {
-        args.baseObjectName = name.slice(0, name.indexOf('.'));
-      }
+    }
+
+    // The base is the part before the dot. Deriving it only after a
+    // reinterpretation punished the caller who named the type CORRECTLY:
+    // `objectType="enum-extension", proposedName="NumberSeqModule.ConDemoRent"`
+    // answered "baseObjectName is required … and it could not be derived", while
+    // the same name under `objectType="enum"` was understood. A dotted name
+    // states its base whichever way the type arrived (#983).
+    if (!args.baseObjectName && DOTTED_EXTENSION.test(name)) {
+      args.baseObjectName = name.slice(0, name.indexOf('.'));
+    }
+
+    // The same courtesy for the UNDERSCORE form. `MyThing_Extension` states its
+    // base just as plainly as `MyThing.ConExtension` does, and without this the
+    // check demanded a parameter the caller had no way to send: `prepare` does
+    // not publish baseObjectName at all, so its answer was
+    // "baseObjectName is required" with no route to supplying one.
+    let baseDerivedFromExtensionWord = false;
+    if (!args.baseObjectName && /_Extension$/i.test(name)) {
+      args.baseObjectName = name.slice(0, name.length - '_Extension'.length);
+      baseDerivedFromExtensionWord = true;
     }
 
     const isExtension = EXTENSION_TYPES.has(args.objectType);
@@ -172,6 +245,11 @@ export async function checkObjectNaming(
       modelWritesLandIn(configManager.getWriteAnchorModel() ?? activeModel, activeModel) ||
       '';
     const useModelName = namingStyle === 'model-name' && !!modelName;
+    // Extension CLASSES may follow a different style from element extensions; the
+    // class-extension branch below asks this one, the element branch asks the above.
+    const classNamingStyle = getExtensionClassNamingStyle();
+    const useModelNameForClass = classNamingStyle === 'model-name' && !!modelName;
+    const usePrefixLeadingForClass = classNamingStyle === 'prefix-leading';
     // The spelling of the model name that may appear INSIDE an object name — what the
     // write path embeds (applyObjectPrefix → normalizeModelToken, #892). Comparing the
     // raw name instead flagged the very name d365fo_file(create) writes and recommended
@@ -193,7 +271,8 @@ export async function checkObjectNaming(
     // suggested name and every startsWith() check below wrong.
     const resolution = resolveEffectivePrefix(modelName);
     const explicitPrefix = args.modelPrefix?.trim() || '';
-    const prefix = explicitPrefix || resolution.prefix || detectModelPrefix(db, name);
+    // naming.prefixSource=none is a decision, not a gap: no guess off the index either.
+    const prefix = explicitPrefix || resolution.prefix || (isNoPrefixMode() ? '' : detectModelPrefix(db, name));
 
     // An explicitly passed prefix is the caller's decision and the only candidate;
     // otherwise every token that could rightfully prefix a name in this workspace
@@ -214,21 +293,129 @@ export async function checkObjectNaming(
     // existing extensions state one (ContosoFinanceSK → "ContosoSK"), else derived.
     const extensionInfix = prefix ? deriveExtensionInfix(prefix, modelName) : '';
 
+    // A base derived from the name still carries the token the name embeds, and that
+    // token is exactly what the rules below look for BETWEEN the base and "_Extension".
+    // Left in place it makes the check vacuous: the canonical `CustTableBku_Extension`
+    // derives base `CustTableBku`, leaving an empty middle, and warns that the name
+    // "does not include the infix Bku" — about a name that plainly does, and that the
+    // write path returns untouched. prepare(mode="create") never sends baseObjectName
+    // (prepareCreate.ts), and validate_object_naming's parameter is optional, so that
+    // warning fired on every correctly named extension class asked about either way.
+    //
+    // Stripping the token beats special-casing the comparison, because the base is
+    // published — validate_object_naming renders "Base Object:" from it and the
+    // suggestions build on it, and the un-stripped form recommended the nonsense
+    // `CustTableBku.BkuExtension`. Matches applyObjectPrefix, which likewise reads a
+    // trailing token as "already prefixed".
+    if (baseDerivedFromExtensionWord && args.baseObjectName) {
+      // Both tokens are tried, the active style's first: a name reaching the check was
+      // written under whichever style was configured THEN, so a model-name name asked
+      // about under the prefix style must still yield the base the writer derives from
+      // it (objectNaming.ts case B), or check and writer name different targets. A name
+      // ending in "_Extension" is a class, so the class style decides which goes first.
+      if (usePrefixLeadingForClass) {
+        // Prefix-leading names carry the token at the START, not the end — the
+        // opposite of what the trailing-strip loop below looks for. The writer's own
+        // derivation, so a leading token is only taken off at a word boundary
+        // (ContactPerson is not Con|tactPerson) and a stale trailing one from the
+        // 'prefix' style is taken off exactly as the writer would.
+        args.baseObjectName = prefixLeadingBaseOf(args.baseObjectName, extensionInfix);
+      } else {
+        const candidates = useModelNameForClass ? [modelToken, extensionInfix] : [extensionInfix, modelToken];
+        const derived = args.baseObjectName;
+        for (const token of candidates) {
+          // As its own word only, exactly as the writer reads it: SalesTable_Extension
+          // under infix "Le" is base SalesTable missing its infix, not SalesTab + "le".
+          if (!token || !endsWithInfix(derived, token)) continue;
+          const stripped = derived.slice(0, derived.length - token.length).replace(/_+$/, '');
+          if (stripped) args.baseObjectName = stripped;
+          break;
+        }
+        // {Base}{Token}{Feature}: the token sits mid-stem, so neither end says where
+        // the base stops. The index does — the same base the writer reads from
+        // [ExtensionOf], so check and writer name the same class. The raw prefix is
+        // tried too, as inferExtendedBase and applyObjectPrefix do: where a model's
+        // learned infix differs from it, a name carrying the prefix is still prefixed.
+        if (args.baseObjectName === derived) {
+          const inferred = inferBaseBeforeToken(derived, [...candidates, prefix.replace(/_+$/, '')], n => {
+            try { return lookupSymbolNocase(db, n, COC_BASE_SYMBOL_TYPES) != null; } catch { return false; }
+          });
+          if (inferred) args.baseObjectName = inferred;
+        }
+      }
+    }
+
+    // A configured extension name format replaces the style rules for this name. It
+    // runs on the name as given — the token stripping above is the styles' reading.
+    const format = isExtension ? checkExtensionNameFormat(name, args.objectType, input.baseObjectName, args.baseObjectType) : null;
+    if (format) {
+      errors.push(...format.errors);
+      warnings.push(...format.warnings);
+      if (format.base) args.baseObjectName = format.base;
+    }
+
+    // naming.prefixSource=as-given (#1134): the convention is the project's, stated in
+    // its instruction file, so rule sets 1 and 2 — prefix, token and placement — do
+    // not apply. What is left is whether the name can be an AOT name at all, the same
+    // check the write path refuses on. The length was reported above.
+    const asGiven = isAsGivenNamingMode();
+    if (asGiven && !format && name.length <= MAX_NAME_LENGTH) {
+      const problem = asGivenNameProblem(name, args.objectType);
+      if (problem) errors.push(problem);
+    }
+
     // Rule set 1: extension naming rules
-    if (isExtension) {
+    if (isExtension && !asGiven && !format) {
       const baseObjectName = args.baseObjectName;
 
       if (!baseObjectName) {
-        errors.push(`baseObjectName is required for extension types (${args.objectType}).`);
+        // Say what the caller can DO. Not every caller publishes this parameter —
+        // prepare does not — so a bare "it is required" is unactionable there.
+        errors.push(
+          `baseObjectName is required for extension types (${args.objectType}), and it could not be ` +
+          `derived from "${name}". Name the extension after its base — "MyBase_Extension" or ` +
+          `"MyBase.${'${'}ModelToken}Extension" — or ask the check directly, which does accept it: ` +
+          `validate_object_naming(objectType="${args.objectType}", proposedName="${name}", baseObjectName="<base>").`,
+        );
       } else {
         if (args.objectType === 'class-extension') {
-          // prefix style → {Base}{Prefix}_Extension; model-name style → {Base}_{ModelToken}_Extension
-          const expectedPattern = useModelName
+          // prefix style → {Base}{Prefix}_Extension; model-name style → {Base}_{ModelToken}_Extension;
+          // prefix-leading style → {Prefix}{Base}_Extension
+          const expectedPattern = useModelNameForClass
             ? `${baseObjectName}_${modelToken}_Extension`
-            : `${baseObjectName}${extensionInfix}_Extension`;
-          const expectedToken = useModelName ? modelToken : extensionInfix;
+            : usePrefixLeadingForClass
+              ? prefixLeadingClassName(baseObjectName, extensionInfix)
+              : `${baseObjectName}${extensionInfix}_Extension`;
+          const expectedToken = useModelNameForClass ? modelToken : extensionInfix;
 
-          if (!name.startsWith(baseObjectName)) {
+          if (usePrefixLeadingForClass) {
+            // The token leads here, so the structural checks run in the opposite
+            // order from the other two styles: base name immediately before
+            // "_Extension", token in front of that.
+            // Case-insensitive: the writer upper-cases a camelCase base's first letter
+            // (CtsoWhsWorkExecute_Extension for whsWorkExecute), and X++ names are
+            // case-insensitive anyway.
+            const expectedSuffix = `${baseObjectName}_Extension`;
+            if (!name.toLowerCase().endsWith(expectedSuffix.toLowerCase())) {
+              errors.push(
+                name.endsWith('_Extension')
+                  ? `Class extension names must have the base class name immediately before '_Extension'.\n  Expected format: ${expectedPattern}`
+                  : `Class extension names must end with '_Extension'.\n  Expected format: ${expectedPattern}`,
+              );
+              if (expectedToken) suggestions.push(`Correct name: ${expectedPattern}`);
+            } else {
+              const lead = name.slice(0, name.length - expectedSuffix.length);
+              if (
+                expectedToken &&
+                lead.toLowerCase() !== expectedToken.toLowerCase() &&
+                !lead.toLowerCase().includes(expectedToken.toLowerCase())
+              ) {
+                warnings.push(
+                  `Extension name does not lead with the extension infix "${extensionInfix}" (EXTENSION_CLASS_NAMING_STYLE=prefix-leading).\n  Current: ${name}\n  Recommended: ${expectedPattern}`,
+                );
+              }
+            }
+          } else if (!name.startsWith(baseObjectName)) {
             errors.push(
               `Class extension names must start with the base class name.\n  Expected format: ${expectedPattern}`,
             );
@@ -246,8 +433,8 @@ export async function checkObjectNaming(
               !middle.toLowerCase().includes(expectedToken.toLowerCase())
             ) {
               warnings.push(
-                useModelName
-                  ? `Extension name does not embed the ${modelTokenPhrase} (EXTENSION_NAMING_STYLE=model-name).\n  Current: ${name}\n  Recommended: ${expectedPattern}`
+                useModelNameForClass
+                  ? `Extension name does not embed the ${modelTokenPhrase} (${classNamingStyle === namingStyle ? 'EXTENSION_NAMING_STYLE' : 'EXTENSION_CLASS_NAMING_STYLE'}=model-name).\n  Current: ${name}\n  Recommended: ${expectedPattern}`
                   : `Extension name does not include model "${modelName || '(unknown)'}"'s extension infix "${extensionInfix}".\n  Current: ${name}\n  Recommended: ${expectedPattern}`,
               );
             }
@@ -258,6 +445,38 @@ export async function checkObjectNaming(
               ? `AOT name for an element extension instead: ${baseObjectName}.${modelToken}`
               : `AOT label for extension file: ${baseObjectName}.${extensionInfix}Extension (if creating table-extension AOT object instead)`,
           );
+
+          // Say what the write path will actually call this. The rules above judge
+          // a name; normalizeObjectName WRITES one, and for an assembled name the
+          // two part company silently — `CustTable_Bku_Table_Extension` passes every
+          // check here and lands on disk as `CustTable_Bku_TableBku_Extension`,
+          // because the trailing "_Extension" makes the whole string read as a base
+          // class and the infix is applied a second time. The caller then looks for
+          // a file under the name it asked for. Same shape as #986/#987, where the
+          // checker and the writer disagreed in the other direction.
+          //
+          // Only when the token both sides use is the same one: an explicitly passed
+          // modelPrefix is not what the writer reads, and a prefix that came from
+          // detectModelPrefix is a guess off the symbol index that resolveObjectPrefix
+          // would not make. Skipped once an error stands, so a rejected name is not
+          // also told what it would have been written as.
+          if (!explicitPrefix && (resolution.prefix || isNoPrefixMode()) && errors.length === 0) {
+            // The base is known here, as it is to the writer from [ExtensionOf].
+            const wouldWrite = normalizeObjectName(name, 'class-extension', modelName || undefined, undefined, { extendedBase: baseObjectName });
+            if (wouldWrite !== name) {
+              warnings.push(
+                `The write path will not use this name as given.
+` +
+                `  Asked for: ${name}
+` +
+                `  d365fo_file(action="create") writes: ${wouldWrite}
+` +
+                `  Pass the element you are extending instead — "${baseObjectName}" — and the ` +
+                `prefix is applied once: ${expectedPattern}`,
+              );
+              suggestions.push(`Name the class after its target: ${expectedPattern}`);
+            }
+          }
         } else if (useModelName) {
           // AOT extensions (table/form/enum/edt), model-name style: {Base}.{ModelToken} — bare
           // model token, no "Extension" word.
@@ -299,11 +518,33 @@ export async function checkObjectNaming(
                 `Extension base (before '.') must exactly match baseObjectName.\n  Expected: ${baseObjectName}.xxx\n  Got: ${basePart}.xxx`,
               );
             }
-            if (!extPart.endsWith('Extension')) {
-              errors.push(
-                `Extension suffix (after '.') must end with 'Extension'.\n  Expected: ${extensionInfix}Extension\n  Got: ${extPart}`,
+            // Both suffix forms are legal AOT, and the platform's own metadata is
+            // the evidence: a census of all 214 packages in PackagesLocalDirectory
+            // finds 1,453 of 2,563 dotted extension names — 57 % — NOT ending in
+            // "Extension" (CustTable.AdvancedQualityManagement,
+            // AppCopilotAgentType.Foundation, ModuleAxapta.ApplicationCommon).
+            // They use the bare model token, which is what
+            // EXTENSION_NAMING_STYLE=model-name produces and what the branch above
+            // treats as correct. The same fact was a warning under one style and a
+            // hard ERROR under the other (#986), and `prepare` printed that ❌ for a
+            // name d365fo_file writes and xppc builds — applyObjectPrefix has always
+            // returned a bare model-token suffix unchanged ("Bare model-name suffix
+            // — return as-is"), so the checker was refusing what the writer supports.
+            //
+            // The house convention still shows: a suffix that is NEITHER form gets a
+            // warning naming both. What is gone is calling a shipped, buildable name
+            // an error and offering to rename it.
+            const isInfixForm = extPart.endsWith('Extension');
+            const isModelTokenForm =
+              !!modelToken && extPart.toLowerCase() === modelToken.toLowerCase();
+            if (!isInfixForm && !isModelTokenForm) {
+              warnings.push(
+                `Extension suffix (after '.') is neither of the two forms the platform uses.\n` +
+                `  Expected: ${extensionInfix}Extension` +
+                (modelToken ? ` (this model's style) or ${modelToken} (bare model name)` : '') +
+                `\n  Got: ${extPart}`,
               );
-            } else if (extensionInfix && !extPart.toLowerCase().startsWith(extensionInfix.toLowerCase())) {
+            } else if (isInfixForm && extensionInfix && !extPart.toLowerCase().startsWith(extensionInfix.toLowerCase())) {
               warnings.push(
                 `Extension suffix should start with model "${modelName || '(unknown)'}"'s infix "${extensionInfix}".\n  Current: ${extPart}\n  Recommended: ${extensionInfix}Extension`,
               );
@@ -321,27 +562,61 @@ export async function checkObjectNaming(
                 ? ['enum']
                 : ['edt'];
 
-        // Case-insensitive: the base object may be spelled with different casing
-        // than the canonical AOT name (#686).
-        const baseExists = lookupSymbolNocase(db, baseObjectName, dbTypes);
-
-        if (!baseExists) {
+        // A caller with a metadata provider has already answered this better than
+        // the index can — see ObjectNamingInput.baseObjectExists.
+        if (args.baseObjectExists === false) {
           warnings.push(
-            `Base object "${baseObjectName}" not found in symbol index for types: ${dbTypes.join(', ')}. Ensure it's indexed.`,
+            `Base object "${baseObjectName}" does not exist as a ${dbTypes.join('/')} ` +
+            `(checked against the metadata provider). An extension of a missing object cannot build.`,
           );
+        } else if (args.baseObjectExists === undefined) {
+          // Case-insensitive: the base object may be spelled with different casing
+          // than the canonical AOT name (#686).
+          const baseExists = lookupSymbolNocase(db, baseObjectName, dbTypes);
+          if (!baseExists) {
+            warnings.push(
+              `Base object "${baseObjectName}" not found in the symbol index for types: ${dbTypes.join(', ')}. ` +
+              `If the base is a standard Microsoft object this may just mean the index is scoped to custom ` +
+              `models (extractMode "custom") — confirm with get_object_info before treating it as missing.`,
+            );
+          }
         }
       }
     }
 
+    // Under a format, rule set 1 is skipped, and with it its base probe — which still
+    // belongs here: an extension of a missing object cannot build, whatever its name.
+    if (format?.base && format.errors.length === 0) {
+      const classBase = normalizeExtensionBaseType(args.baseObjectType);
+      const probeType = args.objectType === 'class-extension'
+        ? (classBase === 'class' || classBase === 'table' || classBase === 'form' ? classBase : undefined)
+        : args.objectType.replace(/-extension$/, '');
+      if (probeType && args.baseObjectExists === false) {
+        warnings.push(`Base object "${format.base}" does not exist as a ${probeType} (checked against the metadata provider).`);
+      } else if (probeType && args.baseObjectExists === undefined && !lookupSymbolNocase(db, format.base, [probeType])) {
+        warnings.push(
+          `Base object "${format.base}" not found in the symbol index as a ${probeType}. If it is a standard object ` +
+          `the index may be scoped to custom models — confirm with get_object_info before treating it as missing.`,
+        );
+      }
+    }
+
     // Rule set 2: new object naming rules
-    if (!isExtension) {
+    if (!isExtension && !asGiven) {
       /** The candidate prefix the name turned out to carry, once one is found. */
       let separator: PrefixCandidate | null = null;
 
       // Underscores are allowed only as a prefix separator: {Prefix}_{Rest}
       // (e.g. valid "MY_VendPaymTermsMaintain", invalid "MYVendPaymTerms_Helper").
-      if (name.includes('_')) {
-        const underscoreIdx = name.indexOf('_');
+      // A configured suffix may carry its own separator (EXTENSION_SUFFIX="_ABC" →
+      // CustomerSettings_ABC); that underscore is the suffix's, not a stray one.
+      const suffixToken = getObjectSuffix();
+      const nameWithoutSuffix =
+        suffixToken && name.toLowerCase().endsWith(suffixToken.toLowerCase()) && name.length > suffixToken.length
+          ? name.slice(0, name.length - suffixToken.length)
+          : name;
+      if (nameWithoutSuffix.includes('_')) {
+        const underscoreIdx = nameWithoutSuffix.indexOf('_');
         const beforeUnderscore = name.slice(0, underscoreIdx);
         // Matched against every candidate prefix, not just the winning one: while
         // the model's own naming and EXTENSION_PREFIX disagree, "Other_MyObject"
@@ -351,10 +626,14 @@ export async function checkObjectNaming(
         separator = matchPrefixCandidate(beforeUnderscore, candidates);
         if (!separator) {
           errors.push(
-            `Non-extension objects must not contain underscores. ` +
-              `The only allowed underscore is as a prefix separator: ` +
-              `${prefix ? prefix + '_MyObject' : 'Prefix_MyObject'}. ` +
-              `For extension classes use: VendTable${prefix || 'Prefix'}_Extension.`,
+            isNoPrefixMode()
+              ? `Non-extension objects must not contain underscores. With naming.prefixSource=none the only ` +
+                `allowed one belongs to a configured suffix (naming.suffix="_ABC" → MyObject_ABC). ` +
+                `For extension classes use: VendTable_${modelToken || 'ModelName'}_Extension.`
+              : `Non-extension objects must not contain underscores. ` +
+                `The only allowed underscore is as a prefix separator: ` +
+                `${prefix ? prefix + '_MyObject' : 'Prefix_MyObject'}. ` +
+                `For extension classes use: VendTable${prefix || 'Prefix'}_Extension.`,
           );
         }
       }
@@ -384,8 +663,11 @@ export async function checkObjectNaming(
         }
       }
 
+      // The role suffixes below sit before a configured EXTENSION_SUFFIX, which the
+      // writer appends last (CustomerExportEntity_ABC is an entity name, not one
+      // missing "Entity").
       if (args.objectType === 'security-privilege') {
-        if (!/(View|Maintain|Delete|Admin|Invoke|Approve|FullControl)$/.test(name)) {
+        if (!/(View|Maintain|Delete|Admin|Invoke|Approve|FullControl)$/.test(nameWithoutSuffix)) {
           warnings.push(
             `Security privileges typically end with an action suffix: View, Maintain, Delete, Admin, Invoke, Approve, or FullControl.\n  Examples: ${name}View, ${name}Maintain`,
           );
@@ -394,7 +676,7 @@ export async function checkObjectNaming(
 
       if (args.objectType === 'security-duty') {
         if (
-          !/(Maintain|View|Inquire|Admin|Approve|Process)$/.test(name) &&
+          !/(Maintain|View|Inquire|Admin|Approve|Process)$/.test(nameWithoutSuffix) &&
           !(name.toLowerCase().includes('maintain') || name.toLowerCase().includes('view'))
         ) {
           warnings.push(`Security duties typically end with: Maintain, View, Inquire, Admin, Approve, or Process.`);
@@ -402,7 +684,7 @@ export async function checkObjectNaming(
       }
 
       if (args.objectType === 'data-entity') {
-        if (!name.endsWith('Entity')) {
+        if (!nameWithoutSuffix.endsWith('Entity')) {
           warnings.push(`Data entity names typically end with 'Entity'. Recommendation: ${name}Entity`);
           suggestions.push(`Data entity name: ${name}Entity`);
         }
@@ -412,7 +694,7 @@ export async function checkObjectNaming(
         // The AxReport name itself carries no suffix; what matters is that the
         // companion classes follow the role-suffix convention, so hand the full
         // roster to the caller in one place.
-        if (/(DP|Contract|Controller|UIBuilder|Tmp)$/.test(name)) {
+        if (/(DP|Contract|Controller|UIBuilder|Tmp)$/.test(nameWithoutSuffix)) {
           warnings.push(
             `"${name}" ends with a report COMPANION-class suffix — the AxReport itself is normally the bare document name ` +
             `(the suffixed names belong to its classes/table).`,
@@ -471,6 +753,10 @@ export async function checkObjectNaming(
     extensionInfix,
     useModelName,
     namingStyle,
+    useModelNameForClass,
+    usePrefixLeadingForClass,
+    classNamingStyle,
+    formatNote: format?.note,
     errors,
     warnings,
     suggestions,
@@ -520,4 +806,111 @@ function detectModelPrefix(db: any, proposedName: string): string {
   } catch {
     return '';
   }
+}
+
+/** What a configured extension name format says about one proposed name. */
+interface ExtensionFormatCheck {
+  errors: string[];
+  warnings: string[];
+  /** The extended object, when the name or the caller states it. */
+  base?: string;
+  /** The rule that judged the name, for the rendering. */
+  note: string;
+}
+
+/**
+ * Judge `name` by the configured extension name formats, or return null when no
+ * format applies to `objectType` (the style rules then run, as before).
+ *
+ * Where a format is defined the name must be exactly what it produces; only the
+ * base part compares case-insensitively, as X++ names do. Where none is — a base
+ * type without a format, under either EXTENSION_NAME_FORMAT_UNDEFINED value — any
+ * name is accepted that the compiler accepts: an identifier ending in _Extension,
+ * within the AOT length, not a reserved word. With no base type at all the name
+ * passes when some format produces it, and is otherwise only warned about: the
+ * format to hold it to depends on a type nobody stated.
+ */
+function checkExtensionNameFormat(
+  name: string,
+  objectType: string,
+  baseObjectName: string | undefined,
+  baseObjectType: string | undefined,
+): ExtensionFormatCheck | null {
+  const isClass = objectType === 'class-extension';
+  if (isClass ? !classFormatsActive() : !elementFormatActive()) return null;
+  const problems = extensionNameFormatProblems().filter(p => !p.startsWith(UNDEFINED_FORMAT_ENV));
+  if (problems.length > 0) return { errors: problems, warnings: [], note: 'the configured format cannot be used' };
+
+  if (!isClass) {
+    const format = getExtensionNameFormats().element;
+    const stated = name.includes('.') ? name.slice(0, name.indexOf('.')) : undefined;
+    const base = stated && baseObjectName && stated.toLowerCase() === baseObjectName.toLowerCase()
+      ? stated
+      : baseObjectName || stated;
+    const note = `${ELEMENT_FORMAT_ENV}="${format}"`;
+    if (!base) {
+      return {
+        errors: [`Name does not follow ${note}: no base before a dot. Expected: ${applyNameFormat(format, '<Base>')}`],
+        warnings: [],
+        note,
+      };
+    }
+    const expected = applyNameFormat(format, base);
+    return name === expected
+      ? { errors: [], warnings: [], base, note }
+      : { errors: [`Name does not follow ${note}.\n  Expected: ${expected}`], warnings: [], base, note };
+  }
+
+  const type = normalizeExtensionBaseType(baseObjectType);
+  const rule = classFormatFor(type);
+  const definedType = type === 'class' || type === 'table' || type === 'form';
+  if (type && definedType && rule.format !== undefined) {
+    // The base, from the reading under this type's format — else under another one,
+    // so a name in the wrong format still yields the name it should have.
+    const readings = readClassExtensionName(name, baseObjectName);
+    const reading = readings.find(r => r.format === rule.format) ?? readings[0];
+    const base = reading?.base ?? baseObjectName;
+    const note = `${rule.setting}="${rule.format}" + _Extension (${type})`;
+    if (!base) {
+      return {
+        errors: [`Name does not follow ${note}.\n  Expected: ${formatClassExtensionName(rule.format, '<Base>')}`],
+        warnings: [],
+        note,
+      };
+    }
+    const expected = formatClassExtensionName(rule.format, base);
+    return name === expected
+      ? { errors: [], warnings: [], base, note }
+      : { errors: [`Name does not follow ${note}.\n  Expected: ${expected}`], warnings: [], base, note };
+  }
+
+  // No format for this case: what the compiler accepts is all that is asked.
+  const validity = [asGivenNameProblem(name, 'class-extension')].filter((p): p is string => !!p);
+  if (isReservedKeyword(name)) validity.push(`"${name}" is a reserved X++ keyword.`);
+  if (type) {
+    return {
+      errors: validity,
+      warnings: [],
+      base: baseObjectName,
+      note: `no format for ${type} extension classes — any valid class name ending in _Extension`,
+    };
+  }
+  const reading = readClassExtensionName(name, baseObjectName)[0];
+  if (reading) {
+    return {
+      errors: validity,
+      warnings: [],
+      base: reading.base,
+      note: `${reading.setting}="${reading.format}" + _Extension (read from the name; pass baseObjectType to check it against its type)`,
+    };
+  }
+  return {
+    errors: validity,
+    warnings: [
+      `"${name}" matches no configured extension class name format. Pass baseObjectType (class | table | form) ` +
+      `to check it against that type's format; for other base types any valid class name is accepted.`,
+    ],
+    base: baseObjectName,
+    note: 'no base type given',
+  };
 }

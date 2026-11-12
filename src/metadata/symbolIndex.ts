@@ -7,10 +7,12 @@ import Database, { type Statement } from '../database/sqlite.js';
 import { Worker } from 'node:worker_threads';
 import * as fs from 'fs';
 import * as path from 'path';
+import { gzipSync } from 'node:zlib';
 import type { XppSymbol } from './types.js';
 import { renderMethodSignature } from './xppDeclaration.js';
 import { isStandardModel } from '../utils/modelClassifier.js';
 import { labelIdSpellings, parseLabelReference } from '../utils/labelReference.js';
+import { normalizeLabelText } from '../utils/labelText.js';
 import { c, log } from '../utils/terminalUi.js';
 
 /**
@@ -23,6 +25,18 @@ const isCI = (): boolean => {
 
 /** How many distinct queries keep a memoized "did you mean" candidate pool. */
 const SUGGESTION_CACHE_ENTRIES = 32;
+
+/**
+ * Case-insensitive order with the exact spelling as tie-break, so two calls on
+ * the same rows always agree. Plain code-unit comparison, not localeCompare:
+ * the order must not depend on the process locale.
+ */
+function compareIgnoreCase(a: string, b: string): number {
+  const x = a.toLowerCase();
+  const y = b.toLowerCase();
+  if (x !== y) return x < y ? -1 : 1;
+  return a === b ? 0 : a < b ? -1 : 1;
+}
 
 /**
  * A multi-word query, split into the substrings a symbol name must ALL contain.
@@ -65,6 +79,235 @@ export interface ExtensionMetadataRecord {
   model: string;
 }
 
+/**
+ * Construction-time switches for the deferred file_path index builds.
+ *
+ * The defaults describe the long-running server: build in the background, treat
+ * anything over 200 MB as big enough to be worth a thread. A one-shot CLI wants
+ * the opposite of both — see scripts/build-database.ts.
+ */
+export interface XppSymbolIndexOptions {
+  /**
+   * Dispatch large index builds to a worker thread (default true).
+   *
+   * Set false in one-shot scripts. A worker writes through a SECOND connection to
+   * the same file, which cannot coexist with `locking_mode = EXCLUSIVE` on the
+   * writer — the build script takes that lock and the worker (or the writer,
+   * depending on who gets there first) fails with SQLITE_BUSY. Blocking the event
+   * loop, the reason the worker exists at all, costs a CLI nothing.
+   */
+  backgroundIndexBuilds?: boolean;
+  /**
+   * Skip the file_path index builds during construction; the caller runs
+   * ensureDeferredIndexes() itself once its bulk load is done (default false).
+   *
+   * Building them up front makes a bulk load maintain two extra B-trees per row,
+   * and on a full rebuild the work is thrown away by clear() anyway.
+   */
+  deferFilePathIndexes?: boolean;
+  /** Byte size at which a DB is "large" enough to hand its index build to a worker. */
+  largeDbThresholdBytes?: number;
+}
+
+/**
+ * Where an index build has got to, for a caller that has to tell someone.
+ *
+ * Coarse on purpose: the phases are the three things that take minutes, and a
+ * per-file counter would post thousands of messages to say what "model 7 of 32"
+ * already says.
+ */
+export interface IndexProgress {
+  /** `scanning` sizes the models, `indexing` walks one, `fts` rebuilds the index. */
+  phase: 'scanning' | 'indexing' | 'fts';
+  /** The model being indexed; absent in the phases that are not per-model. */
+  model?: string;
+  /** 1-based position of `model` in the build order. */
+  modelIndex?: number;
+  modelCount: number;
+}
+
+/**
+ * How many regular (non-extension) object names the prefix sample may draw.
+ *
+ * inferPrefixFromObjectNames needs MIN_SAMPLE (4) of them and decides on a 60 %
+ * coverage threshold, so a few dozen settle the question as well as a few hundred
+ * — and this is the band that costs, since a model's extensions are counted in
+ * tens while its classes and tables run to thousands.
+ */
+export const REGULAR_NAME_SAMPLE = 60;
+
+/** How many evenly spaced runs the regular band is read in — see readModelObjectNames. */
+export const REGULAR_SAMPLE_PROBES = 8;
+
+/**
+ * The object types whose original XML object_source keeps: the top-level types the full
+ * build indexes. Extensions are left out — their rows hang off the base object, so no
+ * reader resolves them by name and a stored copy could never be read or cleaned up.
+ */
+export const STORED_SOURCE_TYPES: ReadonlySet<string> = new Set([
+  'class', 'table', 'form', 'query', 'view', 'enum', 'edt', 'report', 'map', 'macro',
+  'security-privilege', 'security-duty', 'security-role', 'security-policy',
+  'menu-item-display', 'menu-item-action', 'menu-item-output',
+  'service', 'service-group', 'configuration-key', 'license-code',
+]);
+
+/** The little of a database handle this read needs, so a CLI can pass its own. */
+export interface ModelNameReadDb {
+  prepare(sql: string): { all(...params: unknown[]): unknown[] };
+}
+
+/**
+ * Top-level object names belonging to one model — the evidence from which a
+ * model's naming prefix is inferred (see utils/modelPrefixInference.ts).
+ *
+ * Module-level and db-injected rather than a method, because `doctor` reads the
+ * same evidence over its own read-only connection. It used to do that with its
+ * own copy of the query, and the copy drifted: it kept the plain
+ * `parent_name IS NULL`, missed both bands, and asked for 400 names — so the
+ * command a user runs BECAUSE the server seems stuck took the same eight
+ * minutes, and inferred its prefix from a different sample than the server it
+ * was diagnosing. One implementation is the fix for both.
+ *
+ * Deliberately narrow and bounded: only `name`, capped at `limit`. Reading whole
+ * rows here would pull source snippets across the wire and turn a 450 ms lookup
+ * into a slow one.
+ *
+ * Extension objects are included on purpose — a dot-notation extension states the
+ * model's infix outright — but `parent_name IS NULL` had been quietly excluding
+ * them, because an extension ELEMENT is stored as a child of the base object it
+ * extends. On ContosoFinanceSK that hid 34 of 36: the model spells its extensions
+ * "…ConSKExtension" 35 times and "…ConSkExtension" once, yet inference saw
+ * two names, one of each, fell under the 60 % threshold and derived "ConSk"
+ * from the regular token instead — flattening the "SK" country code. This server
+ * then WROTE a ConSk extension, which became one of the two visible names, so
+ * the wrong answer was feeding itself. Members ('method', 'field') are excluded by
+ * type, which is what this clause was reaching for.
+ *
+ * The sample is drawn in two BANDS rather than as one `LIMIT` over the union,
+ * because a model with more names than `limit` otherwise lets SQLite decide which
+ * ones inference sees — no ORDER BY means no defined subset, and inference is
+ * threshold-based (MIN_COVERAGE 60 %), so a skewed sample can flip the answer.
+ * The bands also protect the signal: extensions are rare and state the infix
+ * outright, regular objects are many and carry the leading token, and
+ * inferPrefixFromObjectNames needs BOTH — a single window ordered any way at all
+ * would let the larger band crowd the other one out entirely. Each band is capped
+ * at half the budget, gives back what it does not use, and is read in a fixed
+ * order so the same model always yields the same sample — a silent, self-reinforcing
+ * failure otherwise, since this server writes names with the inferred prefix and
+ * those names become evidence for the next inference.
+ *
+ * The regular band is capped well below its share of the budget
+ * (REGULAR_NAME_SAMPLE), because it is the expensive half and the cheap half
+ * carries most of the signal: extensions state the infix outright, while regular
+ * objects only have to clear MIN_SAMPLE (4) and MIN_COVERAGE (60 %) for the
+ * leading token. Reading 400 of them to settle a 4-name question was paid on the
+ * first call of every session. They cannot be dropped altogether — the underscore
+ * form ("ConSK_" vs "ConSK") appears in no extension name, so only a regular
+ * object can decide it.
+ *
+ * The regular band is SPREAD across the model rather than read from its start
+ * (#1164). Sixty names in (type, name) order are the model's first sixty classes
+ * alphabetically, and a minority prefix that sorts early fills all of them: in a
+ * 3,800-object model where 69 names start "xyz3PL", digits sort before letters,
+ * the sample held 53 of them, and inference answered "xyz3PL" over the "xyz" the
+ * other 3,700 carry. So the band is read as REGULAR_SAMPLE_PROBES short runs,
+ * each starting at an evenly spaced rowid inside the model. The full build
+ * inserts a model type by type and file by file, so evenly spaced rowids land at
+ * evenly spaced points through every type's alphabet. Still deterministic, and
+ * each run is a seek on idx_symbols_model (model, rowid) that stops at its limit
+ * — measured on the production DB at 0.5–1.2 s cold for the largest Microsoft
+ * models and ~2 ms warm, against a full pass over the model for any "every Nth
+ * row" query (57 s cold on Foundation).
+ */
+export function readModelObjectNames(db: ModelNameReadDb, model: string, limit = 400): string[] {
+  if (!model) return [];
+  if (limit <= 0) return [];
+
+  const extensionBand = (cap: number): string[] => {
+    if (cap <= 0) return [];
+    const rows = db
+      .prepare(
+        `SELECT name FROM symbols
+           WHERE model = ?
+             AND type LIKE '%-extension'
+             AND type NOT IN ('method', 'field')
+           ORDER BY type, name
+           LIMIT ?`
+      )
+      .all(model, cap) as Array<{ name: string }>;
+    return rows.map(r => r.name);
+  };
+
+  const regularBand = (cap: number): string[] => {
+    if (cap <= 0) return [];
+    const names = new Set<string>();
+    try {
+      spreadRegularNames(cap, names);
+    } catch { /* no idx_symbols_model on this DB — the ordered read below still answers */ }
+    // A model with fewer regular objects than the cap, or runs that overlapped:
+    // top up in (type, name) order, which on such a model is all of it.
+    if (names.size < cap) {
+      const rows = db.prepare(
+        `SELECT name FROM symbols
+           WHERE model = ?
+             AND type NOT LIKE '%-extension'
+             AND +parent_name IS NULL
+             AND type NOT IN ('method', 'field')
+           ORDER BY type, name
+           LIMIT ?`,
+      ).all(model, cap) as Array<{ name: string }>;
+      for (const r of rows) if (names.size < cap) names.add(r.name);
+    }
+    return [...names];
+  };
+
+  const spreadRegularNames = (cap: number, names: Set<string>): void => {
+    const edge = (direction: 'ASC' | 'DESC'): number | undefined =>
+      (db.prepare(
+        `SELECT id FROM symbols INDEXED BY idx_symbols_model
+           WHERE model = ? ORDER BY id ${direction} LIMIT 1`,
+      ).all(model) as Array<{ id: number }>)[0]?.id;
+    const lo = edge('ASC');
+    const hi = edge('DESC');
+    if (lo === undefined || hi === undefined) return;
+
+    // Unary + on parent_name, for the same reason as searchCustomExtensions'
+    // `+type IN (…)`: written plainly, `parent_name IS NULL` makes the planner
+    // choose idx_symbols_parent_name, whose ANALYZE stats claim ~13 rows per
+    // value. NULL is not one value — it is every top-level object of every
+    // model, 180,664 of the 1,188,748 rows on the production DB, against 274
+    // for the one model being asked about. Measured on that DB: 483 s cold and
+    // 632 ms warm on the parent_name plan, against 17 ms on the model plan —
+    // the difference between a first call that looks like a hung server and
+    // one that answers. The index is forced here regardless, because the rowid
+    // seek is the whole point of the query; the guard stays for whoever copies it.
+    const run = db.prepare(
+      `SELECT name FROM symbols INDEXED BY idx_symbols_model
+         WHERE model = ? AND id >= ?
+           AND type NOT LIKE '%-extension'
+           AND +parent_name IS NULL
+           AND type NOT IN ('method', 'field')
+         ORDER BY id
+         LIMIT ?`,
+    );
+    const perRun = Math.ceil(cap / REGULAR_SAMPLE_PROBES);
+    for (let i = 0; i < REGULAR_SAMPLE_PROBES && names.size < cap; i++) {
+      const anchor = lo + Math.floor((i * (hi - lo + 1)) / REGULAR_SAMPLE_PROBES);
+      for (const r of run.all(model, anchor, perRun) as Array<{ name: string }>) {
+        if (names.size < cap) names.add(r.name);
+      }
+    }
+  };
+
+  // Extensions first so their (smaller) band can hand its leftover budget to the
+  // regular one; the reverse would let a large model spend the whole budget on
+  // regular objects before the infix evidence is ever read.
+  const half = Math.max(1, Math.ceil(limit / 2));
+  const extensionNames = extensionBand(half);
+  const regularNames = regularBand(Math.min(REGULAR_NAME_SAMPLE, limit - extensionNames.length));
+  return [...extensionNames, ...regularNames];
+}
+
 export class XppSymbolIndex {
   public db: Database; // Public for direct pragma access in build scripts
   public labelsDb: Database; // Separate DB for labels (performance optimization)
@@ -89,7 +332,7 @@ export class XppSymbolIndex {
   // Symbol-count scans are expensive (full index scan of 1M+ rows, 30-60 s
   // cold) — memoize the result and compute it off-thread (see getSymbolCounts).
   private dbPath: string;
-  // Needed alongside dbPath so ensureFilePathIndexes() can size the labels DB
+  // Needed alongside dbPath so ensureDeferredIndexes() can size the labels DB
   // and hand its path to the background index builder.
   private labelsDbPath: string = ':memory:';
   private symbolCountsCache: SymbolCounts | null = null;
@@ -103,6 +346,15 @@ export class XppSymbolIndex {
   // Per-connection prepared-statement cache.  Prepared statements are bound to
   // their originating connection and cannot be shared across connections.
   private perConnStmtCache = new WeakMap<Database, Map<string, Statement>>();
+  // See XppSymbolIndexOptions. Held as fields so ensureDeferredIndexes() reads the
+  // same answer whether it runs from the constructor or from a build script later.
+  private backgroundIndexBuilds: boolean;
+  private deferFilePathIndexes: boolean;
+  private largeDbThresholdBytes: number;
+  // Index-build workers still running. closeReadPool() cannot drain these (it only
+  // owns the read pool), so track them to warn about the EXCLUSIVE-lock race and to
+  // tear them down in close().
+  private pendingIndexWorkers = new Set<Worker>();
 
   /**
    * Directory holding the metadata databases. Sibling marker files (the blob-download
@@ -112,8 +364,11 @@ export class XppSymbolIndex {
     return path.dirname(this.dbPath);
   }
 
-  constructor(dbPath: string, labelsDbPath?: string) {
+  constructor(dbPath: string, labelsDbPath?: string, options: XppSymbolIndexOptions = {}) {
     this.dbPath = dbPath;
+    this.backgroundIndexBuilds = options.backgroundIndexBuilds !== false;
+    this.deferFilePathIndexes = options.deferFilePathIndexes === true;
+    this.largeDbThresholdBytes = options.largeDbThresholdBytes ?? 200 * 1024 * 1024;
     // Ensure database directory exists
     const dbDir = path.dirname(dbPath);
     if (!fs.existsSync(dbDir)) {
@@ -205,13 +460,32 @@ export class XppSymbolIndex {
     return this.readPool[this.readPoolRR++ % this.readPool.length];
   }
 
+  /** True while a background file_path index build is still running. */
+  hasPendingIndexBuilds(): boolean {
+    return this.pendingIndexWorkers.size > 0;
+  }
+
   /**
    * Close and drain all read-pool connections.
    * Must be called before setting locking_mode = EXCLUSIVE on the writer
    * connection (e.g. in build scripts) — SQLite cannot grant EXCLUSIVE while
    * any other connection (even read-only, even in-process) holds a shared lock.
+   *
+   * The read pool is NOT the only other connection this class opens: an index
+   * build dispatched to a worker holds a writer connection to the same file, and
+   * this method cannot drain it (worker shutdown is asynchronous; this is not).
+   * Callers that take an EXCLUSIVE lock must construct with
+   * `backgroundIndexBuilds: false` so no such worker ever exists — the warning
+   * below is the tripwire for the ones that forget.
    */
   closeReadPool(): void {
+    if (this.pendingIndexWorkers.size > 0) {
+      console.error(
+        `[SymbolIndex] closeReadPool() with ${this.pendingIndexWorkers.size} background index ` +
+        `build(s) still running — these hold their own write connections and will contend ` +
+        `with locking_mode = EXCLUSIVE. Construct with { backgroundIndexBuilds: false }.`
+      );
+    }
     for (const conn of this.readPool) {
       try { conn.close(); } catch { /* ignore */ }
     }
@@ -410,8 +684,7 @@ export class XppSymbolIndex {
       CREATE INDEX IF NOT EXISTS idx_symbols_type ON symbols(type);
       CREATE INDEX IF NOT EXISTS idx_symbols_model ON symbols(model);
       CREATE INDEX IF NOT EXISTS idx_symbols_pattern_type ON symbols(pattern_type);
-      CREATE INDEX IF NOT EXISTS idx_symbols_parent_name ON symbols(parent_name);
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_symbols_unique 
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_symbols_unique
         ON symbols(name, type, COALESCE(parent_name, ''), model);
       
       -- Composite indexes for common query patterns (major speed boost)
@@ -424,6 +697,29 @@ export class XppSymbolIndex {
       -- Index for extends_class lookups (CoC extension discovery)
       CREATE INDEX IF NOT EXISTS idx_extends_class ON symbols(extends_class) WHERE extends_class IS NOT NULL;
     `);
+
+    // idx_symbols_parent_name ON symbols(parent_name) is DROPPED, not created.
+    //
+    // It earned no query and cost several. Every legitimate lookup of a member
+    // by its owner goes through a partial index — verified on the production DB
+    // (1,188,748 rows), where `parent_name = ?`, `parent_name = ? AND type = ?`
+    // and `type = ? AND parent_name = ?` all plan on idx_parent_type_name
+    // (covering) or idx_type_parent. The ONE shape that chose the bare index was
+    // `parent_name IS NULL`, which is the shape it must never serve: NULL is not
+    // a value here, it is the marker on every top-level object of every model —
+    // 180,664 rows against the 274 of the model actually being asked about — yet
+    // ANALYZE prices the term like an equality (~13 rows) and the planner takes
+    // it. That misprice is what made a first `get_workspace_info` take 483 s.
+    //
+    // 1.17.3 defused the known instance with a unary `+`. This removes the
+    // loaded gun: with no index on the column, no future query can be captured
+    // by it. The `+` guards stay where they are — they cost nothing, they
+    // document the hazard, and they still hold on a database built before this.
+    //
+    // Cheap to apply: DROP INDEX frees the index's pages without reading the
+    // table, so an existing database pays no scan for the migration. Runs on the
+    // writer only — read-pool connections are opened readonly and never come here.
+    this.db.exec(`DROP INDEX IF EXISTS idx_symbols_parent_name;`);
 
     // Create code_patterns table for pattern analysis
     this.db.exec(`
@@ -571,6 +867,21 @@ export class XppSymbolIndex {
       CREATE INDEX IF NOT EXISTS idx_form_patterns_model ON form_patterns(model);
     `);
 
+    // Object Source — every object's original XML, gzipped, so a host that has only this
+    // database (no AOT files, no extracted JSON) can still read its definition. Keyed by
+    // symbols.type because names repeat across types. It replaces the forms-only
+    // form_source, which this version neither writes nor reads.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS object_source (
+        object_type TEXT NOT NULL,
+        name TEXT NOT NULL,
+        model TEXT NOT NULL COLLATE NOCASE,
+        xml_gz BLOB NOT NULL,
+        indexed_at TEXT NOT NULL,
+        PRIMARY KEY (object_type, name, model)
+      );
+    `);
+
     // EDT Metadata - for EDT suggestion and validation
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS edt_metadata (
@@ -677,6 +988,20 @@ export class XppSymbolIndex {
       );
     `);
 
+    // The mtime each file had when it was last indexed incrementally. last_indexed_at
+    // is one global value that every write bumps, so it cannot say which files of a
+    // model changed since THEY were read; update_symbol_index(model) compares each
+    // file's mtime with its own row instead. Rows exist only for files an incremental
+    // pass indexed, so a model's first pass re-reads every file once.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS indexed_files (
+        file_path TEXT PRIMARY KEY COLLATE NOCASE,
+        mtime_ms REAL NOT NULL,
+        model TEXT NOT NULL COLLATE NOCASE
+      );
+      CREATE INDEX IF NOT EXISTS idx_indexed_files_model ON indexed_files(model);
+    `);
+
     // Property stats: distribution of metadata property values across STANDARD models,
     // used for data-driven BP rules in validate_xpp instead of hardcoded tables.
     // Presence is encoded via special values '(present)' / '(absent)'.
@@ -757,6 +1082,17 @@ export class XppSymbolIndex {
       CREATE INDEX IF NOT EXISTS idx_mm_table ON map_mappings(mapping_table);
       CREATE INDEX IF NOT EXISTS idx_mm_model ON map_mappings(model);
     `);
+    // Migrate old indexes once: retain the latest duplicate binding.
+    if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_mm_binding'").get()) {
+      this.db.transaction(() => {
+        this.db.exec(`
+          DELETE FROM map_mappings WHERE id NOT IN (
+            SELECT MAX(id) FROM map_mappings GROUP BY map_name, mapping_table, model
+          );
+          CREATE UNIQUE INDEX idx_mm_binding ON map_mappings(map_name, mapping_table, model);
+        `);
+      })();
+    }
 
     // Security policies (row-level / OLS)
     // Indexed by primary table so get_security_coverage_for_object can report
@@ -792,7 +1128,9 @@ export class XppSymbolIndex {
       CREATE INDEX IF NOT EXISTS idx_md_model ON macro_defines(model);
     `);
 
-    this.ensureFilePathIndexes();
+    if (!this.deferFilePathIndexes) {
+      this.ensureDeferredIndexes();
+    }
   }
 
   /**
@@ -802,7 +1140,7 @@ export class XppSymbolIndex {
    * `idx_labels_unique` is NOT in here — it enforces the dedupe that
    * INSERT OR REPLACE relies on and has to stay live through the load.
    *
-   * The two file_path entries are also created on demand by ensureFilePathIndexes()
+   * The two file_path entries are also created on demand by ensureDeferredIndexes()
    * (which adds the large-DB worker dispatch that startup needs); this list is the
    * single definition of their SQL so the two paths cannot drift apart.
    */
@@ -829,7 +1167,7 @@ export class XppSymbolIndex {
     },
   ];
 
-  /** The subset created at schema-init time; the file_path_id index is left to ensureFilePathIndexes(). */
+  /** The subset created at schema-init time; the file_path_id index is left to ensureDeferredIndexes(). */
   private static readonly LABEL_SECONDARY_INDEX_SQL = XppSymbolIndex.LABEL_SECONDARY_INDEXES
     .filter(i => i.name !== 'idx_labels_file_path_id')
     .map(i => i.sql)
@@ -843,7 +1181,7 @@ export class XppSymbolIndex {
    * a ~130-character absolute path. Measured on a 400 K-row / 150-model reproduction
    * of this exact write path: 17.2 s with the indexes live versus 10.6 s dropping
    * these seven and rebuilding them at the end (the insert itself, 14.9 s → 4.4 s).
-   * This is the same trade the symbols side already makes in ensureFilePathIndexes().
+   * This is the same trade the symbols side already makes in ensureDeferredIndexes().
    *
    * Build-time only. Do NOT call this on a server that is answering queries — label
    * search degrades to a full scan until createLabelSecondaryIndexes() finishes.
@@ -879,25 +1217,41 @@ export class XppSymbolIndex {
   }
 
   /**
-   * Index `symbols.file_path` and `labels.file_path`.
+   * The indexes built AFTER the schema exists rather than with it.
    *
-   * Both are the lookup key of removeSymbolsByFile()/removeLabelsByFile(), which
-   * every update_symbol_index, undo_last_modification and resync runs first.
-   * Unindexed, each of those calls scans the entire table — measured on the 2 GB
-   * production DB at 319 s (the SELECT of object names) + 173 s (the DELETE) for
-   * indexing a SINGLE new object, versus 0 ms once the index exists. That is why
-   * indexing one freshly created object cost as much as a rebuild.
+   * Deliberately not part of the CREATE INDEX block above, and all for one
+   * reason: building any of these over an already-populated production table
+   * takes seconds to minutes, node:sqlite is synchronous, and inline on the main
+   * thread that is the whole of startup — the failure mode that makes MCP
+   * clients time out and kill the server. So each is instant on an empty or
+   * small database (a fresh build, the test suite, :memory:) and handed to a
+   * worker thread on a large existing one, where until it lands the queries
+   * concerned simply stay as slow as they already were.
    *
-   * Deliberately not part of the CREATE INDEX block above. node:sqlite is
-   * synchronous, and building this index over an already-populated production
-   * table takes ~8 s, so doing it inline would block the event loop for the whole
-   * of startup — the failure mode that makes MCP clients time out and kill the
-   * server. On an empty or small DB (a fresh build, the test suite, :memory:) the
-   * build is instant and runs here; on a large existing DB it is handed to a
-   * worker thread, and until it finishes those deletes simply stay as slow as
-   * they are today.
+   * What is deferred, and why each earns its bytes:
+   *
+   *  • `symbols.file_path` / `labels.file_path` (+ their NOCASE twins) are the
+   *    lookup key of removeSymbolsByFile()/removeLabelsByFile(), which every
+   *    update_symbol_index, undo_last_modification and resync runs first.
+   *    Unindexed, each of those scans the entire table — measured on the 2 GB
+   *    production DB at 319 s (the SELECT of object names) + 173 s (the DELETE)
+   *    for indexing a SINGLE new object, versus 0 ms once the index exists.
+   *
+   *  • `idx_model_type_name` covers the model prefix sample
+   *    (readModelObjectNames), which every session runs on its first call that
+   *    names an object. Without it the plan seeks idx_symbols_model and then
+   *    reads the table row by row, and because the query is
+   *    `ORDER BY type, name LIMIT n` it must pass over EVERY row of the model
+   *    before the limit can apply — measured on the production DB at 9.2 s cold
+   *    and 2.4 s warm for a large model. Ordered (model, type, name) the seek
+   *    walks in the order asked for and stops at the limit, and with parent_name
+   *    carried as the fourth column nothing touches the table at all: 152 ms to
+   *    0.2 ms on a 480k-row fixture, with the temp B-tree gone from the plan.
+   *
+   * Public because build scripts defer it (see XppSymbolIndexOptions) and run it
+   * themselves after their bulk load, with the worker dispatch turned off.
    */
-  private ensureFilePathIndexes(): void {
+  ensureDeferredIndexes(): void {
     const missing = (db: Database, indexName: string): boolean =>
       !db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?`).get(indexName);
 
@@ -906,7 +1260,7 @@ export class XppSymbolIndex {
     const isLarge = (dbFile: string): boolean => {
       if (dbFile === ':memory:') return false;
       try {
-        return fs.statSync(dbFile).size > 200 * 1024 * 1024;
+        return fs.statSync(dbFile).size > this.largeDbThresholdBytes;
       } catch {
         return false;
       }
@@ -920,6 +1274,17 @@ export class XppSymbolIndex {
         dbFile: this.dbPath,
         name: 'idx_symbols_file_path',
         sql: 'CREATE INDEX IF NOT EXISTS idx_symbols_file_path ON symbols(file_path);',
+      });
+    }
+    if (missing(this.db, 'idx_model_type_name')) {
+      work.push({
+        db: this.db,
+        dbFile: this.dbPath,
+        name: 'idx_model_type_name',
+        // parent_name last, and present only to make the index cover the query:
+        // the sample filters on it (`+parent_name IS NULL`) but never orders or
+        // seeks by it, so it earns nothing as a leading column.
+        sql: 'CREATE INDEX IF NOT EXISTS idx_model_type_name ON symbols(model, type, name, parent_name);',
       });
     }
     if (missing(this.labelsDb, 'idx_labels_file_path_id')) {
@@ -949,7 +1314,12 @@ export class XppSymbolIndex {
     // neither the deferral nor the worker dispatch the per-label table needed.
 
     for (const item of work) {
-      if (isLarge(item.dbFile)) {
+      // A worker writes through its own connection, which only works while the
+      // database is in WAL mode and nothing holds an EXCLUSIVE lock. Build scripts
+      // switch to journal_mode = MEMORY and take that lock, so the journal mode is
+      // checked here rather than assumed — off WAL the only safe build is inline.
+      const inWal = (item.db.pragma('journal_mode', { simple: true }) as string) === 'wal';
+      if (isLarge(item.dbFile) && this.backgroundIndexBuilds && inWal) {
         this.buildIndexInWorker(item.dbFile, item.sql, item.name);
       } else {
         item.db.exec(item.sql);
@@ -959,7 +1329,12 @@ export class XppSymbolIndex {
 
   /**
    * Build one index on a separate thread so the main event loop keeps serving.
-   * WAL mode allows the worker's write to proceed alongside main-thread readers.
+   *
+   * The worker opens its OWN write connection to the same file, so this is only
+   * legal while the database stays in WAL mode and no one takes an EXCLUSIVE lock
+   * on it for the duration — both guaranteed by the caller (ensureDeferredIndexes
+   * checks the journal mode, and build scripts opt out of workers entirely).
+   *
    * Best-effort: a failure leaves the index absent, which is exactly the state
    * the server ran in before, so it is logged and never thrown.
    */
@@ -968,6 +1343,7 @@ export class XppSymbolIndex {
       const worker = new Worker(new URL('./buildIndexWorker.js', import.meta.url), {
         workerData: { dbPath, sql, indexName },
       });
+      this.pendingIndexWorkers.add(worker);
       // unref() so a pending index build never keeps the process alive on exit.
       worker.unref();
       worker.once('message', (msg: { ok: boolean; elapsedMs?: number; error?: string }) => {
@@ -976,9 +1352,14 @@ export class XppSymbolIndex {
         } else {
           console.error(`[SymbolIndex] Background build of ${indexName} failed: ${msg.error}`);
         }
+        this.pendingIndexWorkers.delete(worker);
         void worker.terminate();
       });
-      worker.once('error', e => console.error(`[SymbolIndex] ${indexName} worker error: ${e}`));
+      worker.once('error', e => {
+        this.pendingIndexWorkers.delete(worker);
+        console.error(`[SymbolIndex] ${indexName} worker error: ${e}`);
+      });
+      worker.once('exit', () => this.pendingIndexWorkers.delete(worker));
     } catch (e) {
       console.error(`[SymbolIndex] Could not start ${indexName} worker: ${e}`);
     }
@@ -1317,70 +1698,13 @@ export class XppSymbolIndex {
    * it case-SENSITIVE against a Windows filesystem that is not: `k:\aosservice\…`
    * from a tool argument never matched `K:\AosService\…` as stored by the indexer,
    * so the delete reported 0 rows and every stale symbol stayed searchable. See
-   * ensureFilePathIndexes for the NOCASE index that keeps this lookup off a scan.
+   * ensureDeferredIndexes for the NOCASE index that keeps this lookup off a scan.
    *
    * Returns the names of top-level objects that were removed (for cache invalidation).
    */
-  /**
-   * Top-level object names belonging to one model — the evidence from which a
-   * model's naming prefix is inferred (see utils/modelPrefixInference.ts).
-   *
-   * Deliberately narrow and bounded: only `name`, capped at `limit`. Reading whole
-   * rows here would pull source snippets across the wire and turn a 450 ms lookup
-   * into a slow one.
-   *
-   * Extension objects are included on purpose — a dot-notation extension states the
-   * model's infix outright — but `parent_name IS NULL` had been quietly excluding
-   * them, because an extension ELEMENT is stored as a child of the base object it
-   * extends. On ContosoFinanceSK that hid 34 of 36: the model spells its extensions
-   * "…ConSKExtension" 35 times and "…ConSkExtension" once, yet inference saw
-   * two names, one of each, fell under the 60 % threshold and derived "ConSk"
-   * from the regular token instead — flattening the "SK" country code. This server
-   * then WROTE a ConSk extension, which became one of the two visible names, so
-   * the wrong answer was feeding itself. Members ('method', 'field') are excluded by
-   * type, which is what this clause was reaching for.
-   *
-   * The sample is drawn in two BANDS rather than as one `LIMIT` over the union,
-   * because a model with more names than `limit` otherwise lets SQLite decide which
-   * ones inference sees — no ORDER BY means no defined subset, and inference is
-   * threshold-based (MIN_COVERAGE 60 %), so a skewed sample can flip the answer.
-   * The bands also protect the signal: extensions are rare and state the infix
-   * outright, regular objects are many and carry the leading token, and
-   * inferPrefixFromObjectNames needs BOTH — a single window ordered any way at all
-   * would let the larger band crowd the other one out entirely. Each band is capped
-   * at half the budget, gives back what it does not use, and is ordered (type, name)
-   * so the same model always yields the same sample — a silent, self-reinforcing
-   * failure otherwise, since this server writes names with the inferred prefix and
-   * those names become evidence for the next inference.
-   */
+  /** See {@link readModelObjectNames} — this is the server's handle on it. */
   getModelObjectNames(model: string, limit = 400): string[] {
-    if (!model) return [];
-    if (limit <= 0) return [];
-    const db = this.getReadDb();
-
-    const band = (extensions: boolean, cap: number): string[] => {
-      if (cap <= 0) return [];
-      const rows = db
-        .prepare(
-          `SELECT name FROM symbols
-           WHERE model = ?
-             AND type ${extensions ? 'LIKE' : 'NOT LIKE'} '%-extension'
-             ${extensions ? '' : 'AND parent_name IS NULL'}
-             AND type NOT IN ('method', 'field')
-           ORDER BY type, name
-           LIMIT ?`
-        )
-        .all(model, cap) as Array<{ name: string }>;
-      return rows.map(r => r.name);
-    };
-
-    // Extensions first so their (smaller) band can hand its leftover budget to the
-    // regular one; the reverse would let a large model spend the whole budget on
-    // regular objects before the infix evidence is ever read.
-    const half = Math.max(1, Math.ceil(limit / 2));
-    const extensionNames = band(true, half);
-    const regularNames = band(false, limit - extensionNames.length);
-    return [...extensionNames, ...regularNames];
+    return readModelObjectNames(this.getReadDb(), model, limit);
   }
 
   removeSymbolsByFile(filePath: string): { deletedCount: number; objectNames: string[] } {
@@ -1393,10 +1717,35 @@ export class XppSymbolIndex {
     ).all(...forms) as Array<{ name: string }>;
     const objectNames = rows.map(r => r.name);
 
+    // Removed objects also own rows no symbols row points at: the stored source, and for
+    // a form its datasources and patterns. Keyed by type, so a table file named like a
+    // form cannot wipe the form's rows.
+    const ownerRows = this.db.prepare(
+      `SELECT DISTINCT type, name, model FROM symbols WHERE file_path COLLATE NOCASE IN (${placeholders}) AND parent_name IS NULL`
+    ).all(...forms) as Array<{ type: string; name: string; model: string }>;
+
     // The FTS trigger (symbols_fts AFTER DELETE) handles FTS cleanup automatically
-    const result = this.db.prepare(`DELETE FROM symbols WHERE file_path COLLATE NOCASE IN (${placeholders})`).run(...forms);
+    const removeAll = this.db.transaction(() => {
+      const result = this.db.prepare(`DELETE FROM symbols WHERE file_path COLLATE NOCASE IN (${placeholders})`).run(...forms);
+      const deleteSource = this.db.prepare('DELETE FROM object_source WHERE object_type = ? AND name = ? AND model = ?');
+      for (const o of ownerRows) {
+        if (o.type === 'form') this.deleteFormSideRows(o.name, o.model);
+        else deleteSource.run(o.type, o.name, o.model);
+      }
+      return result;
+    });
+    const result = removeAll();
     this.invalidateSymbolCounts();
     return { deletedCount: result.changes, objectNames };
+  }
+
+  /** The tables keyed by a form's name and model, its stored source included (see writeFormSymbols). */
+  private deleteFormSideRows(formName: string, model: string): void {
+    // NOCASE on model: the reader matches it that way, and the build's model directory
+    // and the model parsed from a path can differ in case.
+    this.db.prepare('DELETE FROM form_datasources WHERE form_name = ? AND model = ? COLLATE NOCASE').run(formName, model);
+    this.db.prepare('DELETE FROM form_patterns WHERE form_name = ? AND model = ? COLLATE NOCASE').run(formName, model);
+    this.db.prepare(`DELETE FROM object_source WHERE object_type = 'form' AND name = ? AND model = ?`).run(formName, model);
   }
 
   /**
@@ -1445,7 +1794,7 @@ export class XppSymbolIndex {
   private sanitizeFtsQuery(query: string): string {
     const trimmed = query.trim();
     if (!trimmed) return '""';
-    
+
     // Minimal stop words - only the most common query keywords
     const stopWords = new Set([
       // Common query verbs (Czech)
@@ -1467,18 +1816,79 @@ export class XppSymbolIndex {
     // to the phrase-search fallback would behave differently for it.
     const withoutStopWords = allTokens.filter(t => !stopWords.has(t));
     const tokens = withoutStopWords.length > 0 ? withoutStopWords : allTokens;
-    
+
     // If no tokens remain after filtering, use original query in quotes
     if (tokens.length === 0) {
       return `{name type parent_name signature description tags} : "${trimmed}"`;
     }
-    
+
     // Create FTS query with prefix matching
     const baseQuery = tokens.map(t => `"${t}"*`).join(' ');
-    
+
     // Column-set filter: FTS5 searches only these columns, skipping source_snippet
     // and inline_comments. This is valid FTS5 syntax and uses the same index.
     return `{name type parent_name signature description tags} : ${baseQuery}`;
+  }
+
+  /**
+   * ORDER BY for a symbols_fts search: bm25, but a FIELD row is scored without its
+   * signature column.
+   *
+   * A field's signature is its EDT (188 126 of 222 104 extracted table fields carry one),
+   * and a field is very often named after its EDT. Such a row matches the EDT's name in two
+   * columns and outscores everything that matches it once: on the ApplicationPlatform +
+   * Directory + Foundation index `CustName` returned 20 fields called CustName out of 20,
+   * and every EDT and method was pushed out. Fields that matched ONLY on the signature
+   * were never the problem -- none reached a top-20 window in the queries measured.
+   *
+   * Weight 0 on the signature scores a field exactly as it was scored when the signature
+   * held a bare base type, which no query matched. The row still matches, so "fields typed
+   * X" stays findable -- a signature-only field scores 0 and sorts after every real hit.
+   *
+   * TABLE fields only. A view or data-entity field has always carried the data field it maps
+   * to as its signature, and its ranking is not what changed: applied to every field, the
+   * rule pushed AssetTransCDREntity.AmountMST and six others out of the `AmountMST` window
+   * they had always been in. Tables and views share one AOT namespace, so the parent's own
+   * row says which it is. Every other kind of row keeps the default weights.
+   *
+   * Column order is symbols_fts's: name, type, parent_name, signature, description, tags,
+   * source_snippet, inline_comments.
+   *
+   * The score is SELECTED, not sorted on: see {@link topByFtsScore} for why the query itself
+   * stays `ORDER BY rank`.
+   */
+  private static readonly FTS_SCORE_COLUMNS =
+    `, rank AS fts_rank, CASE WHEN s.type = 'field' AND EXISTS (` +
+    `SELECT 1 FROM symbols t WHERE t.name = s.parent_name AND t.type = 'table'` +
+    `) THEN bm25(symbols_fts, 1, 1, 1, 0, 1, 1, 1, 1) ELSE rank END AS fts_score`;
+
+  /**
+   * The `limit` best rows by `fts_score`, read from a statement that streams them in
+   * `ORDER BY rank` order.
+   *
+   * Sorting on the score expression directly was 2-3x slower on a full index (`Trans`:
+   * 172 ms -> 499 ms): only a bare `ORDER BY rank` is sorted inside FTS5, anything else
+   * makes SQLite join every match to `symbols` and sort them itself. Streaming keeps FTS5's
+   * sort and stops early, and the result is exactly the score order: bm25 is negative,
+   * lower is better, and dropping the signature weight can only raise a row's score, so
+   * fts_score >= fts_rank. Once a row's rank is worse than the limit-th best score, no later
+   * row -- whose score is at least its rank, which is at least this one's -- can enter.
+   * Ties keep stream order.
+   */
+  private static topByFtsScore<T extends { fts_rank: number; fts_score: number }>(
+    rows: Iterable<T>,
+    limit: number,
+  ): T[] {
+    const top: T[] = [];
+    if (limit <= 0) return top;
+    for (const row of rows) {
+      if (top.length >= limit && row.fts_rank > top[top.length - 1].fts_score) break;
+      let i = top.length;
+      while (i > 0 && top[i - 1].fts_score > row.fts_score) i--;
+      top.splice(i, 0, row);
+      if (top.length > limit) top.pop();
+    }
+    return top;
   }
 
   /**
@@ -1502,6 +1912,7 @@ export class XppSymbolIndex {
     // PERFORMANCE: Select only essential columns, not s.* (avoids loading large text fields)
     let sql = `
       SELECT s.id, s.name, s.type, s.parent_name, s.signature, s.file_path, s.model, s.description
+        ${XppSymbolIndex.FTS_SCORE_COLUMNS}
       FROM symbols_fts fts
       JOIN symbols s ON s.id = fts.rowid
       WHERE symbols_fts MATCH ?
@@ -1511,13 +1922,13 @@ export class XppSymbolIndex {
       sql += ` AND s.type IN (${types.map(() => '?').join(',')})`;  
       params.push(...types);
     }
-    sql += ` ORDER BY rank LIMIT ?`;
-    params.push(limit);
+    sql += ` ORDER BY rank`;
 
     const db = this.getReadDb();
     try {
       const stmt = this.getReadStmt(db, cacheKey, () => sql);
-      const rows = (stmt.all(...params) as any[]).map(row => this.rowToSymbol(row));
+      const rows = XppSymbolIndex.topByFtsScore(stmt.iterate(...params) as Iterable<any>, limit)
+        .map(row => this.rowToSymbol(row));
       // FTS5's default tokenizer treats each name as one indivisible token and only
       // matches token PREFIXES, so a mid-token substring query (e.g. "CategoryPropert"
       // against "ProcurementProductCategoryPropertyEntity") is a syntactically valid
@@ -2025,8 +2436,12 @@ export class XppSymbolIndex {
   async indexMetadataDirectory(
     metadataPath: string,
     modelNames?: string | string[],
-    opts?: { ftsStrategy?: 'rebuild' | 'incremental' },
+    opts?: { ftsStrategy?: 'rebuild' | 'incremental'; onProgress?: (p: IndexProgress) => void },
   ): Promise<void> {
+    // Never let a progress listener's own failure abort an index build.
+    const report = (p: IndexProgress): void => {
+      try { opts?.onProgress?.(p); } catch { /* reporting is never load-bearing */ }
+    };
     const skipFts = process.env.SKIP_FTS === 'true';
     const resumable = process.env.RESUME === 'true';
     // Incremental FTS only makes sense for a scoped pass; an unscoped one touches
@@ -2043,6 +2458,7 @@ export class XppSymbolIndex {
     let models = allModels;
     if (allModels.length > 1) {
       log.detail(`Scanning ${allModels.length} model(s) to determine build order...`);
+      report({ phase: 'scanning', modelCount: allModels.length });
       models = this.sortModelsBySize(metadataPath, allModels);
       log.detail(`Build order determined (largest model first: ${models[0] ?? '—'})`);
     }
@@ -2092,6 +2508,7 @@ export class XppSymbolIndex {
       const progressPercent = ((modelIndex / models.length) * 100).toFixed(0);
 
       // Show which model is being processed RIGHT NOW (before the slow transaction)
+      report({ phase: 'indexing', model, modelIndex, modelCount: models.length });
       if (isCI()) {
         log.detail(`[${progressPercent}%] indexing ${model}...`);
       } else {
@@ -2255,6 +2672,7 @@ export class XppSymbolIndex {
       log.ok(`Indexed ${models.length} model(s) in ${duration}s`);
     } else {
       // Rebuild FTS index from scratch (much faster than per-insert triggers)
+      report({ phase: 'fts', modelCount: models.length });
       const ftsStartTime = Date.now();
       this.db.exec("INSERT INTO symbols_fts(symbols_fts) VALUES('rebuild');");
       const ftsDuration = ((Date.now() - ftsStartTime) / 1000).toFixed(1);
@@ -2366,6 +2784,7 @@ export class XppSymbolIndex {
           relatedMethods: classData.relatedMethods ? JSON.stringify(classData.relatedMethods) : undefined,
           apiPatterns: classData.apiPatterns ? JSON.stringify(classData.apiPatterns) : undefined,
         });
+        this.writeObjectSource('class', classData.name, model, classData.raw);
 
         // Add method symbols with enhanced metadata
         if (classData.methods && Array.isArray(classData.methods)) {
@@ -2418,18 +2837,23 @@ export class XppSymbolIndex {
           filePath: sourceFilePath,
           model,
         });
+        this.writeObjectSource('table', tableData.name, model, tableData.raw);
 
         // Mine property distribution for data-driven BP rules (standard models only)
         this.recordTablePropertyStats(tableData, model);
 
-        // Add field symbols
+        // Add field symbols. The signature is the field's EDT/EnumType, falling back to the
+        // base type only when it has neither -- the same value update_symbol_index writes.
+        // Storing the bare base type here threw the EDT away, and with it the only route to
+        // the field's length when the bridge is absent: DirPartyTable.Name indexed as
+        // "String" instead of DirPartyName (160).
         if (tableData.fields && Array.isArray(tableData.fields)) {
           for (const field of tableData.fields) {
             this.addSymbol({
               name: field.name,
               type: 'field',
               parentName: tableData.name,
-              signature: field.type,
+              signature: field.extendedDataType || field.enumType || field.type,
               filePath: sourceFilePath,
               model,
             });
@@ -2483,6 +2907,20 @@ export class XppSymbolIndex {
             }
           }
         }
+        // Index table→map bindings into map_mappings. Most bindings are declared
+        // on the table's side (1,913 shipped, against 147 in maps' own XML, which
+        // indexMaps stores), so without this most maps listed no tables.
+        if (tableData.mapMappings && Array.isArray(tableData.mapMappings)) {
+          const stmt = this.db.prepare(`
+            INSERT INTO map_mappings (map_name, mapping_table, field_connections, model)
+            VALUES (?, ?, ?, ?) ON CONFLICT(map_name, mapping_table, model) DO UPDATE SET field_connections = excluded.field_connections
+          `);
+          for (const mapping of tableData.mapMappings) {
+            if (mapping.map) {
+              stmt.run(mapping.map, tableData.name, mapping.fieldConnections || 0, model);
+            }
+          }
+        }
       } catch (error) {
         log.warn(`Skipped table ${file}: ${error instanceof Error ? error.message : error}`);
       }
@@ -2508,6 +2946,7 @@ export class XppSymbolIndex {
           filePath: sourceFilePath,
           model,
         });
+        this.writeObjectSource('enum', enumName, model, enumData.raw);
       
       } catch (error) {
         log.warn(`Skipped enum ${file}: ${error instanceof Error ? error.message : error}`);
@@ -2549,6 +2988,7 @@ export class XppSymbolIndex {
           filePath: sourceFilePath,
           model,
         });
+        this.writeObjectSource('edt', edtName, model, edtData.raw);
 
         // Add extended EDT metadata to new table — always insert when any property is present
         if (edtData.extends || edtData.enumType || edtData.referenceTable ||
@@ -2599,6 +3039,7 @@ export class XppSymbolIndex {
           filePath: sourceFilePath,
           model,
         });
+        this.writeObjectSource('report', reportName, model, reportData.raw);
       } catch (error) {
         log.warn(`Skipped report ${file}: ${error instanceof Error ? error.message : error}`);
       }
@@ -2618,80 +3059,135 @@ export class XppSymbolIndex {
         const sourceFilePath = formData.sourcePath || filePath;
         const formName = formData.name || path.basename(file, '.json');
 
-        this.addSymbol({
-          name: formName,
-          type: 'form',
-          filePath: sourceFilePath,
+        // `raw` (the original XML) is missing from JSON extracted by older versions;
+        // those forms get no object_source row.
+        this.writeFormSymbols(
+          { ...formData, name: formName },
           model,
-          description: formData.caption || formData.label,
-        });
-
-        // Index mined pattern nodes (Design + sub-patterned containers) and
-        // record pattern distribution stats for the advisor/cross-check.
-        if (formData.patternNodes && Array.isArray(formData.patternNodes)) {
-          const patternStmt = this.db.prepare(`
-            INSERT OR REPLACE INTO form_patterns (
-              form_name, model, node_path, control_name, control_type,
-              pattern, pattern_version, child_sequence
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-          `);
-          for (const node of formData.patternNodes) {
-            if (!node?.pattern || !node?.nodePath) continue;
-            patternStmt.run(
-              formName,
-              model,
-              node.nodePath,
-              node.controlName ?? '',
-              node.controlType ?? '',
-              node.pattern,
-              node.patternVersion ?? null,
-              JSON.stringify(node.childSequence ?? []),
-            );
-            // form_patterns rows above are per-model FACTS and are stored for every model;
-            // property_stats is a corpus of "what the standard platform does", so the same
-            // gate as recordTablePropertyStats() applies here. Without it our own forms and
-            // ISV forms skew the mined pattern distribution that generateSmartForm's
-            // defaultFormPattern() picks from — on every environment, not just UDE.
-            if (node.nodePath === 'Design' && this.isMineableModel(model)) {
-              this.recordPropertyStat('AxFormDesign', 'Pattern', node.pattern, model);
-              this.recordPropertyStat(
-                'AxFormDesign',
-                `PatternVersion:${node.pattern}`,
-                node.patternVersion ?? '(absent)',
-                model,
-              );
-            }
-          }
-        }
-
-        // Index form datasources to new table
-        if (formData.dataSources && Array.isArray(formData.dataSources)) {
-          const stmt = this.db.prepare(`
-            INSERT OR REPLACE INTO form_datasources (
-              form_name, datasource_name, table_name, 
-              allow_edit, allow_create, allow_delete, model
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-          `);
-
-          for (const ds of formData.dataSources) {
-            if (ds.name && ds.table) {
-              stmt.run(
-                formName,
-                ds.name,
-                ds.table,
-                ds.allowEdit ? 1 : 0,
-                ds.allowCreate ? 1 : 0,
-                ds.allowDelete ? 1 : 0,
-                model
-              );
-            }
-          }
-        }
-      
+          sourceFilePath,
+          typeof formData.raw === 'string' ? formData.raw : undefined,
+          { recordStats: true },
+        );
       } catch (error) {
         log.warn(`Skipped form ${file}: ${error instanceof Error ? error.message : error}`);
       }
     }
+  }
+
+  /**
+   * Everything the index keeps for one form: its `form` symbol, mined pattern nodes,
+   * datasources and, when `xml` is given, the gzipped source. The full build and
+   * update_symbol_index both call this, so the two cannot drift.
+   *
+   * One transaction, starting with a delete by (form_name, model): form_datasources has
+   * no unique key (its INSERT OR REPLACE is a plain INSERT), so a re-index whose
+   * removeSymbolsByFile missed the old row (a path spelling it cannot map) would
+   * otherwise list the datasources twice.
+   *
+   * `recordStats` only from the build: property_stats is flushed per model there.
+   */
+  writeFormSymbols(
+    formData: any,
+    model: string,
+    filePath: string,
+    xml?: string,
+    opts: { recordStats?: boolean } = {},
+  ): void {
+    const formName: string = formData.name;
+
+    const write = this.db.transaction(() => {
+      this.deleteFormSideRows(formName, model);
+
+      this.addSymbol({
+        name: formName,
+        type: 'form',
+        filePath,
+        model,
+        description: formData.caption || formData.label,
+      });
+
+      // Index mined pattern nodes (Design + sub-patterned containers) and
+      // record pattern distribution stats for the advisor/cross-check.
+      if (formData.patternNodes && Array.isArray(formData.patternNodes)) {
+        const patternStmt = this.db.prepare(`
+          INSERT OR REPLACE INTO form_patterns (
+            form_name, model, node_path, control_name, control_type,
+            pattern, pattern_version, child_sequence
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        for (const node of formData.patternNodes) {
+          if (!node?.pattern || !node?.nodePath) continue;
+          patternStmt.run(
+            formName,
+            model,
+            node.nodePath,
+            node.controlName ?? '',
+            node.controlType ?? '',
+            node.pattern,
+            node.patternVersion ?? null,
+            JSON.stringify(node.childSequence ?? []),
+          );
+          // form_patterns rows above are per-model FACTS and are stored for every model;
+          // property_stats is a corpus of "what the standard platform does", so the same
+          // gate as recordTablePropertyStats() applies here. Without it our own forms and
+          // ISV forms skew the mined pattern distribution that generateSmartForm's
+          // defaultFormPattern() picks from — on every environment, not just UDE.
+          if (opts.recordStats && node.nodePath === 'Design' && this.isMineableModel(model)) {
+            this.recordPropertyStat('AxFormDesign', 'Pattern', node.pattern, model);
+            this.recordPropertyStat(
+              'AxFormDesign',
+              `PatternVersion:${node.pattern}`,
+              node.patternVersion ?? '(absent)',
+              model,
+            );
+          }
+        }
+      }
+
+      // Index form datasources
+      if (formData.dataSources && Array.isArray(formData.dataSources)) {
+        const stmt = this.db.prepare(`
+          INSERT OR REPLACE INTO form_datasources (
+            form_name, datasource_name, table_name,
+            allow_edit, allow_create, allow_delete, model
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        `);
+
+        for (const ds of formData.dataSources) {
+          if (ds.name && ds.table) {
+            stmt.run(
+              formName,
+              ds.name,
+              ds.table,
+              ds.allowEdit ? 1 : 0,
+              ds.allowCreate ? 1 : 0,
+              ds.allowDelete ? 1 : 0,
+              model
+            );
+          }
+        }
+      }
+
+      this.writeObjectSource('form', formName, model, xml);
+    });
+    write();
+  }
+
+  /**
+   * Store an object's original XML (object_source). A no-op without XML (JSON from older
+   * extracts) and for a type outside STORED_SOURCE_TYPES, so the build and
+   * update_symbol_index store the same set.
+   */
+  writeObjectSource(objectType: string, name: string, model: string, xml: unknown): void {
+    if (typeof xml !== 'string' || xml.length === 0 || !STORED_SOURCE_TYPES.has(objectType)) return;
+    let stmt = this.stmtCache.get('writeObjectSource');
+    if (!stmt) {
+      stmt = this.db.prepare(
+        'INSERT OR REPLACE INTO object_source (object_type, name, model, xml_gz, indexed_at) VALUES (?, ?, ?, ?, ?)'
+      );
+      this.stmtCache.set('writeObjectSource', stmt);
+    }
+    stmt.run(objectType, name, model, gzipSync(Buffer.from(xml, 'utf-8')), new Date().toISOString());
   }
 
   private indexQueries(queriesPath: string, model: string): void {
@@ -2714,6 +3210,7 @@ export class XppSymbolIndex {
           model,
           description: queryData.title || queryData.label,
         });
+        this.writeObjectSource('query', queryName, model, queryData.raw);
       
       } catch (error) {
         log.warn(`Skipped query ${file}: ${error instanceof Error ? error.message : error}`);
@@ -2742,6 +3239,7 @@ export class XppSymbolIndex {
           model,
           description: viewData.label || viewData.type,
         });
+        this.writeObjectSource('view', viewName, model, viewData.raw);
 
         // Add field symbols (same pattern as tables)
         if (viewData.fields && Array.isArray(viewData.fields)) {
@@ -2810,6 +3308,7 @@ export class XppSymbolIndex {
           description: data.label || undefined,
           signature: entryPoints.length > 0 ? `${entryPoints.length} entry point(s)` : undefined,
         });
+        this.writeObjectSource('security-privilege', name, model, data.raw);
 
         for (const ep of entryPoints) {
           // Skip malformed entry points — missing name causes a bind error in node:sqlite
@@ -2858,6 +3357,7 @@ export class XppSymbolIndex {
           description: data.label || undefined,
           signature: privileges.length > 0 ? `${privileges.length} privilege(s)` : undefined,
         });
+        this.writeObjectSource('security-duty', name, model, data.raw);
 
         for (const priv of privileges) {
           insertPriv.run(name, priv, model);
@@ -2891,6 +3391,7 @@ export class XppSymbolIndex {
           description: data.description || data.label || undefined,
           signature: duties.length > 0 ? `${duties.length} duty(ies)` : undefined,
         });
+        this.writeObjectSource('security-role', name, model, data.raw);
 
         for (const duty of duties) {
           insertDuty.run(name, duty, model);
@@ -2925,6 +3426,7 @@ export class XppSymbolIndex {
           description: data.label || undefined,
           signature: data.targetObject || data.object || undefined,
         });
+        this.writeObjectSource(symbolType, name, model, data.raw);
 
         insertTarget.run(
           name,
@@ -2966,6 +3468,7 @@ export class XppSymbolIndex {
           signature: data.serviceClass || undefined,
           description: data.externalName || undefined,
         });
+        this.writeObjectSource('service', name, model, data.raw);
 
         if (Array.isArray(data.operations)) {
           for (const op of data.operations) {
@@ -3000,6 +3503,7 @@ export class XppSymbolIndex {
           model,
           description: data.description || undefined,
         });
+        this.writeObjectSource('service-group', name, model, data.raw);
 
         if (Array.isArray(data.services)) {
           for (const svc of data.services) {
@@ -3017,7 +3521,7 @@ export class XppSymbolIndex {
     const files = fs.readdirSync(dirPath).filter(f => f.endsWith('.json'));
     const insertMapping = this.db.prepare(`
       INSERT INTO map_mappings (map_name, mapping_table, field_connections, model)
-      VALUES (?, ?, ?, ?)
+      VALUES (?, ?, ?, ?) ON CONFLICT(map_name, mapping_table, model) DO UPDATE SET field_connections = excluded.field_connections
     `);
     for (const file of files) {
       try {
@@ -3031,6 +3535,25 @@ export class XppSymbolIndex {
           model,
           extendsClass: data.extends || undefined,
         });
+        this.writeObjectSource('map', name, model, data.raw);
+        // Map methods are indexed like class methods (type 'method', parent =
+        // the map) so search and the index-fallback method reader see them.
+        if (Array.isArray(data.methods)) {
+          for (const method of data.methods) {
+            if (!method?.name) continue;
+            this.addSymbol({
+              name: method.name,
+              type: 'method',
+              parentName: name,
+              signature: renderMethodSignature(method),
+              filePath: data.sourcePath || filePath,
+              model,
+              description: method.documentation,
+              sourceSnippet: method.sourceSnippet,
+              source: method.source,
+            });
+          }
+        }
         if (Array.isArray(data.mappings)) {
           for (const m of data.mappings) {
             if (!m?.table) continue;
@@ -3059,6 +3582,7 @@ export class XppSymbolIndex {
           description: data.label || undefined,
           signature: data.parentKey || undefined,
         });
+        this.writeObjectSource('configuration-key', name, model, data.raw);
       } catch (error) {
         log.warn(`Skipped configuration-key ${file}: ${error instanceof Error ? error.message : error}`);
       }
@@ -3082,6 +3606,7 @@ export class XppSymbolIndex {
           description: data.label || undefined,
           signature: sig,
         });
+        this.writeObjectSource('license-code', name, model, data.raw);
       } catch (error) {
         log.warn(`Skipped license-code ${file}: ${error instanceof Error ? error.message : error}`);
       }
@@ -3108,6 +3633,7 @@ export class XppSymbolIndex {
           description: data.label || undefined,
           signature: data.primaryTable || undefined,
         });
+        this.writeObjectSource('security-policy', name, model, data.raw);
         insertPolicy.run(
           name,
           data.primaryTable || null,
@@ -3140,6 +3666,7 @@ export class XppSymbolIndex {
           filePath: data.sourcePath || filePath,
           model,
         });
+        this.writeObjectSource('macro', name, model, data.raw);
         if (Array.isArray(data.defines)) {
           for (const d of data.defines) {
             if (!d?.name) continue;
@@ -3257,6 +3784,60 @@ export class XppSymbolIndex {
       ).run(new Date().toISOString());
     } catch {
       // Bookkeeping is best-effort
+    }
+  }
+
+  /** Remember the mtime a file had when it was indexed — see the indexed_files table. */
+  recordIndexedFile(filePath: string, mtimeMs: number, model: string): void {
+    try {
+      this.db.prepare(
+        `INSERT OR REPLACE INTO indexed_files (file_path, mtime_ms, model) VALUES (?, ?, ?)`,
+      ).run(filePath, mtimeMs, model);
+    } catch {
+      // Bookkeeping is best-effort: a missing row only costs a re-read next pass
+    }
+  }
+
+  forgetIndexedFile(filePath: string): void {
+    try {
+      this.db.prepare(`DELETE FROM indexed_files WHERE file_path = ?`).run(filePath);
+    } catch { /* best-effort, as above */ }
+  }
+
+  /** Lower-cased path → mtime recorded for every file of the model. */
+  getIndexedFileMtimes(model: string): Map<string, number> {
+    const rows = this.getReadDb().prepare(
+      `SELECT file_path, mtime_ms FROM indexed_files WHERE model = ?`,
+    ).all(model) as Array<{ file_path: string; mtime_ms: number }>;
+    return new Map(rows.map(r => [r.file_path.toLowerCase(), r.mtime_ms]));
+  }
+
+  /** Every distinct file path the symbols table holds for a model. */
+  getModelFilePaths(model: string): string[] {
+    const rows = this.getReadDb().prepare(
+      `SELECT DISTINCT file_path FROM symbols WHERE model = ? COLLATE NOCASE`,
+    ).all(model) as Array<{ file_path: string }>;
+    return rows.map(r => r.file_path);
+  }
+
+  /** Every path indexed_files records for a model, as stored. */
+  getIndexedFilePaths(model: string): string[] {
+    const rows = this.getReadDb().prepare(
+      `SELECT file_path FROM indexed_files WHERE model = ?`,
+    ).all(model) as Array<{ file_path: string }>;
+    return rows.map(r => r.file_path);
+  }
+
+  /**
+   * Every .label.txt path the labels DB holds rows for. Labels are not symbols, so
+   * getModelFilePaths never sees them; one row per file (~800 on a full build).
+   */
+  getAllLabelFilePaths(): string[] {
+    try {
+      const rows = this.labelsDb.prepare(`SELECT file_path FROM label_files`).all() as Array<{ file_path: string }>;
+      return rows.map(r => r.file_path);
+    } catch {
+      return [];
     }
   }
 
@@ -3495,27 +4076,30 @@ export class XppSymbolIndex {
   }
 
   /**
-   * Search custom extensions by prefix.
+   * search(scope="extensions"): every symbol in a custom/ISV model whose name contains `query`.
    *
-   * Restricts results to symbol types whose names carry the `*_Extension` /
-   * `*.<model>Extension` convention (class-extension, table-extension, etc.)
-   * so that unrelated symbols sharing a substring don't leak into extension UI.
+   * The scope is "custom models", as the tool and `scope` descriptions say. It used to also
+   * require an extension-shaped name or parent (`*_Extension`, `Base.SuffixExtension`), so new
+   * custom classes, tables and helpers never appeared and `type:"class"` could not bring them
+   * back (#1212). Callers who want extensions only pass `type:["class-extension", ...]`.
+   * Extension-shaped rows still sort first, so an unfiltered query keeps its old top results.
+   *
+   * `prefix` is the object prefix (`ISV_`, `Contoso`), as documented. It matches when the
+   * object, or the object a member belongs to, starts with it. Extension names carry the
+   * prefix in the middle (`CustTableContoso_Extension`, `CustTable.ContosoExtension`), so for
+   * an extension-shaped name it may appear anywhere. A model name starting with `prefix` still
+   * matches the whole model, so calls written against the old model-name behaviour keep working.
    *
    * `model IN (custom models)` is what makes this affordable, and it has to be the
    * FIRST predicate. A leading-wildcard `name LIKE '%q%'` is unindexable, so with the
    * whole corpus in scope every call scanned all 584 K symbols — measured at 122.8 s on
    * the production DB. Against idx_symbols_model the same scan covers only the ~25
-   * custom models. The filter is also a correctness fix: the results were already
-   * captioned "matches in custom extensions" while Microsoft rows could satisfy the
-   * name convention and appear there.
+   * custom models.
    *
-   * `types` narrows to symbol kinds (the `type` argument of search(scope="extensions"),
-   * which used to be dropped before it reached here). A method or field is matched on
-   * its PARENT carrying the extension convention — its own name never does.
+   * `types` narrows to symbol kinds (the `type` argument of search(scope="extensions")).
    */
   searchCustomExtensions(query: string, prefix?: string, limit: number = 20, types?: string[]): XppSymbol[] {
-    const customModels = this.getCustomModels()
-      .filter(m => !prefix || m.toLowerCase().startsWith(prefix.toLowerCase()));
+    const customModels = this.getCustomModels();
     if (customModels.length === 0) return [];
 
     // '_' is a single-character LIKE wildcard, so the unescaped '%_Extension' this
@@ -3524,27 +4108,42 @@ export class XppSymbolIndex {
     const escapeLikePattern = (value: string): string =>
       value.replace(/\\/g, '\\\\').replace(/[%_]/g, '\\$&');
 
-    const modelPlaceholders = customModels.map(() => '?').join(',');
-    let sql = `
-      SELECT *
-      FROM symbols
-      WHERE model IN (${modelPlaceholders})
-        AND name LIKE ? ESCAPE '\\'
-        AND (
+    // An extension-shaped name: a *-extension type, `X_Extension` or `Base.SuffixExtension`.
+    const extensionName = (col: string) =>
+      `(${col} LIKE '%\\_Extension' ESCAPE '\\' OR ${col} LIKE '%.%Extension')`;
+    const extensionShaped = `(
           type IN (
             'class-extension','table-extension','form-extension','enum-extension',
             'edt-extension','view-extension','query-extension','data-entity-extension',
             'map-extension','menu-extension','security-role-extension','security-duty-extension',
             'menu-item-display-extension','menu-item-action-extension','menu-item-output-extension'
           )
-          OR name LIKE '%\\_Extension' ESCAPE '\\'
-          OR name LIKE '%.%Extension'
-          OR parent_name LIKE '%\\_Extension' ESCAPE '\\'
-          OR parent_name LIKE '%.%Extension'
-        )
-    `;
+          OR ${extensionName('name')}
+          OR ${extensionName('parent_name')}
+        )`;
 
+    const modelPlaceholders = customModels.map(() => '?').join(',');
+    let sql = `
+      SELECT *
+      FROM symbols
+      WHERE model IN (${modelPlaceholders})
+        AND name LIKE ? ESCAPE '\\'
+    `;
     const params: any[] = [...customModels, `%${escapeLikePattern(query)}%`];
+
+    if (prefix) {
+      const starts = `${escapeLikePattern(prefix)}%`;
+      const anywhere = `%${escapeLikePattern(prefix)}%`;
+      sql += `
+        AND (
+          model LIKE ? ESCAPE '\\'
+          OR name LIKE ? ESCAPE '\\'
+          OR parent_name LIKE ? ESCAPE '\\'
+          OR (name LIKE ? ESCAPE '\\' AND ${extensionName('name')})
+          OR (parent_name LIKE ? ESCAPE '\\' AND ${extensionName('parent_name')})
+        )`;
+      params.push(starts, starts, starts, anywhere, anywhere);
+    }
 
     if (types && types.length > 0) {
       // Unary + strips the term of its index affinity. Written plainly, `type IN ('method')`
@@ -3556,8 +4155,12 @@ export class XppSymbolIndex {
       params.push(...types);
     }
 
-    sql += ` ORDER BY name LIMIT ?`;
-    params.push(limit);
+    // An exact name first, then extension-shaped rows (the old result set), then names that
+    // start with the query, so the first page is not filled by names that merely contain it.
+    // COALESCE: an object has no parent_name, so the OR comes out NULL rather than 0 for it,
+    // and NULL sorts last under DESC, below every member that merely contains the query.
+    sql += ` ORDER BY (name = ? COLLATE NOCASE) DESC, COALESCE(${extensionShaped}, 0) DESC, (name LIKE ? ESCAPE '\\') DESC, name, parent_name LIMIT ?`;
+    params.push(query, `${escapeLikePattern(query)}%`, limit);
 
     const rows = this.getReadDb().prepare(sql).all(...params) as any[];
     return rows.map(row => this.rowToSymbol(row));
@@ -3612,6 +4215,7 @@ export class XppSymbolIndex {
 
     let sql = `
       SELECT s.id, s.name, s.type, s.parent_name, s.signature, s.file_path, s.model, s.description
+        ${XppSymbolIndex.FTS_SCORE_COLUMNS}
       FROM symbols_fts fts
       JOIN symbols s ON s.id = fts.rowid
       WHERE symbols_fts MATCH ?
@@ -3622,12 +4226,12 @@ export class XppSymbolIndex {
       sql += ` AND s.type IN (${types.map(() => '?').join(',')})`;
       params.push(...types);
     }
-    sql += ` ORDER BY rank LIMIT ?`;
-    params.push(limit);
+    sql += ` ORDER BY rank`;
 
     try {
       const stmt = db.prepare(sql);
-      return (stmt.all(...params) as any[]).map(row => this.rowToSymbol(row));
+      return XppSymbolIndex.topByFtsScore(stmt.iterate(...params) as Iterable<any>, limit)
+        .map(row => this.rowToSymbol(row));
     } catch {
       // FTS5 syntax error (query contains *, ", (, ), -) → LIKE fallback, still model-scoped.
       const escapeLikePattern = (value: string): string =>
@@ -4026,6 +4630,7 @@ export class XppSymbolIndex {
     this.db.exec('DELETE FROM table_relations');
     this.db.exec('DELETE FROM form_datasources');
     this.db.exec('DELETE FROM form_patterns');
+    this.db.exec('DELETE FROM object_source');
     this.db.exec('DELETE FROM edt_metadata');
     this.db.exec('DELETE FROM security_privilege_entries');
     this.db.exec('DELETE FROM security_duty_privileges');
@@ -4067,6 +4672,7 @@ export class XppSymbolIndex {
       this.db.prepare(`DELETE FROM table_relations WHERE model IN (${placeholders})`).run(...modelNames);
       this.db.prepare(`DELETE FROM form_datasources WHERE model IN (${placeholders})`).run(...modelNames);
       this.db.prepare(`DELETE FROM form_patterns WHERE model IN (${placeholders})`).run(...modelNames);
+      this.db.prepare(`DELETE FROM object_source WHERE model IN (${placeholders})`).run(...modelNames);
       this.db.prepare(`DELETE FROM edt_metadata WHERE model IN (${placeholders})`).run(...modelNames);
       this.db.prepare(`DELETE FROM security_privilege_entries WHERE model IN (${placeholders})`).run(...modelNames);
       this.db.prepare(`DELETE FROM security_duty_privileges WHERE model IN (${placeholders})`).run(...modelNames);
@@ -4274,6 +4880,15 @@ export class XppSymbolIndex {
       console.error(`[SymbolIndex] Final labels FTS flush failed: ${e}`);
       this._labelsFtsTimer = null;
     }
+
+    // Background index builds hold their own write connection to the same file;
+    // leaving one running past close() writes into a database the owner considers
+    // shut. terminate() is async and best-effort — we do not await it, we only stop
+    // the build from outliving us.
+    for (const worker of this.pendingIndexWorkers) {
+      void worker.terminate();
+    }
+    this.pendingIndexWorkers.clear();
 
     // Drain read pools first — writer close will fail on WAL if readers hold a lock.
     this.closeReadPool();
@@ -4599,6 +5214,123 @@ export class XppSymbolIndex {
     if (labelFileId) params.push(labelFileId);
     params.push(limit);
     return stmt.all(...params) as any[];
+  }
+
+  /**
+   * Labels whose text equals `text` after normalizeLabelText on both sides —
+   * the exact lookup behind labels(action="search", exact=true).
+   *
+   * Candidates come from labels_fts: every whitespace-separated chunk of the text
+   * that has a letter or digit becomes a quoted phrase on the `text` column, so
+   * FTS operators (`NOT`, `OR`) and punctuation are plain input, never syntax.
+   * unicode61 folds case and diacritics, so the candidates are a superset of the
+   * exact matches; the equality itself is decided here in JS. A text with no
+   * letter or digit gives FTS nothing to match, so it scans the language instead,
+   * through idx_labels_language_lower, pre-filtered to texts without an ASCII
+   * letter or digit (an equal text cannot have one).
+   *
+   * Candidates are compared shortest first and at most `candidateCap` of them. A
+   * cut-off set is reported as `truncated` with the length reached — a longer
+   * exact match (extra whitespace) would not have been compared, so the caller
+   * must not read the answer as "none exists".
+   *
+   * The language check is across the whole index, not the model/labelFileId
+   * narrowing, so "not indexed" means the language itself is missing.
+   *
+   * Matches come back in a fixed order: custom models first (isCustomModel), then
+   * label file id, label id and model, each case-insensitive with the stored
+   * spelling as the tie-break. With no custom model configured that is simply
+   * label file id, then label id. Translations are fetched for the first
+   * `maxMatches` in that order — the ones a caller lists.
+   */
+  findLabelsByExactText(
+    text: string,
+    opts: { language?: string; model?: string; labelFileId?: string; candidateCap?: number; maxMatches?: number } = {},
+  ): {
+    matches: Array<{
+      labelId: string;
+      labelFileId: string;
+      model: string;
+      language: string;
+      text: string;
+      /** isCustomModel(model) — CUSTOM_MODELS, EXTENSION_PREFIX, D365FO_MODEL_NAME, auto-detected. */
+      custom: boolean;
+      /** The label's other indexed languages; only on the first `maxMatches` matches. */
+      translations?: Array<{ language: string; text: string }>;
+    }>;
+    candidates: number;
+    truncated: boolean;
+    /** Text length of the longest candidate compared — only meaningful when truncated. */
+    comparedUpToLength: number;
+    languageIndexed: boolean;
+  } {
+    const { language = 'en-US', model, labelFileId, candidateCap = 50_000, maxMatches = 20 } = opts;
+    const wanted = normalizeLabelText(text);
+    const phrases = text.normalize('NFC').trim().split(/\s+/)
+      .filter(chunk => /[\p{L}\p{N}]/u.test(chunk))
+      .map(chunk => `text : "${chunk.replace(/"/g, '""')}"`);
+
+    let sql = phrases.length > 0
+      ? `SELECT l.label_id AS labelId, l.label_file_id AS labelFileId, l.model, l.language, l.text
+         FROM labels_fts f
+         JOIN labels l ON l.id = f.rowid
+         WHERE labels_fts MATCH ?
+           AND LOWER(l.language) = ?`
+      : `SELECT l.label_id AS labelId, l.label_file_id AS labelFileId, l.model, l.language, l.text
+         FROM labels l
+         WHERE LOWER(l.language) = ?
+           AND l.text NOT GLOB '*[A-Za-z0-9]*'`;
+    const params: any[] = phrases.length > 0 ? [phrases.join(' AND '), language.toLowerCase()] : [language.toLowerCase()];
+    if (model)       { sql += `\n           AND l.model = ?`;         params.push(model); }
+    if (labelFileId) { sql += `\n           AND l.label_file_id = ?`; params.push(labelFileId); }
+    sql += `\n         ORDER BY length(l.text), l.model, l.label_file_id, l.label_id\n         LIMIT ?`;
+    params.push(candidateCap + 1);
+
+    const rows = this.labelsDb.prepare(sql).all(...params) as Array<{
+      labelId: string; labelFileId: string; model: string; language: string; text: string;
+    }>;
+    const truncated = rows.length > candidateCap;
+    const compared = truncated ? rows.slice(0, candidateCap) : rows;
+    // Custom models first, so a caller that lists only the first N never loses its
+    // own copy of a text behind dozens of standard ones ("Buchungen" is 46 labels in
+    // the standard models alone). isStandardModel answers per model and reads the
+    // environment on every call, so it is asked once per model here.
+    const customByModel = new Map<string, boolean>();
+    const isCustom = (m: string) => {
+      let custom = customByModel.get(m);
+      if (custom === undefined) customByModel.set(m, custom = !isStandardModel(m));
+      return custom;
+    };
+    const matches: ReturnType<XppSymbolIndex['findLabelsByExactText']>['matches'] = compared
+      .filter(r => normalizeLabelText(r.text) === wanted)
+      .map(r => ({ ...r, custom: isCustom(r.model) }))
+      .sort((a, b) =>
+        Number(b.custom) - Number(a.custom) ||
+        compareIgnoreCase(a.labelFileId, b.labelFileId) ||
+        compareIgnoreCase(a.labelId, b.labelId) ||
+        compareIgnoreCase(a.model, b.model));
+
+    if (matches.length > 0) {
+      const others = this.labelsDb.prepare(`
+        SELECT language, text FROM labels
+        WHERE label_id = ? AND label_file_id = ? AND model = ? AND LOWER(language) <> ?
+        ORDER BY language`);
+      for (const m of matches.slice(0, maxMatches)) {
+        m.translations = others.all(m.labelId, m.labelFileId, m.model, m.language.toLowerCase()) as any[];
+      }
+    }
+
+    const languageIndexed = matches.length > 0 || rows.length > 0 ||
+      this.labelsDb.prepare('SELECT 1 FROM labels WHERE LOWER(language) = ? LIMIT 1').get(language.toLowerCase()) !== undefined;
+
+    return {
+      matches,
+      candidates: compared.length,
+      truncated,
+      // Code points, as SQLite's length() counted them for the ORDER BY.
+      comparedUpToLength: compared.length > 0 ? Array.from(String(compared[compared.length - 1].text ?? '')).length : 0,
+      languageIndexed,
+    };
   }
 
   /**

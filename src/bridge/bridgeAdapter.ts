@@ -32,6 +32,7 @@ import { ensureXppDocComment, ensureBlankLineBeforeClosingBrace } from '../utils
 import { parseXppDeclaration, parseXppClassHeader } from '../metadata/xppDeclaration.js';
 import { rankCustomFirst, isExactNameMatch } from '../utils/exactMatchRanking.js';
 import { COMPACT_METHODS_HINT, fullBodyHint } from '../utils/methodBodyHint.js';
+import { subscriberAccessLevelValue } from '../utils/subscriberAccessLevel.js';
 import {
   pageFields, fieldsHeading, fieldsFooter,
   createControlBudget, chargeControl, chargeSkippedSubtree, controlsFooter,
@@ -60,6 +61,8 @@ import type {
   BridgeApiUsageCallersResult,
   BridgeReferenceInfo,
 } from './bridgeTypes.js';
+import { xrefSourceLabel, isSqliteXref, type XrefSource } from '../xref/xrefSource.js';
+import { XREF_SQLITE_COUNT_CAP } from '../xref/sqliteXrefProvider.js';
 
 /** Standard MCP tool response shape */
 export interface ToolResult {
@@ -184,6 +187,8 @@ function formatTable(
   if (t.cacheLookup) out += `**CacheLookup:** ${t.cacheLookup}\n`;
   if (t.clusteredIndex) out += `**ClusteredIndex:** ${t.clusteredIndex}\n`;
   if (t.primaryIndex) out += `**PrimaryIndex:** ${t.primaryIndex}\n`;
+  if (t.subscriberAccessLevel) out += `**SubscriberAccessLevel:** ${t.subscriberAccessLevel}\n`;
+  if (t.allowRowVersionChangeTracking === 'Yes') out += `**AllowRowVersionChangeTracking:** Yes\n`;
   out += `_Source: C# bridge (IMetadataProvider)_\n\n`;
 
   // Fields — paged like methods below. A Microsoft table can carry 400+ fields,
@@ -645,7 +650,7 @@ export type BridgeReferencesOutcome =
   | { status: 'unavailable' };
 
 export async function tryBridgeReferences(
-  bridge: BridgeClient | undefined,
+  bridge: XrefSource | undefined,
   target: string | string[],
   limit = 50,
   displayName?: string,
@@ -664,11 +669,27 @@ export async function tryBridgeReferences(
   // transient failure as an authoritative "0 references".
   const merged: BridgeReferenceInfo[] = [];
   let errored = false;
+  // The bridge returns at most XREF_ROW_CAP rows per target shape and candidate,
+  // with the exact totals alongside; an older bridge returns only the rows.
+  let capped = false;
+  let exact = true;
+  let exactTotal = 0;
+  let exactMetadata = 0;
+  // The SQLite provider counts up to a cap: its totals are then lower bounds.
+  let totalCapped = false;
   for (const t of targets) {
     try {
       const r = await bridge.findReferences(t);
       if (r?.error) errored = true;
       if (r?.references?.length) merged.push(...r.references);
+      if (r?.totalCapped) totalCapped = true;
+      if (typeof r?.total === 'number') {
+        exactTotal += r.total;
+        exactMetadata += r.metadataTotal ?? 0;
+      } else {
+        exact = false;
+        if ((r?.references?.length ?? 0) >= XREF_ROW_CAP) capped = true;
+      }
     } catch (e) {
       errored = true;
       recordBridgeFailure(`findReferences(${t})`, e);
@@ -684,15 +705,34 @@ export async function tryBridgeReferences(
   // properties rather than X++ code — so they get a dedicated formatter that
   // groups by source object type and surfaces the referencing property.
   if (formatAs === 'label') {
-    return { status: 'ok', result: formatLabelReferences(merged, label, limit) };
+    return { status: 'ok', result: formatLabelReferences(merged, label, limit, xrefSourceLabel(bridge)) };
   }
 
   {
     const refs = { count: merged.length, references: merged };
+    const returnedMetadata = merged.filter(r => isMetadataSource(r.sourcePath)).length;
+    const total = exact ? exactTotal : refs.count;
+    const metadataTotal = exact ? exactMetadata : returnedMetadata;
+    const sampled = exact && refs.count < exactTotal;
 
+    // Lower-bound marks for the SQLite cap only; a bridge's output stays as it was.
+    const plus = totalCapped ? '+' : '';
+    const who = isSqliteXref(bridge) ? 'The xref SQLite file' : 'The bridge';
     let out = `# References to \`${label}\`\n\n`;
-    out += `**Total:** ${refs.count} reference(s) found\n`;
-    out += `_Source: C# bridge (DYNAMICSXREFDB)_\n\n`;
+    out += `**Total:** ${total}${capped || totalCapped ? '+' : ''} reference(s) found${sampled ? ` (showing ${refs.count})` : ''}\n`;
+    out += `_Source: ${xrefSourceLabel(bridge)} — X++ code and declarative metadata references_\n\n`;
+    if (sampled && totalCapped) {
+      out += `> ℹ️ ${who} returns up to ${XREF_ROW_CAP} rows per lookup for code and for metadata and counts up to ` +
+        `${isSqliteXref(bridge) ? bridge.countCap : XREF_SQLITE_COUNT_CAP} references each: more exist than counted, ` +
+        `and the rows below are a sample. ` +
+        `Narrow the target (e.g. \`Owner.member\`) for a complete list.\n\n`;
+    } else if (sampled) {
+      out += `> ℹ️ ${who} returns up to ${XREF_ROW_CAP} rows per lookup for code and for metadata: the totals are exact, ` +
+        `the rows below are a sample. Narrow the target (e.g. \`Owner.member\`) for a complete list.\n\n`;
+    } else if (capped) {
+      out += `> ⚠️ At least one lookup reached the bridge's limit of ${XREF_ROW_CAP} rows, so the real total is higher. ` +
+        `Narrow the target (e.g. \`Owner.member\`) for a complete list.\n\n`;
+    }
 
     // Group by reference type for summary
     const byType = new Map<string, number>();
@@ -700,17 +740,16 @@ export async function tryBridgeReferences(
     for (const r of refs.references) {
       const rt = r.referenceType || 'reference';
       byType.set(rt, (byType.get(rt) || 0) + 1);
-      const caller = r.callerClass
-        ? (r.callerMethod ? `${r.callerClass}.${r.callerMethod}` : r.callerClass)
-        : r.sourcePath;
+      const caller = referenceCaller(r);
       topCallers.set(caller, (topCallers.get(caller) || 0) + 1);
     }
 
     // Summary by type
-    out += `## 📊 Summary by Type\n\n`;
+    out += `## 📊 Summary by Type${sampled ? ' (in the rows returned)' : ''}\n\n`;
     for (const [type, count] of byType) {
       out += `- **${type}**: ${count} reference(s)\n`;
     }
+    out += `- From X++ code: ${total - metadataTotal}${plus} · from declarative metadata: ${metadataTotal}${plus}\n`;
     out += `\n`;
 
     // Top callers
@@ -724,28 +763,64 @@ export async function tryBridgeReferences(
     }
 
     // Detailed references
+    // Code and metadata each get a share of `limit`, so neither can crowd the
+    // other out of the list — rows come back code first, and a response trimmed
+    // to its first rows used to show code only.
     out += `## 📍 References\n\n`;
-    const visible = refs.references.slice(0, limit);
-    for (const r of visible) {
+    const metadataRows = refs.references.filter(r => isMetadataSource(r.sourcePath));
+    const codeRows = refs.references.filter(r => !isMetadataSource(r.sourcePath));
+    let codeShare = Math.min(codeRows.length, Math.ceil(limit / 2));
+    const metadataShare = Math.min(metadataRows.length, limit - codeShare);
+    codeShare = Math.min(codeRows.length, limit - metadataShare);
+    const renderRow = (r: BridgeReferenceInfo) => {
       const module = r.sourceModule ? ` [${r.sourceModule}]` : '';
       const loc = r.line > 0 ? `:${r.line}` : '';
       const refType = r.referenceType ? ` (${r.referenceType})` : '';
-      const caller = r.callerClass
-        ? (r.callerMethod ? `${r.callerClass}.${r.callerMethod}` : r.callerClass)
-        : null;
-      if (caller) {
-        out += `- **${caller}**${loc}${module}${refType}\n`;
-      } else {
-        out += `- **${r.sourcePath}**${loc}${module}${refType}\n`;
-      }
+      return `- **${referenceCaller(r)}**${loc}${module}${refType}\n`;
+    };
+    const groups: Array<[string, BridgeReferenceInfo[], number, number]> = [
+      ['From declarative metadata', metadataRows, metadataShare, metadataTotal],
+      ['From X++ code', codeRows, codeShare, total - metadataTotal],
+    ];
+    for (const [heading, rows, share, groupTotal] of groups) {
+      if (rows.length === 0) continue;
+      out += `### ${heading} (${share < groupTotal ? `${share} of ${groupTotal}${plus}` : share})\n\n`;
+      for (const r of rows.slice(0, share)) out += renderRow(r);
+      out += `\n`;
     }
 
     if (refs.count > limit) {
-      out += `\n> ⚠️ Showing first ${limit} of ${refs.count} references.\n`;
+      out += `> ⚠️ Showing ${limit} of the ${refs.count} rows returned. Raise \`limit\` to see more.\n`;
     }
 
     return { status: 'ok', result: { content: [{ type: 'text', text: out }] } };
   }
+}
+
+/** Rows the C# bridge returns per candidate path at most (its SELECT TOP 500). */
+const XREF_ROW_CAP = 500;
+
+/**
+ * Declarative metadata references are stored with a singular, slash-free source
+ * path carrying the referencing property ("Form/F/FormDataSourceRoot/T?Table");
+ * X++ code references with a plural, slash-prefixed one ("/Classes/C/Methods/m").
+ */
+function isMetadataSource(sourcePath: string): boolean {
+  return !!sourcePath && !sourcePath.startsWith('/');
+}
+
+/**
+ * Who references the target, for a reader: "Class.method" for code, and for
+ * metadata the object type, object and "member › property" (the same reading
+ * label where-used gives) — "Form MyJournalForm › MyCountingTrans › Table".
+ */
+function referenceCaller(r: BridgeReferenceInfo): string {
+  if (isMetadataSource(r.sourcePath)) {
+    const { type, objectName, detail } = parseLabelSource(r.sourcePath);
+    return `${type} ${objectName}${detail ? ` › ${detail}` : ''}`;
+  }
+  if (r.callerClass) return r.callerMethod ? `${r.callerClass}.${r.callerMethod}` : r.callerClass;
+  return r.sourcePath;
 }
 
 // LABEL REFERENCES (formatting)
@@ -838,7 +913,7 @@ function parseLabelSource(sourcePath: string): ParsedLabelSource {
  * explicit — a label is typically referenced far more from metadata (form
  * captions, field/EDT labels, menu-item captions, …) than from X++ code.
  */
-function formatLabelReferences(references: BridgeReferenceInfo[], label: string, limit: number): ToolResult {
+function formatLabelReferences(references: BridgeReferenceInfo[], label: string, limit: number, source: string): ToolResult {
   type LabelRefRow = ParsedLabelSource & { module?: string; line: number };
   const parsed: LabelRefRow[] = references.map(r => ({
     ...parseLabelSource(r.sourcePath),
@@ -848,7 +923,7 @@ function formatLabelReferences(references: BridgeReferenceInfo[], label: string,
 
   let out = `# References to label \`${label}\`\n\n`;
   out += `**Total:** ${references.length} reference(s) found\n`;
-  out += `_Source: C# bridge (DYNAMICSXREFDB) — includes both X++ code and declarative metadata references_\n\n`;
+  out += `_Source: ${source} — includes both X++ code and declarative metadata references_\n\n`;
 
   // Summary: count by source object type (most-referenced first). This counts
   // ALL references, whereas the detail section below is capped at `limit` — so
@@ -949,7 +1024,23 @@ export async function tryBridgeSearch(
     if (!sr) return null;
 
     // Splice in exact matches the bridge's truncated window missed (#15).
-    const bridgeHits = sr.results ?? [];
+    //
+    // …but first, honour the type filter the caller asked for, because the bridge
+    // does not always honour it. Its C#-side type map has no entry for every AOT
+    // kind — `report` is one — and an unmapped type runs the query UNFILTERED, so
+    // `search(type="report")` answered with tables and queries and looked
+    // authoritative doing it ("Cust" returned six tables). A report reached the
+    // caller only when the SQLite exact-name splice happened to carry one, which
+    // is why the failure looked intermittent rather than total.
+    //
+    // Only the BRIDGE's hits are filtered. The spliced exact and custom matches
+    // are deliberately allowed to differ in type — a `table-extension` is a
+    // wanted answer to a `type="table"` search for the table it extends — and
+    // filtering those too would delete that behaviour.
+    const rawBridgeHits = sr.results ?? [];
+    const bridgeHits = objectType && objectType !== 'all'
+      ? rawBridgeHits.filter(r => r.type === objectType)
+      : rawBridgeHits;
     const known = new Set(bridgeHits.map(r => `${r.name.toLowerCase()}\0${r.type}`));
     const spliced: Array<{ name: string; type: string; model?: string; fromIndex?: boolean }> = [];
     for (const cand of opts?.exactMatches ?? []) {
@@ -1456,15 +1547,30 @@ const BRIDGE_MODIFY_OPS = new Set([
   // schema. Both this set AND XML_ONLY_MODIFY_PAIRS have to name it; either alone
   // still returns false. (eval case L2-object-delete-and-entry-point-cleanup)
   'remove-control', 'add-entry-point', 'remove-entry-point',
+  // The duty and privilege lists of a role or duty: XML-only for the same reason.
+  'add-duty', 'remove-duty', 'add-privilege', 'remove-privilege',
   // AxIgnoreDiagnosticList is not an AOT object at all — MetadataWriteService has
   // no concept of it — so this is XML-only for the same structural reason as the
   // two above.
   'remove-diagnostic-suppression', 'add-diagnostic-suppression',
+  // A model descriptor is not an AOT object either — it is the package's own
+  // manifest, outside the AOT entirely — so the same XML-only reasoning applies.
+  'add-module-reference', 'remove-module-reference',
   'add-display-method', 'add-table-method',
   'add-field-modification', 'add-menu-item-to-menu',
+  // No C# op adds a submenu: served by a direct-XML writer on a menu (already in
+  // BRIDGE_MODIFY_TYPES) and, through XML_ONLY_MODIFY_PAIRS, on a menu extension.
+  'add-submenu',
+  // No C# op changes a control's parent: an AxForm's control tree is restructured by a
+  // direct-XML writer (formRestructure.ts; form is already in BRIDGE_MODIFY_TYPES).
+  'move-control', 'wrap-controls',
   // No C# op exists for query ranges on entities — served entirely by a
   // direct-XML writer (data-entity is already in BRIDGE_MODIFY_TYPES).
   'add-query-range', 'remove-query-range',
+  // Routed straight to the XML writer by XML_ONLY_MODIFY_PAIRS below, but the
+  // dispatch gate is checked FIRST — an op absent here is refused as unknown
+  // before the pair table is ever consulted.
+  'report-design',
 ]);
 
 /**
@@ -1498,8 +1604,26 @@ const BRIDGE_MODIFY_TYPES = new Set([
 const XML_ONLY_MODIFY_PAIRS: Record<string, ReadonlySet<string>> = {
   'add-entry-point': new Set(['security-privilege']),
   'remove-entry-point': new Set(['security-privilege']),
+  'add-duty': new Set(['security-role', 'security-role-extension']),
+  'remove-duty': new Set(['security-role', 'security-role-extension']),
+  'add-privilege': new Set(['security-role', 'security-role-extension', 'security-duty', 'security-duty-extension']),
+  'remove-privilege': new Set(['security-role', 'security-role-extension', 'security-duty', 'security-duty-extension']),
   'remove-diagnostic-suppression': new Set(['ignore-diagnostic-list']),
   'add-diagnostic-suppression': new Set(['ignore-diagnostic-list']),
+  'add-module-reference': new Set(['model-descriptor']),
+  'remove-module-reference': new Set(['model-descriptor']),
+  // An AxReport has no bridge write path at all — IMetadataProvider cannot express
+  // a dataset field or a report parameter through a Dictionary<string,string> — and
+  // `report` is deliberately absent from BRIDGE_MODIFY_TYPES for that reason. Without
+  // this pair the caller would get "the bridge could not resolve the object" instead
+  // of the operation actually running.
+  'report-design': new Set(['report']),
+  // The C# AddMenuItemToMenu reads an AxMenu and cannot resolve "BaseMenu.Suffix",
+  // and `menu-extension` cannot join BRIDGE_MODIFY_TYPES without claiming every other
+  // op on it too. Without this pair the extension the cross-model guard sends an
+  // agent to create could not be filled at all.
+  'add-menu-item-to-menu': new Set(['menu-extension']),
+  'add-submenu': new Set(['menu-extension']),
 };
 
 /**
@@ -1514,6 +1638,38 @@ export function unappliedSuffix(result: { unsupportedProperties?: string[] }): s
   const dropped = result.unsupportedProperties ?? [];
   if (dropped.length === 0) return '';
   return `\n⚠️ NOT applied — this object type has nowhere to store them: ${dropped.join(', ')}`;
+}
+
+/** What a bridge write returns when it declined to do anything. */
+export interface BridgeSkippable {
+  skipped?: boolean;
+  reason?: string;
+}
+
+/**
+ * Renders a bridge result that declined the write, or null when it did write.
+ *
+ * The bridge has long been able to answer `{ success: true, skipped: true, reason }`
+ * — it did the honest thing and said it changed nothing. Nothing on this side read
+ * `skipped`, so every decline fell through the caller's `result.success` branch and
+ * was rendered "✅ … added": a write that never happened, reported as one, with the
+ * bridge's own explanation discarded on the way past.
+ *
+ * `success` from the bridge means "this did not fail", NOT "the object changed".
+ * Any wrapper whose operation can skip must ask this before claiming a write.
+ *
+ * Exactly the lesson unappliedSuffix() above was added for, one field over — which
+ * is why both live here together.
+ */
+export function skippedMessage(result: BridgeSkippable, subject: string): string | null {
+  if (result.skipped !== true) return null;
+  const reason = result.reason?.trim();
+  return (
+    `⏭️ NOT written — ${subject} was skipped by the bridge` +
+    (reason ? `: ${reason}` : ' (no reason given)') +
+    `\n   Nothing changed on disk. If you meant to replace what is already there, ` +
+    `remove or rename it first — re-sending this operation will skip again.`
+  );
 }
 
 /**
@@ -1723,7 +1879,7 @@ export async function bridgeAddField(
   mandatory?: boolean,
   label?: string,
   mapped?: { dataField?: string; dataSource?: string; fieldGroupName?: string },
-): Promise<{ success: boolean; message: string } | null> {
+): Promise<{ success: boolean; message: string; skipped?: boolean } | null> {
   if (!bridge?.isReady || !bridge.metadataAvailable) return null;
 
   try {
@@ -1733,9 +1889,10 @@ export async function bridgeAddField(
     );
     return {
       success: result.success,
-      message: result.success
+      skipped: result.skipped === true,
+      message: skippedMessage(result, `Field '${fieldName}'`) ?? (result.success
         ? `✅ Field '${fieldName}' added via ${result.api}`
-        : `Bridge addField returned success=false`,
+        : `Bridge addField returned success=false`),
     };
   } catch (e) {
     // Record into the per-call failure sink as well as returning the
@@ -1759,6 +1916,15 @@ export async function bridgeSetProperty(
 ): Promise<{ success: boolean; message: string } | null> {
   if (!bridge?.isReady || !bridge.metadataAvailable) return null;
   if (!BRIDGE_MODIFY_TYPES.has(objectType.toLowerCase())) return null;
+
+  // SubscriberAccessLevel (#1073): the bridge reads "Read=Allow,Create=Deny" or
+  // "None", so a JSON object value is passed in that form. An invalid value is not
+  // sent at all; the direct XML fallback refuses it with the reason.
+  if (objectType.toLowerCase() === 'table' && propertyPath.toLowerCase() === 'subscriberaccesslevel') {
+    const v = subscriberAccessLevelValue(propertyValue);
+    if (!v.ok) return null;
+    propertyValue = v.bridgeText;
+  }
 
   try {
     const result = await bridge.setProperty(objectType, objectName, propertyPath, propertyValue);
@@ -1850,15 +2016,16 @@ export async function bridgeAddIndex(
   fields?: string[],
   allowDuplicates?: boolean,
   alternateKey?: boolean,
-): Promise<{ success: boolean; message: string } | null> {
+): Promise<{ success: boolean; message: string; skipped?: boolean } | null> {
   if (!bridge?.isReady || !bridge.metadataAvailable) return null;
   try {
     const result = await bridge.addIndex(tableName, indexName, fields, allowDuplicates, alternateKey);
     return {
       success: result.success,
-      message: result.success
+      skipped: result.skipped === true,
+      message: skippedMessage(result, `Index '${indexName}'`) ?? (result.success
         ? `✅ Index '${indexName}' added via ${result.api}`
-        : `Bridge addIndex returned success=false`,
+        : `Bridge addIndex returned success=false`),
     };
   } catch (e) {
     // Record into the per-call failure sink as well as returning the
@@ -2015,10 +2182,12 @@ export async function bridgeAddRelation(
   relatedTable: string,
   constraints?: Array<{ field?: string; relatedField?: string }>,
   properties?: { relationCardinality?: string; relatedTableCardinality?: string; relationshipType?: string },
-): Promise<{ success: boolean; message: string; propertiesWritten?: boolean } | null> {
+): Promise<{ success: boolean; message: string; propertiesWritten?: boolean; skipped?: boolean } | null> {
   if (!bridge?.isReady || !bridge.metadataAvailable) return null;
   try {
     const result = await bridge.addRelation(tableName, relationName, relatedTable, constraints, properties);
+    const skip = skippedMessage(result, `Relation '${relationName}'`);
+    if (skip) return { success: true, skipped: true, message: skip };
     // An older bridge binary silently ignores the extra params; it echoes back only
     // what it set, so the response says whether the on-disk fallback is still needed.
     const r = result as unknown as Record<string, unknown>;
@@ -2030,6 +2199,7 @@ export async function bridgeAddRelation(
     const note = typeof r.note === 'string' ? ` ${r.note}` : '';
     return {
       success: result.success,
+      skipped: false,
       propertiesWritten,
       message: result.success
         ? `✅ Relation '${relationName}' added via ${result.api}` +
@@ -2084,15 +2254,36 @@ export async function bridgeAddFieldGroup(
   groupName: string,
   label?: string,
   fields?: string[],
-): Promise<{ success: boolean; message: string } | null> {
+): Promise<{ success: boolean; message: string; skipped?: boolean } | null> {
   if (!bridge?.isReady || !bridge.metadataAvailable) return null;
   try {
     const result = await bridge.addFieldGroup(tableName, groupName, label, fields);
+    // Table create always writes the Auto* groups, so "add-field-group AutoReport
+    // with fields [A, B]" finds the group there. Skipping the whole call dropped the
+    // fields the caller asked for; put the missing ones into the existing group.
+    if (result.skipped === true && fields && fields.length > 0) {
+      const added: string[] = [];
+      const present: string[] = [];
+      for (const field of fields) {
+        const r = await bridge.addFieldToFieldGroup(tableName, groupName, field);
+        if (r.skipped === true) present.push(field);
+        else if (r.success) added.push(field);
+        else return { success: false, message: `Bridge addFieldToFieldGroup(${groupName}, ${field}) returned success=false` + (added.length ? ` after adding ${added.join(', ')}` : '') };
+      }
+      if (added.length > 0) {
+        return {
+          success: true,
+          message: `✅ Field group '${groupName}' already existed — added ${added.join(', ')} to it` +
+            (present.length ? ` (${present.join(', ')} already in it)` : ''),
+        };
+      }
+    }
     return {
       success: result.success,
-      message: result.success
+      skipped: result.skipped === true,
+      message: skippedMessage(result, `Field group '${groupName}'`) ?? (result.success
         ? `✅ Field group '${groupName}' added via ${result.api}`
-        : `Bridge addFieldGroup returned success=false`,
+        : `Bridge addFieldGroup returned success=false`),
     };
   } catch (e) {
     // Record into the per-call failure sink as well as returning the
@@ -2140,7 +2331,7 @@ export async function bridgeAddFieldToFieldGroup(
   groupName: string,
   fieldName: string,
   extendBaseFieldGroup?: boolean,
-): Promise<{ success: boolean; message: string } | null> {
+): Promise<{ success: boolean; message: string; skipped?: boolean } | null> {
   if (!bridge?.isReady || !bridge.metadataAvailable) return null;
   try {
     const result = await bridge.addFieldToFieldGroup(tableName, groupName, fieldName, extendBaseFieldGroup);
@@ -2153,9 +2344,10 @@ export async function bridgeAddFieldToFieldGroup(
       : '<FieldGroups>';
     return {
       success: result.success,
-      message: result.success
+      skipped: result.skipped === true,
+      message: skippedMessage(result, `Field '${fieldName}' → group '${groupName}'`) ?? (result.success
         ? `✅ Field '${fieldName}' added to group '${groupName}' in ${target} via ${result.api}`
-        : `Bridge addFieldToFieldGroup returned success=false`,
+        : `Bridge addFieldToFieldGroup returned success=false`),
     };
   } catch (e) {
     // Record into the per-call failure sink as well as returning the
@@ -2405,15 +2597,17 @@ export async function bridgeAddDataSource(
   table: string,
   joinSource?: string,
   linkType?: string,
-): Promise<{ success: boolean; message: string } | null> {
+): Promise<{ success: boolean; message: string; skipped?: boolean } | null> {
   if (!bridge?.isReady || !bridge.metadataAvailable) return null;
   try {
     const result = await bridge.addDataSource(objectType, objectName, dsName, table, joinSource, linkType);
+    const skip = skippedMessage(result, `DataSource '${dsName}'`);
     return {
       success: result.success,
-      message: result.success
+      skipped: result.skipped === true,
+      message: skip ?? (result.success
         ? `✅ DataSource '${dsName}' added via ${result.api}`
-        : `Bridge addDataSource returned success=false`,
+        : `Bridge addDataSource returned success=false`),
     };
   } catch (e) {
     // Record into the per-call failure sink as well as returning the
@@ -2468,16 +2662,17 @@ export async function bridgeAddMenuItemToMenu(
   menuName: string,
   menuItemToAdd: string,
   menuItemToAddType?: string,
-): Promise<{ success: boolean; message: string } | null> {
+): Promise<{ success: boolean; message: string; skipped?: boolean } | null> {
   if (!bridge?.isReady || !bridge.metadataAvailable) return null;
 
   try {
     const result = await bridge.addMenuItemToMenu(menuName, menuItemToAdd, menuItemToAddType);
     return {
       success: result.success,
-      message: result.success
+      skipped: result.skipped === true,
+      message: skippedMessage(result, `Menu item '${menuItemToAdd}'`) ?? (result.success
         ? `✅ Menu item '${menuItemToAdd}' added via ${result.api}`
-        : `Bridge addMenuItemToMenu returned success=false`,
+        : `Bridge addMenuItemToMenu returned success=false`),
     };
   } catch (e) {
     // Record into the per-call failure sink as well as returning the
@@ -2859,6 +3054,30 @@ export async function tryBridgeCompletion(
   }
 }
 
+/**
+ * One line of a member list — NAME first, always.
+ *
+ * This used to print the signature INSTEAD of the name whenever a signature
+ * existed, which made a member unidentifiable the moment the signature was
+ * wrong. It is sometimes wrong: the bridge's extractor hands back the line
+ * preceding the body when a macro sits between the doc block and the signature,
+ * so `SysQuery.range` was listed as `#ISOCountryRegionCodes`. Filtering runs on
+ * the NAME, so asking for prefix "range" returned "1 member" that appeared to be
+ * something else entirely — and a member list that renders a public API as
+ * another string argues the API does not exist. An eval run concluded exactly
+ * that and worked around a method that was there all along.
+ *
+ * The signature is still shown, as detail, and only when it plausibly belongs to
+ * this member. Fixing the extractor is a separate, C#-side change; this makes the
+ * output honest either way.
+ */
+function memberLine(m: { name: string; signature?: string }): string {
+  const sig = m.signature?.trim();
+  const belongs = sig && new RegExp(`\\b${m.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\(`, 'i').test(sig);
+  if (belongs) return `\`${sig}\``;
+  return sig ? `**${m.name}** _(signature unavailable)_` : `**${m.name}**`;
+}
+
 function formatCompletion(r: BridgeCompletionResult, prefix?: string): string {
   let members = r.members;
   if (prefix) {
@@ -2884,8 +3103,9 @@ function formatCompletion(r: BridgeCompletionResult, prefix?: string): string {
     const inheritedCount = methodMembers.filter(m => m.inheritedFrom).length;
     out += `## Methods (${methodMembers.length})\n`;
     for (const m of methodMembers) {
-      const body = m.signature ? `\`${m.signature}\`` : m.name;
-      out += m.inheritedFrom ? `- ${body} _(inherited from ${m.inheritedFrom})_\n` : `- ${body}\n`;
+      out += m.inheritedFrom
+        ? `- ${memberLine(m)} _(inherited from ${m.inheritedFrom})_\n`
+        : `- ${memberLine(m)}\n`;
     }
     if (inheritedCount > 0) {
       out += `\n> ${inheritedCount} of these are inherited — callable on ${r.symbolName}, but ` +
@@ -2906,7 +3126,7 @@ function formatCompletion(r: BridgeCompletionResult, prefix?: string): string {
 // FIND COC EXTENSIONS via XREF (Phase 6)
 
 export async function tryBridgeCocExtensions(
-  bridge: BridgeClient | undefined,
+  bridge: XrefSource | undefined,
   baseClassName: string,
   methodName?: string,
 ): Promise<ToolResult | null> {
@@ -2914,51 +3134,140 @@ export async function tryBridgeCocExtensions(
   try {
     const result = await bridge.findExtensionClasses(baseClassName);
     if (!result) return null;
-    return { content: [{ type: 'text', text: formatCocExtensions(result, methodName) }] };
+    return { content: [{ type: 'text', text: formatCocExtensions(result, methodName, xrefSourceLabel(bridge)) }] };
   } catch (e) {
     recordBridgeFailure(`findExtensionClasses(${baseClassName})`, e);
     return null;
   }
 }
 
-function formatCocExtensions(r: BridgeExtensionClassResult, methodNameFilter?: string): string {
+function formatCocExtensions(r: BridgeExtensionClassResult, methodNameFilter: string | undefined, source: string): string {
   let out = `CoC Extensions of: ${r.baseClassName}\n`;
-  out += `_Source: C# bridge (DYNAMICSXREFDB)_\n\n`;
+  out += `_Source: ${source}_\n\n`;
 
   if (r.count === 0) {
     out += `No class extensions found via cross-reference database.\n`;
     return out;
   }
 
-  // Apply method filter if specified
-  let filtered = r.extensions;
-  if (methodNameFilter) {
-    filtered = r.extensions.filter(ext =>
-      ext.wrappedMethods?.some(m => m.toLowerCase() === methodNameFilter.toLowerCase())
-      || !ext.wrappedMethods || ext.wrappedMethods.length === 0
-    );
+  // Dedupe by class name ONCE, before anything is counted. A class carries a single
+  // [ExtensionOf] and the bridge keys its results by class name, so a duplicate cannot
+  // reach here today — but the count and the list it introduces have to agree whatever
+  // arrives, and skipping an entry inside the render loop after the heading above it had
+  // already counted that entry is exactly how the two come apart.
+  const byClassName = new Map<string, CocExtensionEntry>();
+  for (const ext of r.extensions) {
+    if (!byClassName.has(ext.className)) byClassName.set(ext.className, ext);
+  }
+  const unique = [...byClassName.values()];
+
+  if (!methodNameFilter) {
+    out += `Found ${unique.length} extension class(es):\n\n`;
+    return out + formatCocGroups(unique);
   }
 
-  out += `Found ${filtered.length} extension class(es)${methodNameFilter ? ` wrapping "${methodNameFilter}"` : ''}:\n\n`;
-  const seen = new Set<string>();
-  for (const ext of filtered) {
-    if (seen.has(ext.className)) continue;
-    seen.add(ext.className);
-    out += `- **${ext.className}**`;
-    if (ext.module) out += ` (${ext.module})`;
-    if (ext.wrappedMethods && ext.wrappedMethods.length > 0) {
-      out += `\n    Wraps methods: ${ext.wrappedMethods.join(', ')}`;
-      out += `\n    Uses 'next' keyword: ✓`;
+  // With a method filter, "Found N … wrapping m" counts only the classes whose wrap list names
+  // m. It used to count every class with an EMPTY list as well — a leftover from when the list
+  // held every base method the class called — so "Found 12 extension class(es) wrapping
+  // validateWrite" listed ten classes that wrap something else. The bridge sends a list for
+  // every class (WrappedMethods = new List<string>()), so empty means "wraps nothing". Those
+  // classes are still worth seeing, under their own heading and count; a class with no list at
+  // all (an older bridge, another source) is unknown, and is never counted as a wrapper either.
+  const wanted = methodNameFilter.toLowerCase();
+  const wrappers: CocExtensionEntry[] = [];
+  const others: CocExtensionEntry[] = [];
+  const unknown: CocExtensionEntry[] = [];
+  for (const ext of unique) {
+    if (!ext.wrappedMethods) unknown.push(ext);
+    else if (ext.wrappedMethods.some(m => m.toLowerCase() === wanted)) wrappers.push(ext);
+    else others.push(ext);
+  }
+
+  out += `Found ${wrappers.length} extension class(es) wrapping "${methodNameFilter}":\n\n`;
+  out += formatCocGroups(wrappers);
+  if (others.length > 0) {
+    out += `Other extension classes of ${r.baseClassName} (no wrap of "${methodNameFilter}" recorded): ${others.length}\n\n`;
+    out += formatCocGroups(others);
+  }
+  if (unknown.length > 0) {
+    out += `Extension classes of ${r.baseClassName}, wraps unknown (the source sent no wrap list): ${unknown.length}\n\n`;
+    out += formatCocGroups(unknown);
+  }
+  return out;
+}
+
+type CocExtensionEntry = BridgeExtensionClassResult['extensions'][number];
+
+function formatCocGroups(extensions: CocExtensionEntry[]): string {
+  let out = '';
+  // Grouped by the element each class actually extends, never pooled into one list. A name can
+  // denote several objects at once — "SalesTable" is a table (14 extensions) AND a form (17),
+  // and the form's data sources, controls and data fields are each extended separately again
+  // (31 more across 12 elements). Reporting "49 extensions of SalesTable" told an agent about
+  // to write a table CoC that 34 form extensions were its concern, and hid which of the form's
+  // NINE data sources with an `active` method was already wrapped.
+  const groups = new Map<string, typeof extensions>();
+  for (const ext of extensions) {
+    const key = ext.extendedElement ?? '';
+    const bucket = groups.get(key) ?? [];
+    bucket.push(ext);
+    groups.set(key, bucket);
+  }
+
+  for (const [element, exts] of groups) {
+    // Elements sort with the requested object first and its nested members after (the bridge
+    // orders by path); the heading names the element so the reader never has to infer it.
+    if (element) out += `### ${describeXrefElement(element)} — ${exts.length}\n\n`;
+    for (const ext of exts) {
+      out += `- **${ext.className}**`;
+      if (ext.module) out += ` (${ext.module})`;
+      if (ext.wrappedMethods && ext.wrappedMethods.length > 0) {
+        // Deliberately no `Uses 'next' keyword: ✓` line on THIS path, unlike the index /
+        // filesystem path in findCocExtensions.ts. That one earns it — fsExtensionScanner
+        // builds cocMethods by testing each method body against /\bnext\s+\w/i — whereas
+        // here the claim was printed unconditionally for anything with a non-empty
+        // wrappedMethods, and nothing had read a line of source. It therefore asserted a
+        // `next` in classes that contained none, back when wrappedMethods was every base
+        // method the class called. The list is now the same-named base-method call that IS
+        // the `next`, but that is inferred from xref shape rather than seen, so the list
+        // stands on its own instead of carrying a tick it cannot back.
+        out += `\n    Wraps methods: ${ext.wrappedMethods.join(', ')}`;
+      }
+      out += `\n`;
     }
     out += `\n`;
   }
   return out;
 }
 
+/**
+ * Human-readable name for an xref element path, for the CoC grouping headings.
+ *   /Tables/SalesTable                                  -> Table SalesTable
+ *   /Forms/SalesTable                                   -> Form SalesTable
+ *   /Forms/SalesTable/DataSources/SalesLine             -> Form SalesTable › DataSource SalesLine
+ *   /Forms/X/DataSources/Y/DataFields/Z                 -> Form X › DataSource Y › DataField Z
+ * Falls back to the raw path for any shape not seen in the corpus, so a new [ExtensionOf]
+ * intrinsic degrades to something still readable rather than being mislabelled.
+ */
+function describeXrefElement(path: string): string {
+  const parts = path.split('/').filter(Boolean);
+  if (parts.length < 2) return path;
+  const singular: Record<string, string> = {
+    Classes: 'Class', Tables: 'Table', Forms: 'Form', Views: 'View', Maps: 'Map',
+    Queries: 'Query', DataEntityViews: 'Data entity',
+    DataSources: 'DataSource', Controls: 'Control', DataFields: 'DataField',
+  };
+  const segs: string[] = [];
+  for (let i = 0; i + 1 < parts.length; i += 2) {
+    segs.push(`${singular[parts[i]] ?? parts[i]} ${parts[i + 1]}`);
+  }
+  return segs.join(' › ');
+}
+
 // FIND EVENT HANDLERS via XREF (Phase 6)
 
 export async function tryBridgeEventHandlers(
-  bridge: BridgeClient | undefined,
+  bridge: XrefSource | undefined,
   targetName: string,
   eventName?: string,
   handlerType?: string,
@@ -2967,20 +3276,23 @@ export async function tryBridgeEventHandlers(
   try {
     const result = await bridge.findEventSubscribers(targetName, eventName, handlerType);
     if (!result) return null;
-    return { content: [{ type: 'text', text: formatEventHandlers(result) }] };
+    return { content: [{ type: 'text', text: formatEventHandlers(result, xrefSourceLabel(bridge)) }] };
   } catch (e) {
     recordBridgeFailure(`findEventSubscribers(${targetName})`, e);
     return null;
   }
 }
 
-function formatEventHandlers(r: BridgeEventSubscriberResult): string {
+function formatEventHandlers(r: BridgeEventSubscriberResult, source: string): string {
   let out = `Event Handlers for: ${r.targetName}\n`;
-  out += `_Source: C# bridge (DYNAMICSXREFDB)_\n\n`;
+  out += `_Source: ${source}_\n\n`;
+  const scanNote = r.scanCapped
+    ? `> ⚠️ Only the first ${r.scanned ?? '?'} references to ${r.targetName} were examined: more handlers may exist.\n`
+    : '';
 
   if (r.count === 0) {
     out += `No event handlers found via cross-reference database.\n`;
-    return out;
+    return out + scanNote;
   }
 
   out += `Found ${r.count} handler(s):\n\n`;
@@ -3004,13 +3316,13 @@ function formatEventHandlers(r: BridgeEventSubscriberResult): string {
     }
     out += `\n`;
   }
-  return out;
+  return out + scanNote;
 }
 
 // API USAGE CALLERS via XREF (P5)
 
 export async function tryBridgeApiUsageCallers(
-  bridge: BridgeClient | undefined,
+  bridge: XrefSource | undefined,
   apiName: string,
   limit = 200,
 ): Promise<ToolResult | null> {
@@ -3018,17 +3330,18 @@ export async function tryBridgeApiUsageCallers(
   try {
     const result = await bridge.findApiUsageCallers(apiName, limit);
     if (!result || result.totalCallers === 0) return null;
-    return { content: [{ type: 'text', text: formatApiUsageCallers(result) }] };
+    return { content: [{ type: 'text', text: formatApiUsageCallers(result, xrefSourceLabel(bridge)) }] };
   } catch (e) {
     recordBridgeFailure(`findApiUsageCallers(${apiName})`, e);
     return null;
   }
 }
 
-function formatApiUsageCallers(r: BridgeApiUsageCallersResult): string {
+function formatApiUsageCallers(r: BridgeApiUsageCallersResult, source: string): string {
   let out = `# API Usage: ${r.apiName}\n\n`;
-  out += `**Total references:** ${r.totalCallers} from ${r.uniqueClasses} unique class(es)\n`;
-  out += `_Source: C# bridge (DYNAMICSXREFDB)_\n\n`;
+  out += `**Total references:** ${r.totalCallers}${r.more ? '+' : ''} from ${r.uniqueClasses} unique class(es)` +
+    `${r.more ? ` (more available: the first ${r.totalCallers} found are shown)` : ''}\n`;
+  out += `_Source: ${source}_\n\n`;
 
   out += `## Top Callers by Class\n\n`;
   for (const cls of r.callersByClass.slice(0, 30)) {
@@ -3047,3 +3360,10 @@ function formatApiUsageCallers(r: BridgeApiUsageCallersResult): string {
 
   return out;
 }
+
+/**
+ * Internals exposed for tests only. `formatCompletion` renders a member list,
+ * and a member list that cannot be trusted to name its members is worse than no
+ * list at all — see tests/bridge/completionMemberLine.test.ts.
+ */
+export const __testing = { formatCompletion, memberLine };

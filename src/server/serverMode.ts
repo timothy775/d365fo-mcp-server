@@ -15,8 +15,11 @@
  *     needs (issue #825). 'core' publishes only the plan → discover → write →
  *     build → verify loop; MCP_EXTRA_TOOLS adds individual tools back.
  *
- * isToolEnabled() is the single predicate combining both, shared by the
- * ListTools filter and the runtime call gate so they cannot drift apart.
+ * isToolEnabled() is the predicate combining both for the ListTools filter. The
+ * runtime call gate in toolHandler checks the same two parts one at a time, so
+ * a refusal can name its reason. The one difference is axdb_sql: unpublished
+ * while SQL is unconfigured, it still reaches its own handler, which answers
+ * SQL_DISABLED with the way to configure it.
  */
 
 /**
@@ -29,13 +32,45 @@
  * IMetadataProvider without SQLite, so Copilot can verify objects it just
  * created without an Azure re-deploy.
  */
+import { isAxDbConfigured } from '../config/axdbSql.js';
+import { isTraceEnabled } from '../config/trace.js';
+
 export const LOCAL_TOOLS = new Set([
+  'axdb_sql',
+  'trace_d365fo',
   'verify_d365fo_project',
   'update_symbol_index',
   'build_d365fo_project',
   'run_bp_check',
   'run_systest_class',
   'get_workspace_info',
+]);
+
+/**
+ * The LOCAL_TOOLS that do read the symbol database after all, and so must NOT
+ * inherit this set's exemption from the dbReady wait in toolHandler.
+ *
+ * "Local" answers a question about LOCALITY — can this run away from the K:\ drive
+ * — and the dbReady exemption rode along on it as if it also meant "needs no
+ * index". For two of them it does not:
+ *
+ *  • get_workspace_info infers the model's prefix from symbols.getModelObjectNames
+ *    and reads getLastIndexedAt. Exempt, it had no timeout either: while the 2.5 GB
+ *    database opened, the tool a session STARTS with sat there with no answer and
+ *    no way to fail. Measured live 2026-09-07: 337.5 s, and 356 s / 424 s on two
+ *    earlier cold starts, where every other tool would have said "still loading,
+ *    retry" after 55 s. It also answered from the empty stub index when it did
+ *    return early — a configured prefix reported as if the model had taught it.
+ *  • update_symbol_index writes THROUGH context.symbolIndex (removeSymbolsByFile,
+ *    removeLabelsByFile). Before the swap that is the :memory: stub, so the call
+ *    reports a successful re-index of a database nobody will ever read.
+ *
+ * The rest (build, bp-check, systest, verify) genuinely only touch the filesystem
+ * and the compiler, and keep the exemption.
+ */
+export const DB_BACKED_LOCAL_TOOLS = new Set([
+  'get_workspace_info',
+  'update_symbol_index',
 ]);
 
 /**
@@ -47,11 +82,17 @@ export const LOCAL_TOOLS = new Set([
  *    (create/rename) need K:\ and error clearly when unreachable.
  *  - d365fo_file: generate works on Azure; create/modify/delete need K:\ and
  *    error clearly when unreachable.
+ *  - find_references: the cross-reference database (DYNAMICSXREFDB) is only
+ *    reachable through the C# bridge, which only the local companion runs; the
+ *    shared read-only server answers from its symbol index by name. In
+ *    write-only mode it answers from the bridge only and points to the shared
+ *    server for everything else (no index there to fall back on).
  */
 export const ALWAYS_TOOLS = new Set([
   'get_object_info',
   'labels',
   'd365fo_file',
+  'find_references',
 ]);
 
 /**
@@ -163,6 +204,8 @@ export const CORE_TOOLS = new Set([
   'build_d365fo_project',
   'run_bp_check',
   'verify_d365fo_project',
+  'axdb_sql',
+  'trace_d365fo',
 ]);
 
 /**
@@ -205,9 +248,9 @@ export function isToolInProfile(
 }
 
 /**
- * Single source of truth for whether a tool is published AND callable: locality
- * first, then breadth. Used by the ListTools filter (mcpServer) and the runtime
- * call gate (toolHandler).
+ * Whether a tool is published: locality first, then breadth, and axdb_sql only
+ * once SQL is configured. Used by the ListTools filter (mcpServer); the runtime
+ * call gate (toolHandler) applies the locality and breadth parts itself.
  */
 export function isToolEnabled(
   toolName: string,
@@ -215,5 +258,7 @@ export function isToolEnabled(
   profile: ToolProfile = TOOL_PROFILE,
   extras: ReadonlySet<string> = EXTRA_TOOLS,
 ): boolean {
-  return isToolAllowedInMode(mode, toolName) && isToolInProfile(profile, toolName, extras);
+  // axdb_sql and trace_d365fo are published only once configured: an install without them pays nothing.
+  return (toolName !== 'axdb_sql' || isAxDbConfigured()) && (toolName !== 'trace_d365fo' || isTraceEnabled())
+    && isToolAllowedInMode(mode, toolName) && isToolInProfile(profile, toolName, extras);
 }

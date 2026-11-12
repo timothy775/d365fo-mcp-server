@@ -223,6 +223,19 @@ async function refreshBridgeForBatch(
 
 export const updateSymbolIndexTool = async (params: any, context: XppServerContext) => {
   const filePaths = normalizeFilePaths(params?.filePath);
+  const model = typeof params?.model === 'string' ? params.model.trim() : '';
+
+  if (model) {
+    if (filePaths.length > 0) {
+      return {
+        content: [{ type: 'text', text: '❌ Pass `filePath` or `model`, not both: `model` already covers every file of it.' }],
+        isError: true,
+      };
+    }
+    // Loaded on demand: modelReindex builds on indexOneFile from this module.
+    const { reindexModel } = await import('./modelReindex.js');
+    return reindexModel(model, context);
+  }
 
   // Refresh mode (no filePath): refreshes the bridge provider and drops workspace
   // caches, lighter than a full reindex. Per-object SQLite indexing still needs filePath.
@@ -346,12 +359,20 @@ async function reindexExtensionMetadata(
   return { name: data.name, baseObjectName: data.baseObjectName };
 }
 
+/** The mtime this file was read at, for update_symbol_index(model) to compare against. */
+function recordIndexed(filePath: string, model: string, symbolIndex: XppServerContext['symbolIndex']): void {
+  try {
+    symbolIndex.recordIndexedFile?.(filePath, fs.statSync(filePath).mtimeMs, model);
+  } catch { /* vanished after indexing — the next pass sees it as deleted */ }
+}
+
 export async function indexOneFile(
   filePath: string,
   context: XppServerContext,
-): Promise<{ text: string; isError: boolean }> {
+): Promise<{ text: string; isError: boolean; skipped?: boolean }> {
   const ok = (text: string) => ({ text, isError: false });
   const err = (text: string) => ({ text, isError: true });
+  const skip = (text: string) => ({ text, isError: false, skipped: true });
   try {
     const { symbolIndex } = context;
     const pathParts = filePath.split(/[\\/]/);
@@ -385,6 +406,7 @@ export async function indexOneFile(
       // The bridge refresh that stops it seeing the deleted file is the caller's
       // per-batch one.
       symbolIndex.touchLastIndexed?.();
+      symbolIndex.forgetIndexedFile?.(filePath);
 
       const parts_cleaned: string[] = [];
       if (deletedCount > 0) parts_cleaned.push(`${deletedCount} symbol(s)`);
@@ -397,6 +419,35 @@ export async function indexOneFile(
 
     // File exists: re-index
     const model = extractModelFromPath(filePath) ?? 'Unknown';
+
+    // A file in NO Ax* folder is not an AOT object and must not be indexed as
+    // one. classifyAotFolder falls back to 'class' for an unrecognised folder,
+    // which is a sane default for an unknown Ax* type and a lie for a file that
+    // has no AOT folder at all: a model descriptor
+    // (<Package>/Descriptor/<Model>.xml) was indexed as a CLASS named after the
+    // model, in model "Unknown" — a phantom that `search` then returned as an
+    // exact match, and that resolve_references would accept as a real type.
+    //
+    // Stale rows are still removed before returning, so this also CLEANS UP
+    // whatever an earlier run of the old behaviour inserted for this path:
+    // pointing update_symbol_index at such a file is what undoes the damage.
+    // Label files are exempt — they legitimately live outside Ax* folders and
+    // are handled by the branch below.
+    if (!aotFolder && !isLabelTextFile(filePath)) {
+      const { deletedCount } = symbolIndex.removeSymbolsByFile(filePath);
+      if (deletedCount > 0) symbolIndex.touchLastIndexed?.();
+      console.error(
+        `[update_symbol_index] Not an AOT object file (no Ax* folder): ${filePath}` +
+        (deletedCount > 0 ? ` — removed ${deletedCount} stale symbol(s)` : ''),
+      );
+      return skip(
+        `ℹ️ **${path.basename(filePath)}** is not an AOT object file — it is in no Ax* folder, so it ` +
+        `holds no symbol to index (a model descriptor, for example, is the package's manifest).` +
+        (deletedCount > 0
+          ? `\n\n🧹 Removed ${deletedCount} stale symbol(s) a previous run had indexed for it.`
+          : ''),
+      );
+    }
 
     // Label files are indexed in labels DB (not symbols DB).
     if (isLabelTextFile(filePath)) {
@@ -434,6 +485,7 @@ export async function indexOneFile(
       }
 
       symbolIndex.touchLastIndexed?.();
+      recordIndexed(filePath, model, symbolIndex);
 
       return ok(
         `✅ Label index updated for **${path.basename(filePath)}** (model: ${model}, language: ${language}).\n\n` +
@@ -443,6 +495,14 @@ export async function indexOneFile(
     }
 
     const parser = new XppMetadataParser();
+
+    // Kept for object_source; the parsers read the file themselves.
+    let sourceXml: string | undefined;
+    try {
+      sourceXml = fs.readFileSync(filePath, 'utf-8');
+    } catch {
+      sourceXml = undefined;
+    }
 
     console.error(`[update_symbol_index] Re-indexing ${objectType} "${objectName}" (model: ${model})`);
 
@@ -714,12 +774,14 @@ export async function indexOneFile(
       const result = await parser.parseFormFile(filePath, model);
       if (result.success && result.data) {
         const formData = result.data as any;
-        symbolIndex.addSymbol({
-          name: formData.name ?? objectName,
-          type: objectType,
-          filePath,
+        // Same writer as the full build, so datasources, patterns and the stored source
+        // follow an edit.
+        symbolIndex.writeFormSymbols(
+          { ...formData, name: formData.name ?? objectName },
           model,
-        });
+          filePath,
+          sourceXml,
+        );
         insertedCount++;
       } else {
         tx();
@@ -851,7 +913,17 @@ export async function indexOneFile(
       tx();
     }
 
+    // The stored copy follows the file, as in the full build (writeFormSymbols stores forms).
+    // Keyed by the indexed row's name, as the build keys it, not the file name's casing.
+    if (objectType !== 'form' && insertedCount > 0 && symbolIndex.writeObjectSource) {
+      const row = symbolIndex.db.prepare(
+        'SELECT name FROM symbols WHERE file_path = ? AND type = ? AND parent_name IS NULL LIMIT 1'
+      ).get(filePath, objectType) as { name?: string } | undefined;
+      symbolIndex.writeObjectSource(objectType, row?.name ?? objectName, model, sourceXml);
+    }
+
     symbolIndex.touchLastIndexed?.();
+    recordIndexed(filePath, model, symbolIndex);
 
     const extensionNote =
       extensionMetadataWritten === true

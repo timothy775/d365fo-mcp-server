@@ -12,7 +12,7 @@ export function buildProgressMessage(toolName: string, args: Record<string, any>
         return `🔍 Batch search: ${a.queries.map((q: any) => `"${q.query ?? q}"`).join(', ')}`;
       }
       if (a.scope === 'extensions') {
-        return `🔍 Searching custom extensions: "${a.query ?? ''}"`;
+        return `🔍 Searching custom models: "${a.query ?? ''}"`;
       }
       return `🔍 Searching D365FO index: "${a.query ?? ''}"${a.type ? ` [${a.type}]` : ''}`;
     case 'get_object_info':
@@ -62,6 +62,10 @@ export function buildProgressMessage(toolName: string, args: Record<string, any>
               : undefined);
           const obj = `${a.objectType ?? 'object'} ${objName ?? ''}`.trim();
           switch (op) {
+            case 'add-module-reference':
+              return `🔗 Referencing module "${p.moduleReference ?? ''}" from model ${a.modelName ?? objName ?? ''}`.trim();
+            case 'remove-module-reference':
+              return `🔗 Removing module reference "${p.moduleReference ?? ''}" from model ${a.modelName ?? objName ?? ''}`.trim();
             case 'add-index':
             case 'remove-index': {
               const fields = Array.isArray(p.indexFields)
@@ -101,6 +105,15 @@ export function buildProgressMessage(toolName: string, args: Record<string, any>
           }
         }
         case 'generate': return `🔧 Generating XML for ${a.objectType ?? 'object'} ${a.objectName ?? ''}`;
+        // These three used to fall through to "Creating …": an undo read
+        // "📁 Creating object", a project add-object "📁 Creating view X".
+        case 'undo':     return `↩️ Undoing changes${a.filePath ? ` to ${a.filePath}` : ''}`;
+        case 'delete':   return `🗑️ Deleting ${a.objectType ?? 'object'} ${a.objectName ?? ''}`.trim();
+        case 'project': {
+          const p = { ...a, ...(a.params ?? {}) };
+          const target = p.objectName ? ` ${p.objectName}` : p.projectName ? ` ${p.projectName}` : '';
+          return `🗂️ Project ${p.operation ?? 'operation'}${target}`;
+        }
         default:         return `📁 Creating ${a.objectType ?? 'object'} ${a.objectName ?? ''}`;
       }
     case 'generate_object':
@@ -144,7 +157,8 @@ export function buildProgressMessage(toolName: string, args: Record<string, any>
     case 'update_symbol_index':
       return `🔄 Updating symbol index${a.filePath ? ` for ${a.filePath}` : ''}`;
     case 'build_d365fo_project':
-      return `🔨 Building D365FO project${a.projectPath ? ` ${a.projectPath}` : ''}`;
+      return `🔨 Building D365FO project${a.projectPath ? ` ${a.projectPath}` : ''}` +
+        (a.deploy === true || a.deploy === 'true' ? ' and deploying it to the UDE environment' : '');
     case 'trigger_db_sync':
       return `🗄️ Triggering database sync${a.tableName ? ` for ${a.tableName}` : ''}`;
     case 'run_bp_check':

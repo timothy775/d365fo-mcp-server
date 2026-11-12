@@ -19,20 +19,21 @@
 
 export const d365foFileTool = {
     name: 'd365fo_file',
-    description: `Create, modify, delete, undo, or generate a D365FO AOT object. Choose an \`action\`:
-• create → write a NEW object file into PackagesLocalDirectory (UTF-8 BOM, auto-added to .rnrproj). THE WRITE STEP — incomplete until isError=false; ⚠️/❌ = failure. Extensions: objectName="Base.PrefixExtension".
+    description: `D365FO AOT object files and VS projects. Choose an \`action\`:
+• create → write a NEW object file into PackagesLocalDirectory (auto-added to .rnrproj). THE WRITE STEP — incomplete until isError=false; ⚠️/❌ = failure. Extensions: objectName="Base.PrefixExtension".
+• project → VS project + .sln ops via params.operation: create|delete (confirm first)|add-object|remove-object.
 • modify → edit an EXISTING object. APPLIES IMMEDIATELY, no dry-run — confirm with the user first; revert with action="undo". Needs \`operation\`.
-• delete → remove an object's XML from disk AND un-register it from every .rnrproj of the model that lists it. IRREVERSIBLE — confirm with the user first.
-• undo → roll back \`filePath\`: git-tracked → git checkout HEAD, which discards ALL uncommitted changes to that file, not just the last edit; untracked → deleted.
-• generate → XML as TEXT only, no write (Azure/Linux fallback). Try create first. create/modify/delete/undo need Windows.
-📖 Parameters are NOT inlined here: get_knowledge(kind="op-spec", topic="<operation>"|"<objectType>") returns the contract for the one you picked — pass its values nested in \`params\` (modify) / \`properties\` (create), along with any packageName/packagePath/solutionPath/workspacePath override.
+• delete → remove an object's XML from disk AND un-register it from every .rnrproj listing it. IRREVERSIBLE — confirm with the user first.
+• undo → roll back \`filePath\`: git-tracked → git checkout HEAD, which discards ALL uncommitted changes to that file, not just the last edit; untracked/outside git → deleted only if created this session.
+• generate → XML as TEXT only, no write (Azure/Linux fallback). Try create first. The rest need Windows.
+📖 Parameters are NOT inlined here: get_knowledge(kind="op-spec", topic="<operation>"|"<objectType>") returns its contract — pass its values nested in \`params\` (modify) / \`properties\` (create), along with any packageName/packagePath/solutionPath/workspacePath override.
 Model + prefix auto-applied.`,
     inputSchema: {
       type: 'object',
       properties: {
         action: {
           type: 'string',
-          enum: ['create', 'modify', 'delete', 'undo', 'generate'],
+          enum: ['create', 'project', 'modify', 'delete', 'undo', 'generate'],
         },
         objectType: {
           type: 'string',
@@ -44,14 +45,14 @@ Model + prefix auto-applied.`,
             'menu-item-display', 'menu-item-action', 'menu-item-output', 'menu',
             'security-privilege', 'security-duty', 'security-role',
             'security-duty-extension', 'security-role-extension',
-            'ignore-diagnostic-list',
+            'ignore-diagnostic-list', 'model-descriptor',
             'business-event', 'tile', 'kpi', 'map',
             'service', 'service-group',
             'macro', 'configuration-key', 'security-policy', 'aggregate-measurement', 'license-code',
           ],
           description:
             'Each security/menu-item type is its own AOT folder — NEVER use security-privilege for duty or role. ' +
-            '[modify]/[generate] cover the core families + their *-extension variants; [delete] takes the same enum as [create].'
+            '[modify]/[generate] cover the core families + their *-extension variants.'
         },
         objectName: {
           type: 'string',
@@ -68,9 +69,7 @@ Model + prefix auto-applied.`,
         properties: {
           type: 'object',
           additionalProperties: true,
-          description:
-            '[create] Per-objectType creation properties (label, fields[], extends, enumValues[], primaryTable, …) — ' +
-            'not in this schema; fetch yours with the op-spec lookup above.'
+          description: '[create] Per-objectType properties, per the op-spec lookup above.'
         },
         addToProject: { type: 'boolean', description: 'Add to the ACTIVE .rnrproj — keep the default.', default: true },
         projectPath: {
@@ -99,21 +98,24 @@ Model + prefix auto-applied.`,
             'add-field-modification',
             'add-data-source', 'add-control', 'remove-control',
             'add-entry-point', 'remove-entry-point',
+            'add-duty', 'remove-duty', 'add-privilege', 'remove-privilege',
             'remove-diagnostic-suppression', 'add-diagnostic-suppression',
+            'add-module-reference', 'remove-module-reference',
             'add-enum-value', 'modify-enum-value', 'remove-enum-value',
-            'add-menu-item-to-menu',
+            'add-menu-item-to-menu', 'add-submenu', 'move-control', 'wrap-controls',
             'modify-property',
             'add-query-range', 'remove-query-range',
+            'report-design',
           ],
           description:
             '[modify] REQUIRED unless using operations[]. add-method also UPDATES in place; ' +
-            'replace-code is the surgical oldCode→newCode path.'
+            'replace-code: surgical oldCode→newCode.'
         },
         operations: {
           type: 'array',
           maxItems: 20,
           description:
-            '[modify|create] PREFERRED for 2+ edits to the SAME object — ONE call, not one per edit. ' +
+            '[modify|create] PREFERRED for 2+ edits to the SAME object — ONE call. ' +
             'On create they run against the just-created object, under the name it actually got. ' +
             'Entries are {operation, …op-spec params}; objectType/objectName/modelName stay top-level. ' +
             'Applied in order, stopped at the first failure, per-operation results back.',
@@ -123,7 +125,7 @@ Model + prefix auto-applied.`,
           type: 'object',
           additionalProperties: true,
           description:
-            '[modify] Operation-specific parameters as ONE nested object, per the op-spec lookup above. ' +
+            '[modify|project] Operation-specific parameters as ONE nested object, per the op-spec lookup above. ' +
             'A missing/wrong one returns that COMPLETE spec — follow it, do not guess.',
         },
         createBackup: { type: 'boolean', description: '[modify] Back up before modifying.', default: false },

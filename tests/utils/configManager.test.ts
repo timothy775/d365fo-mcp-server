@@ -33,6 +33,8 @@ const D365FO_ENV_KEYS = [
   'D365FO_SOLUTION_PATH',
   'D365FO_DEV_ENVIRONMENT_TYPE',
   'D365FO_BRIDGE_LOG_FILE',
+  'D365FO_XREF_DB_SERVER',
+  'D365FO_XREF_DB_NAME',
 ] as const;
 
 let savedEnv: Partial<Record<string, string>> = {};
@@ -65,7 +67,7 @@ function makeManager(context: Record<string, string | undefined> = {}) {
   (mgr as any).config = { servers: { context } };
   // Prevent auto-detection and XPP config loading side effects
   (mgr as any).autoDetectionAttempted = true;
-  (mgr as any).xppConfigLoaded = true;
+  (mgr as any).xppConfigLoad = Promise.resolve();
   (mgr as any).xppConfig = null;
   return mgr as ReturnType<typeof getConfigManager>;
 }
@@ -280,7 +282,7 @@ describe('UDE context (customPackagesPath / microsoftPackagesPath)', () => {
       devEnvironmentType: 'ude',
     });
     // Prevent XPP auto-detection from running
-    (mgr as any).xppConfigLoaded = true;
+    (mgr as any).xppConfigLoad = Promise.resolve();
     (mgr as any).xppConfig = null;
 
     expect(await mgr.getCustomPackagesPath()).toBe('C:\\CustomXppCode');
@@ -291,7 +293,7 @@ describe('UDE context (customPackagesPath / microsoftPackagesPath)', () => {
 
   it('reports dev environment as ude when devEnvironmentType=ude', async () => {
     const mgr = makeManager({ devEnvironmentType: 'ude' });
-    (mgr as any).xppConfigLoaded = true;
+    (mgr as any).xppConfigLoad = Promise.resolve();
     (mgr as any).xppConfig = null;
 
     expect(await mgr.getDevEnvironmentType()).toBe('ude');
@@ -299,7 +301,7 @@ describe('UDE context (customPackagesPath / microsoftPackagesPath)', () => {
 
   it('reports dev environment as traditional when devEnvironmentType=traditional', async () => {
     const mgr = makeManager({ devEnvironmentType: 'traditional' });
-    (mgr as any).xppConfigLoaded = true;
+    (mgr as any).xppConfigLoad = Promise.resolve();
     (mgr as any).xppConfig = null;
 
     expect(await mgr.getDevEnvironmentType()).toBe('traditional');
@@ -438,7 +440,7 @@ describe('getWorkspaceInfoDiagnostics provenance', () => {
   it('labels packageSource as env var when D365FO_PACKAGE_PATH is set', async () => {
     process.env.D365FO_PACKAGE_PATH = 'K:\\AosService\\PackagesLocalDirectory';
     const mgr = makeManager({});
-    (mgr as any).xppConfigLoaded = true;
+    (mgr as any).xppConfigLoad = Promise.resolve();
     (mgr as any).xppConfig = null;
 
     const diag = await mgr.getWorkspaceInfoDiagnostics();
@@ -448,7 +450,7 @@ describe('getWorkspaceInfoDiagnostics provenance', () => {
 
   it('labels packageSource as .mcp.json when packagePath comes from file config only', async () => {
     const mgr = makeManager({ packagePath: 'K:\\AosService\\PackagesLocalDirectory' });
-    (mgr as any).xppConfigLoaded = true;
+    (mgr as any).xppConfigLoad = Promise.resolve();
     (mgr as any).xppConfig = null;
 
     const diag = await mgr.getWorkspaceInfoDiagnostics();
@@ -458,7 +460,7 @@ describe('getWorkspaceInfoDiagnostics provenance', () => {
   it('returns customPackagesPath and its source from env var', async () => {
     process.env.D365FO_CUSTOM_PACKAGES_PATH = 'C:\\repos\\MyProject\\src\\Metadata';
     const mgr = makeManager({});
-    (mgr as any).xppConfigLoaded = true;
+    (mgr as any).xppConfigLoad = Promise.resolve();
     (mgr as any).xppConfig = null;
 
     const diag = await mgr.getWorkspaceInfoDiagnostics();
@@ -469,7 +471,7 @@ describe('getWorkspaceInfoDiagnostics provenance', () => {
 
   it('returns customPackagesPath and its source from .mcp.json', async () => {
     const mgr = makeManager({ customPackagesPath: 'C:\\repos\\MyProject\\src\\Metadata' });
-    (mgr as any).xppConfigLoaded = true;
+    (mgr as any).xppConfigLoad = Promise.resolve();
     (mgr as any).xppConfig = null;
 
     const diag = await mgr.getWorkspaceInfoDiagnostics();
@@ -479,11 +481,51 @@ describe('getWorkspaceInfoDiagnostics provenance', () => {
 
   it('returns null customPackagesPath when neither env var nor config is set', async () => {
     const mgr = makeManager({});
-    (mgr as any).xppConfigLoaded = true;
+    (mgr as any).xppConfigLoad = Promise.resolve();
     (mgr as any).xppConfig = null;
 
     const diag = await mgr.getWorkspaceInfoDiagnostics();
     expect(diag.customPackagesPath).toBeNull();
     expect(diag.customPackagesSource).toBe('(not configured)');
+  });
+});
+
+// ─── Cross-reference database ────────────────────────────────────────────────
+// The XPP config exists only on UDE, so on a traditional VM the configured
+// setting (bridge.xrefDbServer / bridge.xrefDbName) is the only way to point the
+// bridge at DYNAMICSXREFDB. Precedence: configured value, then XPP config, then null.
+
+describe('cross-reference database', () => {
+  const ude = { xrefDbServer: 'ude-sql.example', xrefDbName: 'UdeXref' };
+
+  it('is off on a traditional VM when nothing configures it', async () => {
+    const mgr = makeManager();
+    expect(await mgr.getXrefDbServer()).toBeNull();
+    expect(await mgr.getXrefDbName()).toBeNull();
+  });
+
+  it('uses the configured values on a traditional VM', async () => {
+    process.env.D365FO_XREF_DB_SERVER = 'localhost';
+    process.env.D365FO_XREF_DB_NAME = 'DYNAMICSXREFDB';
+    const mgr = makeManager();
+    expect(await mgr.getXrefDbServer()).toBe('localhost');
+    expect(await mgr.getXrefDbName()).toBe('DYNAMICSXREFDB');
+  });
+
+  it('falls back to the XPP config (UDE) when nothing is configured', async () => {
+    const mgr = makeManager();
+    (mgr as any).xppConfig = ude;
+    expect(await mgr.getXrefDbServer()).toBe('ude-sql.example');
+    expect(await mgr.getXrefDbName()).toBe('UdeXref');
+  });
+
+  it('lets a configured value win over the XPP config, field by field', async () => {
+    process.env.D365FO_XREF_DB_NAME = 'OtherXref';
+    process.env.D365FO_XREF_DB_SERVER = '   ';
+    const mgr = makeManager();
+    (mgr as any).xppConfig = ude;
+    expect(await mgr.getXrefDbName()).toBe('OtherXref');
+    // A blank value counts as unset.
+    expect(await mgr.getXrefDbServer()).toBe('ude-sql.example');
   });
 });

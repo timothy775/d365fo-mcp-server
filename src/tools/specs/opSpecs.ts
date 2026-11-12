@@ -38,7 +38,7 @@ const D365FO_FILE_OBJECT_TYPES: readonly string[] =
 const TOOL_PREFIXES = ['d365fo_file.', 'd365fo_file:', 'generate_object.', 'generate_object:'];
 
 /** Topics that resolve to the `labels` write-plumbing contract. */
-const LABELS_TOPICS = ['labels', 'label', 'labels.create', 'labels.rename', 'create-label'];
+const LABELS_TOPICS = ['labels', 'label', 'labels.create', 'labels.rename', 'create-label', 'labels.search', 'labels.exact'];
 
 /**
  * Real questions that are not op-specs, answered with the tool that does answer them.
@@ -55,6 +55,11 @@ const TOPIC_REDIRECTS: Record<string, string> = {
   // contract a caller most wants before calling it. Without this it fell through
   // to the catalogue of 33 modify operations, none of which is what was asked.
   delete: 'delete',
+  project: 'project',
+  'create-project': 'project',
+  'delete-project': 'project',
+  solution: 'project',
+  rnrproj: 'project',
   'delete-object': 'delete',
   'remove-object': 'delete',
   // build / verify / BP resolution overrides: accepted by the handlers, kept out
@@ -97,6 +102,47 @@ const REDIRECT_ANSWERS: Record<string, string> = {
     '      (e.g. targetElementType="DataEntityView").',
     '',
     'Everything else on these three tools is published — see the tool schema.',
+  ].join('\n'),
+
+  project: [
+    'd365fo_file(action="project") — Visual Studio project operations. Pick one with params.operation:',
+    '',
+    '  create — new project + solution entry',
+    '    REQUIRED projectName (string): folder/file name; letters, digits, space . _ - ( ) only.',
+    '    optional modelName (auto-detected; standard Microsoft models refused).',
+    '    optional projectsRoot: folder holding the project folders; inferred from the model\'s projects,',
+    '      else solutionPath. Refused unless it already holds a .sln/.rnrproj.',
+    '    optional solutionMode "auto"|"shared"|"per-project"|"none" (default auto). Auto detects the layout;',
+    '      when it cannot tell it STOPS — ask the user, then re-run with shared or per-project.',
+    '    optional solutionFile: shared mode, when the folder holds several .sln.',
+    '    optional dependsOn (string[]): projects in the shared solution this one builds after',
+    '      (written to the .sln — the .rnrproj has no such section). A name matching several projects is refused.',
+    '    optional displayName (solution label; no double quotes or line breaks).',
+    '    optional activate (default true): the next action="create" registers objects into it.',
+    '    Never overwrites; a failed write removes what it created.',
+    '',
+    '  delete — take a project out of its solution. Confirm with the user first.',
+    '    REQUIRED projectPath, or projectName (+ projectsRoot / modelName).',
+    '    optional removeFiles (default false): also delete the folder — only the project\'s own files',
+    '      (.rnrproj, .vspscc, .user, bin, obj, per-project .sln); anything else refuses the',
+    '      call with nothing changed. The project must be listed in a solution beside it.',
+    '    Model metadata is never touched; elements no other project references are reported.',
+    '',
+    '  add-object — register existing objects in a project (objects of its own <Model> only)',
+    '    REQUIRED objects[] ({objectType, objectName}, max 20) or objectType + objectName — the final',
+    '      name, prefix included; the file must exist on disk.',
+    '    optional projectPath (default: active project, kept in memory only — pass it after a restart;',
+    '      an explicit one must be a known project), modelName, packagePath.',
+    '    Label files: objectType="label-file", objectName = the label file id; languages are read from the',
+    '      the model\'s <id>_<lang>.xml descriptors (or pass languages[]). add-object only.',
+    '',
+    '  remove-object — unregister objects from a project; the files stay.',
+    '    Same parameters as add-object, plus allowOrphan (default false): without it an object no other',
+    '    project of the model references is refused, since it would leave Visual Studio.',
+    '',
+    'Every operation refuses a path outside the configured solution roots (D365FO_SOLUTIONS_PATH,',
+    '  workspacePath, solutionPath). A refusal is a configuration question for the user, not a path to retry.',
+    'Reload the project/solution in Visual Studio afterwards if it is open.',
   ].join('\n'),
 
   delete: [
@@ -184,6 +230,23 @@ const D365FO_FILE_OVERRIDE_PARAMS: Record<string, string> = {
     'The write result already carries an on-disk + .rnrproj verification without it.',
 };
 
+/**
+ * True when `value` is the default the published d365fo_file schema declares for
+ * the top-level parameter `key`.
+ *
+ * MCP clients fill schema defaults in before sending, so `overwrite: false`
+ * arrived on every modify although no caller set it, and the silent-drop guard
+ * answered "overwrite: IGNORED (not a recognised d365fo_file parameter) … Re-run
+ * with the correct parameter name(s)" after a call that succeeded — 524 of 1,177
+ * d365fo_file replies in one project's sessions. A value equal to the default
+ * says nothing the caller chose, so there is nothing to report. A non-default
+ * value (`overwrite: true` on modify) is still reported.
+ */
+export function isPublishedDefault(key: string, value: unknown): boolean {
+  const prop = (d365foFileTool.inputSchema.properties as Record<string, { default?: unknown }>)[key];
+  return prop !== undefined && 'default' in prop && prop.default === value;
+}
+
 /** Every topic the lookup answers, grouped for the index listing. */
 export function opSpecTopics(): { modifyOperations: string[]; createObjectTypes: string[]; generateModes: string[] } {
   return {
@@ -212,6 +275,7 @@ export function renderOpSpecIndex(unknownTopic?: string): string {
     `  ${topics.generateModes.join(', ')}`,
     '',
     'd365fo_file(action="delete") — the contract for removing an object (topic="delete").',
+    'd365fo_file(action="project") — VS project ops: create, delete, add-object, remove-object (topic="project").',
     '',
     'd365fo_file resolution overrides (any action, nested in `params`):',
     ...Object.entries(D365FO_FILE_OVERRIDE_PARAMS).map(([k, v]) => `  ${k}: ${v}`),
@@ -219,7 +283,7 @@ export function renderOpSpecIndex(unknownTopic?: string): string {
     'build / verify / run_bp_check resolution overrides (topic="sdlc-overrides", passed flat):',
     '  packagePath, packageName, projectPath, targetFilter, targetElementType',
     '',
-    'labels write plumbing (topic="labels", nested in `params`):',
+    'labels write plumbing and exact search (topic="labels", nested in `params`):',
     `  ${Object.keys(LABELS_OVERRIDE_PARAMS).join(', ')}`,
   ].join('\n');
 }
@@ -317,7 +381,7 @@ export function renderPrepareOpSpec(args: {
   }
   if (resolved.length > 1) {
     // The point of asking for several at once: they can also be WRITTEN at once.
-    lines.push('_All of the above can go in ONE d365fo_file(action="modify") call via `operations[]`._');
+    lines.push('_All of the above can go in ONE d365fo_file(action="modify") call via `operations[]` — add `atomic: true` to restore the file if one of them fails._');
   }
 
   lines.push('');

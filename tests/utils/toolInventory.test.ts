@@ -37,8 +37,10 @@ describe('tool inventory contract', () => {
     // build_d365fo_project(dbSync). Before that, get_method and suggest_edt were
     // unpublished into get_object_info(options.method) and prepare(fieldsHint).
     // Every one of those handlers stays routable under its old name.
-    expect(mcpServerToolNames).toHaveLength(20);
-    expect(startupCatalogToolNames).toHaveLength(20);
+    // 21 with axdb_sql, which is published only once SQL is configured; 22 with
+    // trace_d365fo, published only once tracing is enabled.
+    expect(mcpServerToolNames).toHaveLength(22);
+    expect(startupCatalogToolNames).toHaveLength(22);
   });
 
   it('never states a tool count that disagrees with the published inventory', () => {
@@ -162,8 +164,9 @@ describe('tool inventory contract', () => {
     // 6, not 9: review_workspace_changes and undo_last_modification and
     // trigger_db_sync left the published surface, and each fold landed in a tool
     // whose locality already covered it (get_workspace_info and
-    // build_d365fo_project are LOCAL; d365fo_file is in ALWAYS_TOOLS).
-    expect(LOCAL_TOOLS.size).toBe(6);
+    // build_d365fo_project are LOCAL; d365fo_file is in ALWAYS_TOOLS). 7 with
+    // axdb_sql, which needs the local bridge; 8 with trace_d365fo (logman on the VM).
+    expect(LOCAL_TOOLS.size).toBe(8);
     expect(mcpServerToolNames.filter(name => !LOCAL_TOOLS.has(name))).toHaveLength(14);
   });
 
@@ -248,8 +251,18 @@ describe('tool inventory contract', () => {
       expect(annotated.has(toolName), `missing TOOL_ANNOTATIONS entry for '${toolName}'`).toBe(true);
       const a = TOOL_ANNOTATIONS[toolName];
       expect(a.title.length, `empty title for '${toolName}'`).toBeGreaterThan(0);
-      expect(typeof a.readOnlyHint).toBe('boolean');
-      expect(a.openWorldHint).toBe(false);
+      // readOnlyHint is asserted by MEANING, not by presence. A hint equal to
+      // its MCP spec default (`readOnlyHint: false`) says exactly what its
+      // absence says, and the ListTools payload is re-sent on every request
+      // against a 45,000-char ratchet — so the default-valued ones were dropped
+      // to pay for the report-design operation. What must stay true is that a
+      // read tool CLAIMS to be read-only; a write tool simply must not.
+      expect([true, undefined], `'${toolName}' readOnlyHint must be true or absent`)
+        .toContain(a.readOnlyHint);
+      // Only the tools that reach a UDE environment's cloud runtime are open-world
+      // (the hint is then omitted, true being the spec default).
+      const openWorld = ['build_d365fo_project', 'run_systest_class'];
+      expect(a.openWorldHint, `'${toolName}' openWorldHint`).toBe(openWorld.includes(toolName) ? undefined : false);
     }
     // No orphan annotations for tools that no longer exist
     const published = new Set(mcpServerToolNames);
@@ -265,7 +278,18 @@ describe('tool inventory contract', () => {
       'run_systest_class',
     ];
     for (const toolName of writeTools) {
-      expect(TOOL_ANNOTATIONS[toolName]?.readOnlyHint, `'${toolName}' must not be read-only`).toBe(false);
+      // `false` and absent both mean "not read-only" — absent because that IS
+      // the MCP default. What must never happen is a write tool claiming true,
+      // which is what makes a client skip its write-confirmation dialog.
+      expect(TOOL_ANNOTATIONS[toolName]?.readOnlyHint, `'${toolName}' must not be read-only`)
+        .not.toBe(true);
+      // …and each one still declares whether it is destructive, explicitly.
+      // That hint is ALSO its own spec default (`true`), and it is kept anyway:
+      // a client that reads absence as "unknown" gets more cautious about a
+      // missing readOnlyHint and less cautious about a missing destructiveHint,
+      // and only the first direction is safe to take for free bytes.
+      expect(typeof TOOL_ANNOTATIONS[toolName]?.destructiveHint,
+        `'${toolName}' must state destructiveHint explicitly`).toBe('boolean');
     }
   });
 
@@ -293,7 +317,7 @@ describe('tool inventory contract', () => {
       // enum values
       'enumValueName', 'enumValueLabel', 'enumValueInt', 'enumValueCountryRegionCodes',
       // add-menu-item-to-menu
-      'menuItemToAdd', 'menuItemToAddType',
+      'menuItemToAdd', 'menuItemToAddType', 'parentMenuElement', 'submenuName', 'submenuLabel',
       // aliases / lookup
       'methodCode', 'sourceCode', 'baseFormName', 'filePath',
     ];

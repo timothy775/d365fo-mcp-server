@@ -9,9 +9,10 @@
  *  - `destructiveHint` → tools that overwrite/rewrite existing content get an
  *                        explicit confirmation
  *  - `idempotentHint`  → repeated identical calls are safe (build, sync, index)
- *  - `openWorldHint`   → false everywhere: this server only touches the local
- *                        D365FO metadata store and symbol index, never the
- *                        open internet
+ *  - `openWorldHint`   → false except build_d365fo_project and run_systest_class,
+ *                        which on UDE reach the environment's cloud runtime
+ *                        (deploy, tests); everything else only touches the local
+ *                        D365FO metadata store and symbol index
  *
  * Per MCP spec these are HINTS for display/UX, not security boundaries.
  * Every tool in src/server/toolSchemas/index.ts MUST have an entry here —
@@ -28,6 +29,28 @@ export interface ToolAnnotations {
   openWorldHint?: boolean;
 }
 
+/**
+ * A HINT IS ONLY WORTH SENDING WHEN IT DISAGREES WITH THE SPEC DEFAULT.
+ *
+ * The MCP defaults are `readOnlyHint: false`, `destructiveHint: true`,
+ * `idempotentHint: false`, `openWorldHint: true`. A field repeating its own
+ * default tells a compliant client exactly what its absence would have told it,
+ * and this payload is rationed — the ListTools response is re-sent on every
+ * request and sits against a 45,000-char ratchet.
+ *
+ * Measured: omitting `readOnlyHint: false` (6 tools) and `idempotentHint: false`
+ * (4 tools) recovers 218 chars, which is what paid for the `report-design`
+ * operation's enum value.
+ *
+ * ONE DEFAULT IS KEPT ON PURPOSE. `destructiveHint: true` is also the spec
+ * default, and it stays explicit on the two tools that carry it. Absence is only
+ * equivalent to the default for a client that implements defaults; a client that
+ * reads absence as "unknown" would become MORE cautious about a missing
+ * `readOnlyHint` and LESS cautious about a missing `destructiveHint`. The first
+ * direction is safe to take, the second is not, and 46 chars is not a reason to
+ * gamble on a confirmation dialog for a destructive write.
+ */
+
 /** Read/analysis tool — no filesystem or DB writes. */
 function read(title: string): ToolAnnotations {
   return { title, readOnlyHint: true, openWorldHint: false };
@@ -36,14 +59,16 @@ function read(title: string): ToolAnnotations {
 /** Write tool — creates or modifies files / DB state. */
 function write(
   title: string,
-  opts: { destructive?: boolean; idempotent?: boolean } = {},
+  opts: { destructive?: boolean; idempotent?: boolean; openWorld?: boolean } = {},
 ): ToolAnnotations {
   return {
     title,
-    readOnlyHint: false,
+    // readOnlyHint omitted: false is the spec default for every tool here.
+    // destructiveHint always sent, with its REAL value — see the note above.
     destructiveHint: opts.destructive ?? false,
-    idempotentHint: opts.idempotent ?? false,
-    openWorldHint: false,
+    ...(opts.idempotent ? { idempotentHint: true } : {}),
+    // openWorldHint omitted when true, the spec default.
+    ...(opts.openWorld ? {} : { openWorldHint: false }),
   };
 }
 
@@ -67,18 +92,21 @@ export const TOOL_ANNOTATIONS: Record<string, ToolAnnotations> = {
 
   // Diagnostics
   get_workspace_info:               read('Read workspace configuration'),
+  axdb_sql:                         read('Query AxDB (SQL)'),
   verify_d365fo_project:            read('Verify D365FO project'),
   run_bp_check:                     read('Run Best Practices check'),
 
   // File & label writes. Marked destructive/write so clients prompt for
   // confirmation even though some actions (generate, search/info) are read-only —
   // annotations are hints, not gates.
-  d365fo_file:                      write('D365FO file (create/modify/delete/undo/generate)', { destructive: true }),
+  d365fo_file:                      write('D365FO file (create/project/modify/delete/undo/generate)', { destructive: true }),
   labels:                           write('Label operations', { destructive: true }),
   generate_object:                         write('Generate code (pattern/scaffold)'),
 
   // SDLC operations
   update_symbol_index:              write('Update symbol index', { idempotent: true }),
-  build_d365fo_project:             write('Build D365FO project', { idempotent: true }),
-  run_systest_class:                write('Run SysTest unit tests'),
+  // Both reach the UDE environment's cloud runtime: build with deploy:true, tests on UDE.
+  build_d365fo_project:             write('Build D365FO project', { idempotent: true, openWorld: true }),
+  run_systest_class:                write('Run SysTest unit tests', { openWorld: true }),
+  trace_d365fo:                     write('ETW performance trace', { destructive: true }),
 };

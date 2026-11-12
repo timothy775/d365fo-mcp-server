@@ -8,7 +8,7 @@
  */
 
 import { describe, it, expect, vi } from 'vitest';
-import { createProgressReporter } from '../../src/utils/progressReporter';
+import { createProgressReporter, monotonicProgress, startProgressHeartbeat } from '../../src/utils/progressReporter';
 
 function fakeServer() {
   return { sendLoggingMessage: vi.fn().mockResolvedValue(undefined) };
@@ -71,5 +71,57 @@ describe('createProgressReporter', () => {
     await expect(report('working', 12)).resolves.toBeUndefined();
     expect(sendNotification).toHaveBeenCalledTimes(1);
     expect(server.sendLoggingMessage).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('startProgressHeartbeat', () => {
+  it('says nothing before the first tick, so a fast tool is unchanged', () => {
+    vi.useFakeTimers();
+    try {
+      const report = vi.fn().mockResolvedValue(undefined);
+      const stop = startProgressHeartbeat(report, '⚙️ Reading workspace configuration', 15_000);
+      vi.advanceTimersByTime(14_000);
+      stop();
+
+      expect(report).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('reports elapsed seconds, monotonically, until it is stopped', () => {
+    vi.useFakeTimers();
+    try {
+      const report = vi.fn().mockResolvedValue(undefined);
+      const stop = startProgressHeartbeat(report, '⚙️ Reading workspace configuration', 15_000);
+      vi.advanceTimersByTime(45_000);
+      stop();
+      vi.advanceTimersByTime(60_000);
+
+      expect(report).toHaveBeenCalledTimes(3);
+      expect(report.mock.calls.map(c => c[1])).toEqual([15, 30, 45]);
+      // MCP requires the progress value to increase across notifications for one
+      // request; elapsed seconds is the only monotone quantity a tool with no known
+      // total has.
+      expect(report.mock.calls[2][0]).toContain('45s');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('monotonicProgress', () => {
+  it('never sends a value at or below the last one, whatever its callers pass', async () => {
+    const sent: number[] = [];
+    const report = monotonicProgress(async (_m, progress) => { sent.push(progress); });
+    // A build's wait (seconds since the build began), then a deployment counting from its own start.
+    for (const value of [10, 240, 10, 20, 250, 250, Number.NaN]) await report('x', value);
+    expect(sent).toEqual([10, 240, 241, 242, 250, 251, 252]);
+  });
+
+  it('passes the message and total through', async () => {
+    const inner = vi.fn().mockResolvedValue(undefined);
+    await monotonicProgress(inner)('🚀 Deploying', 5, 100);
+    expect(inner).toHaveBeenCalledWith('🚀 Deploying', 5, 100);
   });
 });

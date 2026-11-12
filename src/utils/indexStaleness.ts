@@ -68,7 +68,7 @@ export function findNewestMetadataMtime(rootDir: string): MtimeScanResult | null
  * is neither bridge-gated nor DB-gated, so the cost was inside the tool.
  */
 export type MtimeScanState =
-  | { status: 'ready'; result: MtimeScanResult | null }
+  | { status: 'ready'; result: MtimeScanResult | null; scannedAt: number }
   | { status: 'pending' };
 
 /**
@@ -76,17 +76,30 @@ export type MtimeScanState =
  *
  * `blocking: true` is the old behaviour — scan now, answer now — and is what
  * `diagnostics: true` uses, because the whole point of diagnostics is the full
- * picture. `blocking: false` answers from cache or says "pending" and schedules
- * the walk on a later tick, so the request path never carries it. Either way the
- * result lands in the same cache, so the NEXT call has the real verdict.
+ * picture. `blocking: false` answers from cache and schedules the walk on a later
+ * tick, so the request path never carries it.
+ *
+ * 'pending' is returned only while NO scan has ever completed for this root. Once
+ * one has, an expired entry is served — with the time it was taken — and a refresh
+ * is scheduled behind it. Expiring back to 'pending' made the "call again for the
+ * verdict" the caller is told to act on unwinnable: the entry lives SCAN_CACHE_MS
+ * (30 s) and an agent that re-asks any later than that gets the identical
+ * "still running" line, forever. Observed live on 2026-09-07: three
+ * get_workspace_info calls 105 s apart, byte-identical output every time.
  */
 export function findNewestMetadataMtimeCached(
   rootDir: string,
   opts: { blocking?: boolean } = {},
 ): MtimeScanState {
   const hit = scanCache.get(rootDir);
-  if (hit && Date.now() - hit.at < SCAN_CACHE_MS) return { status: 'ready', result: hit.result };
-  if (opts.blocking) return { status: 'ready', result: findNewestMetadataMtime(rootDir) };
+  if (hit && Date.now() - hit.at < SCAN_CACHE_MS) {
+    return { status: 'ready', result: hit.result, scannedAt: hit.at };
+  }
+  if (opts.blocking) {
+    findNewestMetadataMtime(rootDir);
+    const fresh = scanCache.get(rootDir)!;
+    return { status: 'ready', result: fresh.result, scannedAt: fresh.at };
+  }
 
   if (!scanInFlight.has(rootDir)) {
     scanInFlight.add(rootDir);
@@ -104,6 +117,10 @@ export function findNewestMetadataMtimeCached(
     }, 0);
     timer.unref?.();
   }
+  // An expired entry still answers the question better than "ask again" does; the
+  // refresh just scheduled replaces it, and checkIndexStaleness qualifies a 'fresh'
+  // verdict drawn from an aged scan.
+  if (hit) return { status: 'ready', result: hit.result, scannedAt: hit.at };
   return { status: 'pending' };
 }
 
@@ -226,6 +243,10 @@ export function checkIndexStaleness(
     };
   }
   const scan = state.result;
+  // How old the walk behind this verdict is. Zero on the blocking path and on a
+  // cache hit inside SCAN_CACHE_MS; larger only when an expired entry is being
+  // served while its replacement runs — see findNewestMetadataMtimeCached.
+  const scanAgeMs = Date.now() - state.scannedAt;
   if (!scan) {
     lines.push(`ℹ️  No metadata files found under ${modelMetadataDir} — nothing to compare.`);
     return {
@@ -241,20 +262,41 @@ export function checkIndexStaleness(
   );
 
   if (scan.newestMtime > indexedAtMs + TOLERANCE_MS) {
+    // The newest file is only the one the scan happened to see last; after a pull
+    // or a branch switch there are more. The model form finds all of them.
+    const model = path.basename(modelMetadataDir);
     lines.push(
       '',
       '⚠️  **INDEX IS STALE** — the workspace contains files newer than the last index update.',
       `   Newest change: ${scan.newestFile}`,
       '   Symbol lookups may return outdated signatures/fields for recently edited objects.',
-      `   Fix: call \`update_symbol_index(filePath="${scan.newestFile.replace(/\\/g, '\\\\')}")\` for the changed file(s),`,
-      '   or run `npm run build-database` (EXTRACT_MODE=custom) for a full custom-model refresh.',
+      `   Fix: call \`update_symbol_index(model="${model}")\` — it re-indexes every changed, new and deleted file of the model,`,
+      '   or run `npm run build-database` (EXTRACT_MODE=custom) for a full custom-model rebuild.',
     );
     return {
       status: 'stale',
       lines,
       compactLines: [
         `Index       : ⚠️  STALE — indexed ${ageHours} h ago, workspace has newer files (lookups may be outdated)`,
-        `              Fix: update_symbol_index(filePath="${scan.newestFile.replace(/\\/g, '\\\\')}")`,
+        `              Fix: update_symbol_index(model="${model}")`,
+      ],
+    };
+  }
+
+  // A 'stale' verdict from an aged scan is still true — files only ever get newer —
+  // so only 'fresh' has to admit what it did not look at. TOLERANCE_MS is the window
+  // the comparison already forgives, so a scan younger than that adds no blind spot.
+  if (scanAgeMs > TOLERANCE_MS) {
+    const scanAgeMin = Math.round(scanAgeMs / 60_000);
+    lines.push(
+      `✅ No workspace file was newer than the index as of the last scan (${scanAgeMin} min ago).`,
+      '   A rescan is running in the background; call again for the current verdict.',
+    );
+    return {
+      status: 'fresh',
+      lines,
+      compactLines: [
+        `Index       : up to date as of ${scanAgeMin} min ago (indexed ${ageHours} h ago, rescan running)`,
       ],
     };
   }

@@ -48,10 +48,14 @@ Which developer box this is and where its X++ packages live.
 | --- | --- | --- | --- | --- |
 | `environment.type` | setup | `D365FO_DEV_ENVIRONMENT_TYPE` | — | Classic AOSService VM ("traditional") or Unified Developer Experience / Power Platform Tools ("ude"). The wizard preselects the one it detects — UDE when XPP config files exist in %LOCALAPPDATA%\\Microsoft\\Dynamics365\\XPPConfig. Left unset, the server falls back to that same detection. Values: `traditional` — classic AOSService VM with PackagesLocalDirectory; `ude` — Unified Developer Experience / Power Platform Tools. |
 | `environment.packagePath` | setup | `D365FO_PACKAGE_PATH` | — | AOT packages folder (PackagesLocalDirectory) used as the read-only source for indexing. Machine-wide on a traditional VM; UDE resolves it from the XPP config instead. Left empty, the server scans the machine's drives for AosService\\PackagesLocalDirectory — which volume that is depends on the VM image (K:, C:, J:, …). |
+| `environment.scanDrives` | advanced | `D365FO_SCAN_DRIVES` | — | Comma-separated letters the packages-root scan probes when no packagePath is configured, e.g. "C,K". Empty probes C: to Z: — the letters that have ever held AosService first, the rest inside a 2 s budget. Set it on a machine with a disconnected mapped network drive: one stat on such a drive stalls for the SMB timeout, and the scan runs on the first tool call of a session. |
 | `environment.customModels` | setup | `CUSTOM_MODELS` | — | Your own (non-Microsoft) models, comma-separated. They are indexed with priority and treated as writable. Find them in VS → Dynamics 365 → Model Management → View models. UDE detects these automatically. |
 | `environment.xppConfigName` | setup | `XPP_CONFIG_NAME` | — | Name of a config file in %LOCALAPPDATA%\\Microsoft\\Dynamics365\\XPPConfig. Pinning one keeps the server on a specific environment/version; leave empty to always use the newest config. |
 | `environment.customPackagesPath` | advanced | `D365FO_CUSTOM_PACKAGES_PATH` | — | Where custom model XML is written and tracked by git. Normally read from the XPP config — override only when your working tree lives somewhere else. |
 | `environment.microsoftPackagesPath` | advanced | `D365FO_MICROSOFT_PACKAGES_PATH` | — | Read-only Microsoft packages folder. Normally read from the XPP config. |
+| `environment.dataverseUrl` | setup | `D365FO_DATAVERSE_URL` | — | URL of the Dataverse environment your UDE belongs to, e.g. https://contoso-dev.crm.dynamics.com — not the Finance and Operations URL. run_systest_class sends tests to the cloud runtime through it, signing in as you in the browser. `pac org list` or the Power Platform admin center shows it. |
+| `environment.dataverseClientId` | advanced | `D365FO_DATAVERSE_CLIENT_ID` | `51f81489-12ee-4a9e-aaae-a2591f45987d` | Public client (app registration) used to sign in to Dataverse. Defaults to Microsoft's sample Dataverse client, the one Power Platform Tools signs in with; set your own when your tenant blocks it. It needs the http://localhost redirect URI. |
+| `environment.dataverseTenant` | advanced | `D365FO_DATAVERSE_TENANT` | `organizations` | Microsoft Entra tenant id or domain to sign in to. The default, "organizations", signs in to your home tenant; set the environment's tenant when you are a guest in it. |
 
 ### Workspace
 
@@ -61,8 +65,8 @@ The model/project the server writes to. Auto-detected from the IDE when left emp
 | --- | --- | --- | --- | --- |
 | `workspace.modelName` | setup | `D365FO_MODEL_NAME` | — | The model new objects are created in. Leave empty to let the server detect it from the IDE workspace or the .rnrproj file — set it explicitly when one server instance always serves one model. |
 | `workspace.path` | setup | `D365FO_WORKSPACE_PATH` | — | Two-level AOT path of the model being worked on. Used to resolve the package root and the write target when the IDE does not report a workspace. |
-| `workspace.solutionsPath` | setup | `D365FO_SOLUTIONS_PATH` | — | Scanned once at startup so the server can switch model automatically when you open another solution or git branch. Optional, but it is what makes multi-project workspaces work without reconfiguring. The scan resolves the MODEL; it does not pick a project when several .rnrproj under it build that model — get_workspace_info then reports `Project : (not selected)` and names them, and anything that registers a file needs an explicit projectName/projectPath. Picking one meant every write landed in whichever project the scan saw first. |
-| `workspace.projectPath` | advanced | `D365FO_PROJECT_PATH` | — | Forces one specific project instead of auto-detection. Rarely needed outside CI. |
+| `workspace.solutionsPath` | setup | `D365FO_SOLUTIONS_PATH` | — | Scanned once at startup so the server can switch model automatically when you open another solution or git branch. Optional, but it is what makes multi-project workspaces work without reconfiguring. The scan resolves the MODEL; it does not pick a project when several .rnrproj under it build that model — get_workspace_info then reports `Project : (not selected)` and names them, and anything that registers a file needs an explicit projectName/projectPath. Picking one meant every write landed in whichever project the scan saw first. With `workspace.modelName` set, only projects of that model are candidates. It is also the bound on which .rnrproj the server may write: `d365fo_file(action="project")` and the project registration done by create, modify, labels and generate_object all refuse a project that is not under this folder, the IDE's workspace/solution path, `workspace.solutionPath`, or the folder of `workspace.projectPath`. A project activated with `get_workspace_info(projectPath=…)` does not extend the bound — set this to the folder that holds your projects instead. |
+| `workspace.projectPath` | advanced | `D365FO_PROJECT_PATH` | — | Forces one specific project instead of auto-detection. Rarely needed outside CI. Its folder counts as a solution root for project writes (see `workspace.solutionsPath`). |
 | `workspace.solutionPath` | advanced | `D365FO_SOLUTION_PATH` | — | Forces one specific solution instead of auto-detection. Rarely needed outside CI. |
 | — | — | `D365FO_CROSS_MODEL_WRITE_MODELS` | — | Comma-separated models this workspace may write into besides its own. By default any create/modify/label write into another custom model is refused and the extension route in the active model is offered instead — see [Objects owned by another model](CUSTOM_EXTENSIONS.md#objects-owned-by-another-model). Consent lives here, in configuration, because a tool parameter is something the agent can grant itself. Re-read from `.env` before every decision, so an edit applies to the next attempt without a restart. |
 | — | — | `D365FO_ALLOW_CROSS_MODEL_WRITE` | `false` | Set to `true` to allow writes into **any** other custom model — the blanket form of the setting above. |
@@ -73,10 +77,16 @@ How generated objects, extensions and fields are named.
 
 | Key | Asked | Env var | Default | Description |
 | --- | --- | --- | --- | --- |
-| `naming.prefix` | setup | `EXTENSION_PREFIX` | — | Your ISV/customer prefix. Prepended to every generated object, field and method name and enforced by the naming validator, so BP checks pass on the first build. Used as the **fallback**: when the active model's existing objects already show a prefix, that one wins — see [Where the prefix comes from](CUSTOM_EXTENSIONS.md#where-the-prefix-comes-from). |
-| `naming.prefixSource` | advanced | `EXTENSION_PREFIX_SOURCE` | `model` | Whether the effective prefix is learned from the active model's own objects or pinned to the configured `naming.prefix`. Pin it when one model carries several feature prefixes that share a stem — inference learns the shared stem, while the objects you write need the full one. See [Where the prefix comes from](CUSTOM_EXTENSIONS.md#where-the-prefix-comes-from). Values: `model` — the model's own objects decide, falling back to naming.prefix; `config` — always naming.prefix, inference off (pre-1.8.2 behaviour). |
+| `naming.prefix` | setup | `EXTENSION_PREFIX` | — | Your ISV/customer prefix. Prepended to every generated object, field and method name and enforced by the naming validator, so BP checks pass on the first build. Used as the **fallback**: when the active model's existing objects already show a prefix, that one wins — see [Where the prefix comes from](CUSTOM_EXTENSIONS.md#where-the-prefix-comes-from). No prefix at all (a suffix convention)? Leave it empty and set `naming.prefixSource` to `none`; empty on its own still falls back to the model name. |
+| `naming.prefixSource` | advanced | `EXTENSION_PREFIX_SOURCE` | `model` | Whether the effective prefix is learned from the active model's own objects or pinned to the configured `naming.prefix`. Pin it when one model carries several feature prefixes that share a stem — inference learns the shared stem, while the objects you write need the full one. `none` is for teams that use no prefix (e.g. a suffix convention with `naming.suffix`): new objects, fields and methods keep the name as given, and extension elements/classes embed the model name (CustTable.MyModel, CustTable_MyModel_Extension). `as-given` goes further: the server renames nothing, extensions included, and only refuses a name that cannot be an AOT name (no dot on an element extension, no `_Extension` on a class extension) — state the convention in the project's instruction file (AGENTS.md, CLAUDE.md, .github/copilot-instructions.md). See [Where the prefix comes from](CUSTOM_EXTENSIONS.md#where-the-prefix-comes-from). Values: `model` — the model's own objects decide, falling back to naming.prefix; `config` — always naming.prefix, inference off (pre-1.8.2 behaviour); `none` — no prefix at all — names as given; extensions embed the model name; `as-given` — never rename — every name as given, extensions too; convention in your instruction file. |
 | `naming.suffix` | advanced | `EXTENSION_SUFFIX` | — | Optional suffix appended to new object names (MyTableZZ with suffix "ZZ"). Most projects use only a prefix — leave empty unless your convention requires one. |
 | `naming.extensionStyle` | advanced | `EXTENSION_NAMING_STYLE` | `prefix` | Whether extension classes/elements embed the prefix (per the Microsoft prefix guideline) or the model name (the Visual Studio default). Use model-name when your model name is long but your prefix is a short abbreviation. Values: `prefix` — CustTable.CrExtension — embeds the extension prefix; `model-name` — CustTable.ContosoRobotics — embeds the model name (VS default). |
+| `naming.extensionClassStyle` | advanced | `EXTENSION_CLASS_NAMING_STYLE` | `inherit` | Overrides naming.extensionStyle for CoC extension classes only, leaving element extensions alone. Some conventions spell the two differently — Visual Studio elements (CustTable.ContosoRobotics) with prefix-style classes (CustTableCtso_Extension) — which a single style cannot express: it renames one or the other. Leave on inherit unless your convention names classes differently from elements. Values: `inherit` — follow naming.extensionStyle — the default, behaviour unchanged; `prefix` — CustTableCtso_Extension — embeds the extension prefix, trailing; `model-name` — CustTable_ContosoRobotics_Extension — embeds the model name; `prefix-leading` — CtsoCustTable_Extension — embeds the extension prefix, leading (e.g. Avanade Development Guidelines). |
+| `naming.elementNameFormat` | advanced | `EXTENSION_ELEMENT_NAME_FORMAT` | — | A fixed name shape for every element extension (tables, forms, EDTs, enums, menus, menu items, security objects …), `{0}` = the extended object: `{0}.Contoso` names the InventTable extension `InventTable.Contoso`. Set, it replaces `naming.extensionStyle` for element extensions; create, prepare and validate_object_naming all apply it. Empty (the default) = the style decides, as before. See [Extension name formats](CUSTOM_EXTENSIONS.md#extension-name-formats). |
+| `naming.classNameFormat` | advanced | `EXTENSION_CLASS_NAME_FORMAT` | — | A fixed name shape for CoC extension classes, `{0}` = the extended object; `_Extension` is always appended: `Contoso_{0}Cls` names the SalesFormLetter extension `Contoso_SalesFormLetterCls_Extension`. Used for classes, and for tables and forms that have no format of their own. Which format applies depends on the TYPE of the extended object, which comes from the call (the `[ExtensionOf(tableStr(…))]` in sourceCode, or `properties.baseObjectType`) and is never guessed from a name. Set, it replaces `naming.extensionClassStyle`. Empty (the default) = the style decides, as before. |
+| `naming.classNameFormatTable` | advanced | `EXTENSION_CLASS_NAME_FORMAT_TABLE` | — | Like `naming.classNameFormat`, for extension classes of TABLES (`[ExtensionOf(tableStr(…))]`); `_Extension` is appended: `Contoso_{0}Dbt` → `Contoso_InventTableDbt_Extension`. Empty = `naming.classNameFormat`. |
+| `naming.classNameFormatForm` | advanced | `EXTENSION_CLASS_NAME_FORMAT_FORM` | — | Like `naming.classNameFormat`, for extension classes of FORMS (`[ExtensionOf(formStr(…))]`); `_Extension` is appended: `Contoso_{0}Frm` → `Contoso_InventTableFrm_Extension`. Empty = `naming.classNameFormat`. |
+| `naming.undefinedNameFormat` | advanced | `EXTENSION_NAME_FORMAT_UNDEFINED` | `ask` | Only read while an extension class name format is set. Decides the extension classes none of them defines — of form data sources and controls, views, data entities, maps …, and calls that do not state the extended object's type. `ask`: the tool does not invent a name; it answers "ask the user for the name and call again with an explicit name". `class-format`: `naming.classNameFormat` names them. An explicit full name (ending in `_Extension`) is accepted for these cases either way. Values: `ask` — the tool asks for the name — the user decides; `class-format` — naming.classNameFormat names them. |
 
 ### Metadata index
 
@@ -89,6 +99,7 @@ What gets extracted into the SQLite index and where it is stored.
 | `index.labelLanguages` | setup | `LABEL_LANGUAGES` | `en-US` | Comma-separated language codes, or `all` for every language shipped with the model. Each extra language multiplies the label table (~125 MB apiece) — indexing only the languages you actually ship keeps the database small. |
 | `index.dbPath` | advanced | `DB_PATH` | `./data/xpp-metadata.db` | SQLite file holding the indexed X++ metadata. Relative paths resolve from the config file directory. |
 | `index.labelsDbPath` | advanced | `LABELS_DB_PATH` | `./data/xpp-metadata-labels.db` | Second SQLite file for labels (dual-database architecture keeps label writes from locking metadata reads). Defaults to <dbPath>-labels.db. |
+| `index.xrefSqlitePath` | advanced | `D365FO_XREF_SQLITE_PATH` | — | A SQLite export of DYNAMICSXREFDB (tables Modules, Names, References; meta.schema 1) for a server without the C# bridge, e.g. a shared read-only server. find_references and the extension/event/API-usage lookups then answer from it instead of a name-based search; the bridge still takes precedence when it has the database. Opened read-only and immutable on first use: replace the file by rename, never in place (on Windows an open file cannot be renamed over: stop the server, replace the file, start it again). A missing or invalid file is logged and ignored. get_workspace_info shows its export date. |
 | `index.metadataPath` | advanced | `METADATA_PATH` | `./extracted-metadata` | Working folder for the XML dumped during extraction, before it is loaded into the database. |
 | `index.bpCatalogPath` | advanced | `BP_CATALOG_PATH` | — | Per-instance JSON catalog of real BP-check monikers, extracted from this instance's own D365FO version (scripts/extract-bp-catalog.ps1). Falls back to the compiled-in snapshot when absent — this setting is only written once an instance has regenerated its own catalog. |
 | `index.labelSortOrder` | advanced | `LABEL_SORT_ORDER` | `alphabetical` | Alphabetical keeps .label.txt files sorted (smaller diffs, matches most teams); append adds new labels at the end of the file (preserves manual grouping). Values: `alphabetical` — insert in sorted position; `append` — add at the end of the file. |
@@ -103,7 +114,7 @@ Transport, timeouts and logging of the MCP server process.
 | Key | Asked | Env var | Default | Description |
 | --- | --- | --- | --- | --- |
 | `server.mode` | advanced | `MCP_SERVER_MODE` | `full` | Which half of the toolset this process exposes. "full" is a single local server; the hybrid deployment splits into an Azure "read-only" instance plus a local "write-only" companion that owns the C# bridge. Values: `full` — all tools — single local server; `read-only` — search/inspect only — Azure-hosted shared index; `write-only` — create/modify/build only — local companion. |
-| `server.toolProfile` | advanced | `MCP_TOOL_PROFILE` | `full` | How many tools this server advertises. "full" publishes all 20. "core" publishes only the plan → discover → write → build → verify loop (15 tools) and leaves out the specialist ones (extension_info, analyze_code, validate_code, security_info, run_systest_class). Worth switching when the workspace runs several MCP servers at once: hosts stop sending the tool catalogue inline past a limit (VS Code: ~100 tools) and make the model search for tools first, which costs a round trip per tool. Values: `full` — all 20 tools; `core` — 15-tool create-and-build loop. |
+| `server.toolProfile` | advanced | `MCP_TOOL_PROFILE` | `full` | How many tools this server advertises. "full" publishes all 22 (axdb_sql and trace_d365fo only once configured). "core" publishes only the plan → discover → write → build → verify loop (17 tools) and leaves out the specialist ones (extension_info, analyze_code, validate_code, security_info, run_systest_class). Worth switching when the workspace runs several MCP servers at once: hosts stop sending the tool catalogue inline past a limit (VS Code: ~100 tools) and make the model search for tools first, which costs a round trip per tool. Values: `full` — all 22 tools; `core` — 17-tool create-and-build loop. |
 | `server.extraTools` | advanced | `MCP_EXTRA_TOOLS` | — | Tool names to publish in addition to the core profile, e.g. security_info,run_systest_class. Ignored when the tool profile is "full". |
 | `server.port` | setup | `PORT` | `8080` | Port for the HTTP transport. Only relevant when clients connect over http://localhost:<port>/mcp/ — an IDE that spawns the server itself uses stdio and ignores this. |
 | `server.host` | advanced | `HOST` | `0.0.0.0` | Interface the HTTP transport binds to. Left unset it follows the API key: 0.0.0.0 once a key (or ALLOW_UNAUTHENTICATED) is configured, which is what a container or App Service needs, and 127.0.0.1 when neither is, so an unauthenticated server stays off the network. Setting it to a public interface without a key is refused at startup. |
@@ -136,8 +147,34 @@ The metadata-provider child process — the only write path to the AOT.
 | `bridge.maxRestarts` | advanced | `BRIDGE_MAX_RESTARTS` | `3` | Circuit breaker: after this many respawns within 60 s the server stops trying. |
 | `bridge.exePath` | advanced | `D365FO_BRIDGE_EXE_PATH` | — | Absolute path to D365MetadataBridge.exe. Leave empty to auto-detect inside the installation — the setup wizard fills this in for an npm install, where the binary is built outside the package so that updating the package does not delete it. |
 | `bridge.logFile` | advanced | `D365FO_BRIDGE_LOG_FILE` | — | Absolute path the C# bridge appends its own diagnostics to. |
+| `bridge.xrefDbServer` | advanced | `D365FO_XREF_DB_SERVER` | — | SQL Server holding the X++ cross-reference database that find_references reads through the bridge. Leave empty to use the XPP config (UDE), or localhost when only the database name is set. Takes precedence over the XPP config. |
+| `bridge.xrefDbName` | advanced | `D365FO_XREF_DB_NAME` | — | Name of the X++ cross-reference database — DYNAMICSXREFDB on a traditional VM, where no XPP config names it and find_references otherwise falls back to a name-based search. Leave empty to use the XPP config (UDE). Takes precedence over the XPP config. |
 | `bridge.fsScanTimeoutMs` | advanced | `D365FO_FS_SCAN_TIMEOUT_MS` | `3000` | Budget for the filesystem scan used when the bridge cannot answer an extension lookup (minimum 500). |
 | `bridge.disableFsFallback` | advanced | `D365FO_DISABLE_FS_FALLBACK` | `false` | Makes extension lookups bridge-only. Turn on to diagnose stale-index issues — results get stricter, not faster. |
+
+### AxDB SQL (optional)
+
+Windows-authenticated SQL access to AxDB on a development VM, for debugging.
+
+| Key | Asked | Env var | Default | Description |
+| --- | --- | --- | --- | --- |
+| `sql.enabled` | advanced | `D365FO_SQL_ENABLED` | `false` | Enable the optional, read-only SQL tool after configuring its server. Blank server always disables SQL. |
+| `sql.server` | setup | `D365FO_SQL_SERVER` | — | Optional server or named instance; enter localhost for a local developer SQL Server. Leaving it empty skips SQL setup. |
+| `sql.database` | setup | `D365FO_SQL_DATABASE` | `AxDB` | Database to query on this server. This is separate from the metadata index and cross-reference database. |
+| `sql.trustServerCertificate` | setup | `D365FO_SQL_TRUST_CERTIFICATE` | `false` | Use for a developer SQL Server with a self-signed certificate. The connection remains encrypted. |
+| `sql.commandTimeoutSeconds` | advanced | `D365FO_SQL_TIMEOUT` | `30` | Maximum time for each SQL command; a batch also has a total time budget. |
+| `sql.maxRows` | advanced | `D365FO_SQL_MAX_ROWS` | `100` | Default returned row limit. Large results are explicitly marked truncated. |
+
+### ETW performance trace (optional)
+
+Capture and analyse an ETW trace of X++ methods and SQL on this D365FO VM.
+
+| Key | Asked | Env var | Default | Description |
+| --- | --- | --- | --- | --- |
+| `trace.enabled` | advanced | `D365FO_TRACE_ENABLED` | `false` | Publish the optional trace_d365fo tool: capture an ETW trace of X++ methods and SQL on this D365FO VM and analyse it, instead of adding timer code. Needs a Windows account allowed to run logman (Administrators or Performance Log Users). |
+| `trace.outputDir` | advanced | `D365FO_TRACE_DIR` | — | Where captures are written. A capture grows by tens of MB per second, so pick a drive with space. Left empty, the folder the agent proposes when it first needs one is remembered for this installation. |
+| `trace.maxSeconds` | advanced | `D365FO_TRACE_MAX_SECONDS` | `120` | A running capture is stopped after this many seconds even if nobody stops it. |
+| `trace.maxSizeMB` | advanced | `D365FO_TRACE_MAX_SIZE_MB` | `4096` | logman stops the capture by itself when the file reaches this size. |
 
 ### Quality gates
 
@@ -169,10 +206,14 @@ Downloading a pre-built index from blob storage instead of building it locally.
   "environment": {
     "type": "traditional",
     "packagePath": "C:\\AOSService\\PackagesLocalDirectory",
+    "scanDrives": "C,K",
     "customModels": "ContosoRobotics,ContosoBank",
     "xppConfigName": "",
     "customPackagesPath": "",
-    "microsoftPackagesPath": ""
+    "microsoftPackagesPath": "",
+    "dataverseUrl": "https://contoso-dev.crm.dynamics.com",
+    "dataverseClientId": "51f81489-12ee-4a9e-aaae-a2591f45987d",
+    "dataverseTenant": "organizations"
   },
   "workspace": {
     "modelName": "",
@@ -185,7 +226,13 @@ Downloading a pre-built index from blob storage instead of building it locally.
     "prefix": "ISV_",
     "prefixSource": "model",
     "suffix": "",
-    "extensionStyle": "prefix"
+    "extensionStyle": "prefix",
+    "extensionClassStyle": "inherit",
+    "elementNameFormat": "{0}.Contoso",
+    "classNameFormat": "Contoso_{0}Cls",
+    "classNameFormatTable": "Contoso_{0}Dbt",
+    "classNameFormatForm": "Contoso_{0}Frm",
+    "undefinedNameFormat": "ask"
   },
   "index": {
     "extractMode": "all",
@@ -195,6 +242,7 @@ Downloading a pre-built index from blob storage instead of building it locally.
     ],
     "dbPath": "./data/xpp-metadata.db",
     "labelsDbPath": "./data/xpp-metadata-labels.db",
+    "xrefSqlitePath": "",
     "metadataPath": "./extracted-metadata",
     "bpCatalogPath": "",
     "labelSortOrder": "alphabetical",
@@ -230,6 +278,8 @@ Downloading a pre-built index from blob storage instead of building it locally.
     "maxRestarts": 3,
     "exePath": "",
     "logFile": "",
+    "xrefDbServer": "",
+    "xrefDbName": "",
     "fsScanTimeoutMs": 3000,
     "disableFsFallback": false
   },
@@ -240,6 +290,20 @@ Downloading a pre-built index from blob storage instead of building it locally.
   "azure": {
     "blobContainer": "xpp-metadata",
     "blobDatabase": "databases/xpp-metadata-latest.db"
+  },
+  "sql": {
+    "enabled": false,
+    "server": "localhost or localhost\\INSTANCE",
+    "database": "AxDB",
+    "trustServerCertificate": false,
+    "commandTimeoutSeconds": 30,
+    "maxRows": 100
+  },
+  "trace": {
+    "enabled": false,
+    "outputDir": "",
+    "maxSeconds": 120,
+    "maxSizeMB": 4096
   }
 }
 ```

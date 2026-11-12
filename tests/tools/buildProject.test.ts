@@ -85,6 +85,14 @@ vi.mock('../../src/utils/packagesRoot.js', async () => {
   };
 });
 
+const { pruneMock } = vi.hoisted(() => ({ pruneMock: vi.fn() }));
+vi.mock('../../src/tools/sdlc/compilerMetadataPrune.js', () => ({ pruneStaleCompilerMetadata: pruneMock }));
+const { scanMock } = vi.hoisted(() => ({ scanMock: vi.fn() }));
+vi.mock('../../src/tools/sdlc/odataActionGuard.js', async () => ({
+  ...(await vi.importActual<any>('../../src/tools/sdlc/odataActionGuard.js')),
+  scanODataActions: scanMock,
+}));
+
 import path from 'path';
 import { buildProjectTool, readFullLog, renderFailureLog, trimSucceededLog } from '../../src/tools/sdlc/buildProject';
 
@@ -152,6 +160,8 @@ const RNRPROJ_XML = `<Project><Model>${MODEL_NAME}</Model></Project>`;
 const PKG = 'C:\\AOSService\\PackagesLocalDirectory';
 const XPPC = path.join(PKG, 'bin', 'xppc.exe');
 
+const NO_ODATA_FINDINGS = { recompiled: [], missing: [], runtimeFile: null, errors: [] };
+
 function makeFakeChild(pid = 12345) {
   const child: any = {
     pid,
@@ -182,6 +192,8 @@ describe('build_d365fo_project', () => {
     // stat resolves undefined — which the staleness scan reads as "unreadable,
     // assume changed", so every finished result would be refused and rebuilt.
     statMock.mockResolvedValue({ mtimeMs: 0 });
+    pruneMock.mockResolvedValue({ stale: [], phantoms: [], skippedModels: [], errors: [], scanned: 0 });
+    scanMock.mockResolvedValue(NO_ODATA_FINDINGS);
     cfgGetProjectPath.mockResolvedValue(PROJECT_PATH);
     cfgGetPackagePath.mockReturnValue(null);
     cfgGetContext.mockReturnValue({});
@@ -528,6 +540,65 @@ describe('build_d365fo_project', () => {
     });
   });
 
+  // ---------------------------------------------------------------------------
+  // The model's own compiler metadata (xppc's write-back leaves removals stale)
+  // ---------------------------------------------------------------------------
+  describe('stale compiler metadata of the model being built', () => {
+    const CUSTOM = 'C:\\Repos\\MyCode\\Metadata';
+    const MSFT   = 'C:\\AOSService\\PackagesLocalDirectory';
+    const XPPC_UDE = path.join(MSFT, 'bin', 'xppc.exe');
+    const TREE   = path.join(CUSTOM, MODEL_NAME, 'XppMetadata');
+
+    beforeEach(() => {
+      cfgGetCustomPackagesPath.mockResolvedValue(CUSTOM);
+      cfgGetMicrosoftPackagesPath.mockResolvedValue(MSFT);
+      spawnMock.mockReturnValue(makeFakeChild(59));
+    });
+
+    it('clears the whole tree before a full build, and does not prune', async () => {
+      allowPaths([PROJECT_PATH, XPPC_UDE, TREE]);
+
+      await buildProjectTool({ projectPath: PROJECT_PATH, wait: false, fullBuild: true }, {});
+
+      expect(rmMock).toHaveBeenCalledWith(TREE, { recursive: true, force: true });
+      expect(pruneMock).not.toHaveBeenCalled();
+      const [, args] = spawnMock.mock.calls[0];
+      expect(args).not.toContain('-incremental');
+    });
+
+    it('builds anyway when the tree cannot be cleared', async () => {
+      allowPaths([PROJECT_PATH, XPPC_UDE, TREE]);
+      rmMock.mockRejectedValue(Object.assign(new Error('EBUSY: locked'), { code: 'EBUSY' }));
+
+      await buildProjectTool({ projectPath: PROJECT_PATH, wait: false, fullBuild: true }, {});
+
+      expect(spawnMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('prunes file by file — never clears the tree — before an incremental build', async () => {
+      // An incremental build writes back only what it recompiles: a cleared tree would
+      // lose every unchanged element.
+      allowPaths([PROJECT_PATH, XPPC_UDE, TREE]);
+
+      await buildProjectTool({ projectPath: PROJECT_PATH, wait: false }, {});
+
+      expect(pruneMock).toHaveBeenCalledWith(CUSTOM, CUSTOM, MODEL_NAME);
+      expect(rmMock).not.toHaveBeenCalledWith(TREE, expect.anything());
+      const [, args] = spawnMock.mock.calls[0];
+      expect(args).toContain('-incremental');
+      expect(pruneMock.mock.invocationCallOrder[0]).toBeLessThan(spawnMock.mock.invocationCallOrder[0]);
+    });
+
+    it('builds anyway when the prune throws', async () => {
+      allowPaths([PROJECT_PATH, XPPC_UDE]);
+      pruneMock.mockRejectedValue(new Error('boom'));
+
+      await buildProjectTool({ projectPath: PROJECT_PATH, wait: false }, {});
+
+      expect(spawnMock).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it('force=true kills orphaned build and restarts', async () => {
     const stateJson = JSON.stringify({
       pid: 1234,
@@ -571,6 +642,7 @@ describe('build_d365fo_project', () => {
     expect(closeCallback).toBeDefined();
 
     readFileMock.mockImplementation(async (p: string) => {
+      if (p.includes('d365build_state')) return writeFileMock.mock.calls.filter((c: any[]) => c[0].includes('d365build_state')).at(-1)?.[1];
       if (p.endsWith('.xppc.err')) return "Compile Error: Class Method dynamics://MyModel/MyClass/myMethod: [(28,27),(28,28)]: ';' expected.";
       throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
     });
@@ -603,6 +675,7 @@ describe('build_d365fo_project', () => {
     expect(closeCallback).toBeDefined();
 
     readFileMock.mockImplementation(async (p: string) => {
+      if (p.includes('d365build_state')) return writeFileMock.mock.calls.filter((c: any[]) => c[0].includes('d365build_state')).at(-1)?.[1];
       if (p.endsWith('.xppc.err')) return 'Compile Warning: MyClass: potential issue.';
       throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
     });
@@ -616,6 +689,115 @@ describe('build_d365fo_project', () => {
     const state = JSON.parse(lastStateWrite![1]);
     expect(state.status).toBe('succeeded');
     expect(state.exitCode).toBe(0);
+  });
+
+  describe('OData actions, which -incremental drops from ODataExtends.runtime', () => {
+    const lastState = () => writeFileMock.mock.calls.filter((c: any[]) => c[0].includes('d365build_state')).at(-1)![1];
+    const build = async (params: Record<string, unknown> = {}) => {
+      let closeCallback: ((code: number | null) => Promise<void>) | undefined;
+      spawnMock.mockReturnValue({
+        pid: 42,
+        unref: vi.fn(),
+        on: vi.fn().mockImplementation((event: string, cb: any) => { if (event === 'close') closeCallback = cb; }),
+      });
+      allowPaths([XPPC, PKG]);
+      const started = await buildProjectTool({ modelName: MODEL_NAME, wait: false, ...params }, {});
+      readFileMock.mockImplementation(async (p: string) => {
+        if (p.includes('d365build_state')) return lastState();
+        if (p.includes('d365build_log')) return 'Build complete.';
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      });
+      await closeCallback!(0);
+      const state = JSON.parse(lastState());
+      readdirMock.mockResolvedValue([]);
+      const collected = await buildProjectTool({ modelName: MODEL_NAME }, {});
+      return { started, state, args: spawnMock.mock.calls[0][1] as string[], text: collected.content[0].text };
+    };
+
+    it('runs a full build, as Visual Studio does, when a changed entity declares actions', async () => {
+      scanMock.mockResolvedValueOnce({ ...NO_ODATA_FINDINGS, recompiled: ['AxDataEntityView/ProbeEntity'] });
+      const { started, state, args, text } = await build();
+      expect(args).not.toContain('-incremental');
+      expect(pruneMock).not.toHaveBeenCalled();
+      expect(started.content[0].text).toContain('Full build started');
+      expect(state).toMatchObject({ fullBuild: true, autoFullBuild: { recompiled: ['AxDataEntityView/ProbeEntity'] } });
+      expect(text).toContain('✅ Build succeeded (xppc.exe, full build, switched from incremental');
+      expect(text).toContain('AxDataEntityView/ProbeEntity');
+      expect(text).not.toContain('Incremental: only CHANGED elements');
+    });
+
+    it('runs a full build when actions are already missing from the deployed file', async () => {
+      scanMock.mockResolvedValueOnce({ ...NO_ODATA_FINDINGS, missing: [{ entity: 'ProbeEntity', actions: ['ExistingAction'] }] });
+      const { args, text } = await build();
+      expect(args).not.toContain('-incremental');
+      expect(text).toContain('ProbeEntity (ExistingAction)');
+    });
+
+    it('stays incremental when no entity with actions is affected', async () => {
+      const { args, text } = await build();
+      expect(args).toContain('-incremental');
+      // Once before xppc (recompile + deployed file), once after it (deployed file only).
+      expect(scanMock.mock.calls.map(c => c[3])).toEqual([undefined, { checkRecompile: false }]);
+      expect(text).toContain('✅ Build succeeded (xppc.exe, incremental');
+    });
+
+    it('does not run the pre-build scan for a requested full build', async () => {
+      const { args, state } = await build({ fullBuild: true });
+      expect(args).not.toContain('-incremental');
+      expect(scanMock.mock.calls.map(c => c[3])).toEqual([{ checkRecompile: false }]);
+      expect(state.autoFullBuild).toBeUndefined();
+    });
+
+    it('warns instead of a green result when actions are still missing after the build', async () => {
+      scanMock
+        .mockResolvedValueOnce(NO_ODATA_FINDINGS)
+        .mockResolvedValueOnce({ ...NO_ODATA_FINDINGS, missing: [{ entity: 'ProbeEntity', actions: ['NewAction'] }] });
+      const { text } = await build();
+      expect(text).toContain('⚠️ Build succeeded; OData actions missing');
+      expect(text).not.toContain('✅ Build succeeded');
+      expect(text).toContain('ProbeEntity (NewAction)');
+      expect(text).toContain('fullBuild: true');
+    });
+  });
+
+  // Issue #1048 asked whether a build could pass while its log reports errors
+  // other than "Compile Error:" — the verdict regex knows only that prefix.
+  // Probed on the VM (2026-09-29, fm-mcp sandbox): every other error kind came
+  // with a NON-ZERO exit code, so the exit code fails the build and the regex
+  // gap never decides. The rows below are the real log lines and exit codes.
+  // (Incremental builds reported neither the pattern nor the relation error at
+  // all — exit 0, empty log — which is what incrementalScopeCaveat warns about.)
+  it.each([
+    [1, "Compile Fatal Error: Class dynamics://Class/Probe1048ClassB: The element must be named 'Probe1048ClassA' instead of 'Probe1048ClassB' to be consistent with its file name.\nErrors: 1"],
+    [1, "Metadata Error: AxTable/Probe1048RelTable/Relations/NoSuchTable/RelatedTable: Table 'NoSuchTableProbe1048' does not exist.\nErrors: 1"],
+    [2, "FormPatternValidation Error: AxForm/Probe1048Form/Design: Control 'AxForm/Probe1048Form/Design' is missing child 'Dialog Content Group' required by pattern 'Drop Dialog'.\nErrors: 2"],
+  ])('fails a build whose xppc exits %i with a non-"Compile Error:" error line, as xppc really does', async (exitCode, log) => {
+    let closeCallback: ((code: number | null) => void) | undefined;
+    const child = {
+      pid: 42,
+      unref: vi.fn(),
+      on: vi.fn().mockImplementation((event: string, cb: any) => {
+        if (event === 'close') closeCallback = cb;
+      }),
+    };
+    spawnMock.mockReturnValue(child);
+    allowPaths([XPPC, PKG]);
+    cfgGetModelName.mockReturnValue(MODEL_NAME);
+
+    await buildProjectTool({ modelName: MODEL_NAME, wait: false }, {});
+    readFileMock.mockImplementation(async (p: string) => {
+      // The close handler finishes only a build it still owns: serve the state it wrote.
+      if (p.includes('d365build_state')) return writeFileMock.mock.calls.filter((c: any[]) => c[0].includes('d365build_state')).at(-1)?.[1];
+      if (p.endsWith('.xppc.err')) return log;
+      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    });
+    await closeCallback!(exitCode);
+
+    const state = JSON.parse(writeFileMock.mock.calls
+      .filter((c: any[]) => c[0].includes('d365build_state'))
+      .at(-1)![1]);
+    expect(state.status).toBe('failed');
+    expect(state.exitCode).toBe(exitCode);
   });
 
   it('buildJobKey is case-insensitive: MYMODEL and mymodel resolve same state file path', async () => {
@@ -788,6 +970,9 @@ describe('build_d365fo_project', () => {
       throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
     });
     allowPaths([PROJECT_PATH, XPPC, PKG]);
+    // An unchanged, readable model tree: an unreadable one cannot be proven unchanged, and the
+    // call would then compile again rather than attach (buildAgainAfterRunningBuild).
+    readdirMock.mockResolvedValue([]);
     // PID 4242 is gone — only the 'finalizing' phase says the build is alive.
     const origKill = process.kill.bind(process);
     vi.spyOn(process, 'kill').mockImplementation((pid: any, sig: any) => {

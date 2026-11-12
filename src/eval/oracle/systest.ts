@@ -43,6 +43,20 @@ const NOT_RUN_PATTERNS = [
   /WaitForDebugger/i,
 ];
 
+/**
+ * The tool's own "this never got to a test" diagnoses: runner startup faults, UDE setup, a
+ * misspelt testMethod on UDE, a cloud run that did not come back. Counted only in a reply that
+ * HEADS with an error other than the "❌ Tests FAILED" status, because a real run's reply also
+ * carries the tests' own failure messages, which may say anything.
+ */
+const NOT_RUN_DIAGNOSES = [/\bNo test ran\b/i, /\bNo test result came back\b/i];
+
+function isNotRunDiagnosis(text: string): boolean {
+  const head = text.split(/\r?\n/, 1)[0];
+  if (!/^❌/.test(head) || /^❌\s*Tests FAILED/.test(head)) return false;
+  return NOT_RUN_DIAGNOSES.some(re => re.test(text));
+}
+
 /** A line that looks like a concrete test failure (not the status header). */
 const FAILURE_LINE = /\b(fail(?:ed|ure)?|assert\w*|exception|unhandled)\b/i;
 
@@ -73,7 +87,7 @@ export function parseSysTestResult(output: string | null | undefined): SysTestRe
   if (text === '') return { ran: false, passed: null, failures: [] };
 
   // Infrastructure / invocation problems → never ran.
-  if (NOT_RUN_PATTERNS.some(re => re.test(text))) {
+  if (NOT_RUN_PATTERNS.some(re => re.test(text)) || isNotRunDiagnosis(text)) {
     return { ran: false, passed: null, failures: [] };
   }
   // The catch-block form "❌ Tests failed:\n\n<exception>" is a runner error, not a
@@ -109,56 +123,8 @@ export function parseSysTestResult(output: string | null | undefined): SysTestRe
   return { ran: true, passed, failures };
 }
 
-/** One test method's outcome, read from the runner's XML result document. */
-export interface SysTestCaseOutcome {
-  name: string;
-  passed: boolean;
-  message?: string;
-}
-
-/**
- * Per-method outcomes from the `/xml:` document SysTestConsole writes.
- *
- * The shape is the platform's own: SysTestListenerXML builds
- * `<test-results><results><test-case name="…" success="true|false">` and adds a
- * `<failure><message>…</message></failure>` child for a failing one (the element
- * names are #define'd at the top of that class). Reading it beats the regex over
- * combined stdout that the runner used to classify with: a class named
- * …ErrorHandlingTest made "error" appear in the output of a passing run, and a
- * green run was reported as failed.
- *
- * Returns [] when the text is not such a document, so callers can fall back.
- */
-export function parseSysTestXml(xml: string | null | undefined): SysTestCaseOutcome[] {
-  if (!xml || !/<test-case\b/i.test(xml)) return [];
-
-  const outcomes: SysTestCaseOutcome[] = [];
-  // The SELF-CLOSING form has to be tried first. With the paired form leading, its
-  // `[^>]*` happily consumed the `/` of `<test-case … />` and the lazy body then ran
-  // on to the NEXT `</test-case>`, swallowing two results into one.
-  const caseRe = /<test-case\b([^>]*?)\/>|<test-case\b([^>]*)>([\s\S]*?)<\/test-case>/gi;
-  let m: RegExpExecArray | null;
-
-  while ((m = caseRe.exec(xml)) !== null) {
-    const attrs = m[1] ?? m[2] ?? '';
-    const body = m[3] ?? '';
-    const name = /\bname\s*=\s*"([^"]*)"/i.exec(attrs)?.[1] ?? '';
-    const successAttr = /\bsuccess\s*=\s*"([^"]*)"/i.exec(attrs)?.[1];
-    const failure = /<failure\b[^>]*>([\s\S]*?)<\/failure>/i.exec(body)?.[1];
-    const message = failure
-      ? (/<message\b[^>]*>([\s\S]*?)<\/message>/i.exec(failure)?.[1] ?? failure)
-        .replace(/<[^>]+>/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim()
-      : undefined;
-
-    // `success` is authoritative when present; a <failure> child decides otherwise.
-    const passed = successAttr !== undefined
-      ? /^(true|1)$/i.test(successAttr)
-      : failure === undefined;
-
-    outcomes.push(message ? { name, passed, message } : { name, passed });
-  }
-
-  return outcomes;
-}
+// The XML reader itself ships with the server (sysTestRunner.ts loads it at
+// runtime), so it lives under src/tools/ — src/eval/** is excluded from the
+// published package. Re-exported here so the oracle keeps one import surface.
+export type { SysTestCaseOutcome } from '../../tools/sdlc/sysTestXml.js';
+export { parseSysTestXml } from '../../tools/sdlc/sysTestXml.js';

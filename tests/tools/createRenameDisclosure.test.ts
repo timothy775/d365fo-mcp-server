@@ -28,6 +28,15 @@ vi.mock('fs/promises', () => ({
   }),
   writeFile: vi.fn(async (p: string, content: string) => { files.set(p, content); }),
   copyFile: vi.fn(async () => {}),
+  // writeFileAtomic writes a temp sibling and renames it over the target, so the
+  // rename has to MOVE the entry — a no-op leaves the bytes under the temp path.
+  rename: vi.fn(async (from: string, to: string) => {
+    const content = files.get(from);
+    if (content === undefined) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    files.set(to, content);
+    files.delete(from);
+  }),
+  rm: vi.fn(async (p: string) => { files.delete(p); }),
   mkdir: vi.fn(async () => {}),
   access: vi.fn(async (p: string) => {
     if (/^[A-Za-z]:[\\/]?$/.test(p) || p === '/') return;
@@ -156,6 +165,30 @@ describe('create discloses the name it actually wrote', () => {
     expect(text).toMatch(/later calls/i);
   });
 
+  it('keeps {Base}{Token}{Feature}_Extension without [ExtensionOf] when the index knows the base', async () => {
+    const ctx = buildContext();
+    const known = (params: unknown[]) =>
+      params.some(p => typeof p === 'string' && p.replace(/"/g, '').toLowerCase() === 'salestable');
+    ctx.symbolIndex.db = {
+      prepare: vi.fn(() => ({
+        all: vi.fn((...params: unknown[]) =>
+          known(params) ? [{ name: 'SalesTable', type: 'table', model: 'ApplicationSuite', extends_class: null, file_path: null }] : []),
+        get: vi.fn(() => undefined),
+        run: vi.fn(),
+      })),
+    };
+    const result = await handleCreateD365File(
+      req('class-extension', 'SalesTableCtsoCreditHold_Extension', {
+        sourceCode: 'final class SalesTableCtsoCreditHold_Extension\n{\n}',
+      }),
+      ctx,
+    );
+    expect(result.isError).toBeFalsy();
+    expect(createObject).toHaveBeenCalledWith(
+      expect.objectContaining({ objectName: 'SalesTableCtsoCreditHold_Extension' }),
+    );
+  });
+
   it('says nothing when the name came back unchanged', async () => {
     const result = await handleCreateD365File(
       req('class', 'CtsoDemoNoteService', { sourceCode: 'class CtsoDemoNoteService\n{\n}' }),
@@ -166,5 +199,166 @@ describe('create discloses the name it actually wrote', () => {
     expect(result.isError).toBeFalsy();
     expect(text).not.toMatch(/as passed/);
     expect(text).not.toContain('🔖');
+  });
+});
+
+/**
+ * The same rename, seen from inside the file it writes.
+ *
+ * An AOT object states its name three times — the file, the root <Name>, the X++
+ * declaration — and the prefix rewrite only ever touched two of them. The
+ * 2026-08-31 L2-event-handler-basic run got `ConDemoEvalL2…Test.xml` holding
+ * `class ConDemoEvalL2…Test` and `<Name>EvalL2…Test</Name>`, reported "Created"
+ * plus "Verified: on disk", and the next build died with the naming-consistency
+ * error.
+ */
+describe('create keeps one identity across file name, <Name> and the declaration', () => {
+  const AX_CLASS = (name: string) => `<?xml version="1.0" encoding="utf-8"?>
+<AxClass xmlns:i="http://www.w3.org/2001/XMLSchema-instance">
+\t<Name>${name}</Name>
+\t<SourceCode>
+\t\t<Declaration><![CDATA[
+class ${name} extends SysTestCase
+{
+}
+]]></Declaration>
+\t\t<Methods />
+\t</SourceCode>
+</AxClass>
+`;
+
+  it('prefixes the metadata <Name> as well as the X++ declaration', async () => {
+    const result = await handleCreateD365File(
+      req('class', 'EvalNoteTest', { xmlContent: AX_CLASS('EvalNoteTest') }),
+      buildContext(),
+    );
+
+    expect(result.isError).toBeFalsy();
+    const [path, written] = [...files.entries()].find(([p]) => p.endsWith('.xml')) ?? [];
+    expect(path).toMatch(/CtsoEvalNoteTest\.xml$/);
+    expect(written).toContain('<Name>CtsoEvalNoteTest</Name>');
+    expect(written).toContain('class CtsoEvalNoteTest extends SysTestCase');
+    expect(written).not.toContain('<Name>EvalNoteTest</Name>');
+  });
+
+  it('refuses xmlContent that names a different object instead of writing it', async () => {
+    const result = await handleCreateD365File(
+      req('class', 'CtsoNoteService', { xmlContent: AX_CLASS('SomethingElse') }),
+      buildContext(),
+    );
+
+    expect(result.isError).toBe(true);
+    const text = result.content[0].text as string;
+    expect(text).toMatch(/two different identities/);
+    expect(text).toContain('SomethingElse');
+    expect(text).toContain('CtsoNoteService');
+    // Nothing was written — a file that cannot build is worse than no file.
+    expect([...files.keys()].filter(k => k.endsWith('.xml'))).toEqual([]);
+  });
+});
+
+/**
+ * Two defects the model × MCP benchmark found on 2026-10-10 (ref-credit-hold-extension),
+ * both of which cost the with-MCP cells a check the cells without MCP passed.
+ */
+describe('create, as the benchmark agents called it', () => {
+  it('writes {Base}{Token}{Feature}_Extension as asked when [ExtensionOf] names the base', async () => {
+    // Was renamed to SalesTableCtsoCreditHoldCtso_Extension — on every create.
+    const result = await handleCreateD365File(
+      req('class', 'SalesTableCtsoCreditHold_Extension', {
+        sourceCode:
+          '[ExtensionOf(tableStr(SalesTable))]\n' +
+          'final class SalesTableCtsoCreditHold_Extension\n{\n}',
+      }),
+      buildContext(),
+    );
+
+    const text = result.content[0].text as string;
+    expect(result.isError).toBeFalsy();
+    expect(createObject).toHaveBeenCalledWith(
+      expect.objectContaining({ objectName: 'SalesTableCtsoCreditHold_Extension' }),
+    );
+    expect(text).not.toContain('🔖');
+  });
+
+  it('gives caller XML for a form extension the metadata namespace, and says so', async () => {
+    const asSent = `<?xml version="1.0" encoding="utf-8"?>
+<AxFormExtension xmlns:i="http://www.w3.org/2001/XMLSchema-instance">
+\t<Name>CustTable.CtsoExtension</Name>
+\t<Controls>
+\t\t<AxFormExtensionControl>
+\t\t\t<Name>CtsoCreditHold</Name>
+\t\t\t<FormControl xmlns="" i:type="AxFormGroupControl">
+\t\t\t\t<Name>CtsoCreditHold</Name>
+\t\t\t\t<Type>Group</Type>
+\t\t\t\t<FormControlExtension i:nil="true" />
+\t\t\t\t<DataGroup>CtsoCreditHold</DataGroup>
+\t\t\t\t<DataSource>CustTable</DataSource>
+\t\t\t</FormControl>
+\t\t\t<Parent>TabCredit</Parent>
+\t\t</AxFormExtensionControl>
+\t</Controls>
+\t<DataSources />
+</AxFormExtension>`;
+    const result = await handleCreateD365File(
+      req('form-extension', 'CustTable.CtsoExtension', { xmlContent: asSent }),
+      buildContext(),
+    );
+
+    const text = result.content[0].text as string;
+    expect(result.isError).toBeFalsy();
+    const written = [...files.entries()].find(([p]) => p.endsWith('CustTable.CtsoExtension.xml'))?.[1] ?? '';
+    expect(written).toContain('xmlns="Microsoft.Dynamics.AX.Metadata.V6"');
+    expect(written).toContain('<AxFormExtensionControl xmlns="">');
+    expect(text).toMatch(/🔧 Added xmlns="Microsoft\.Dynamics\.AX\.Metadata\.V6"/);
+  });
+});
+
+/**
+ * naming.prefixSource=as-given (#1134): the token here is an abbreviation (`ABC`),
+ * not the model name (`ContosoExt`). `none` rewrote `VendTable.ABC` to
+ * `VendTable.ContosoExt`; as-given writes exactly what was asked, and refuses a
+ * name that cannot be an AOT name instead of completing it.
+ */
+describe('create under naming.prefixSource=as-given', () => {
+  beforeEach(() => {
+    delete process.env.EXTENSION_PREFIX;
+    process.env.EXTENSION_PREFIX_SOURCE = 'as-given';
+  });
+
+  it('writes extension names exactly as given, whatever the token', async () => {
+    for (const [objectType, objectName, rest] of [
+      ['table-extension', 'VendTable.ABC', {}],
+      ['class-extension', 'VendTableTable_ABC_Extension', {
+        sourceCode: '[ExtensionOf(tableStr(VendTable))]\nfinal class VendTableTable_ABC_Extension\n{\n}',
+      }],
+      ['class', 'VendSettingsABC', { sourceCode: 'class VendSettingsABC\n{\n}' }],
+    ] as const) {
+      createObject.mockClear();
+      const result = await handleCreateD365File(req(objectType, objectName, rest), buildContext());
+      const text = result.content[0].text as string;
+      expect(result.isError, `${objectName}: ${text}`).toBeFalsy();
+      expect(createObject).toHaveBeenCalledWith(expect.objectContaining({ objectName }));
+      expect(text).not.toMatch(/as passed/);
+    }
+  });
+
+  it('refuses a bare base name for an extension instead of inventing the token', async () => {
+    const result = await handleCreateD365File(req('table-extension', 'VendTable'), buildContext());
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toMatch(/Not created: .*<Base>\.<Token>/);
+    expect(createObject).not.toHaveBeenCalled();
+  });
+
+  it('refuses a class extension that does not end in _Extension', async () => {
+    const result = await handleCreateD365File(
+      req('class-extension', 'VendTableTable_ABC', {
+        sourceCode: '[ExtensionOf(tableStr(VendTable))]\nfinal class VendTableTable_ABC\n{\n}',
+      }),
+      buildContext(),
+    );
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toMatch(/must end with `_Extension`/);
+    expect(createObject).not.toHaveBeenCalled();
   });
 });

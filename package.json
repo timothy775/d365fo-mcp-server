@@ -1,6 +1,6 @@
 {
   "name": "d365fo-mcp",
-  "version": "1.15.0",
+  "version": "1.23.0",
   "description": "MCP Server for X++ Code Completion in D365 Finance & Operations",
   "type": "module",
   "main": "dist/index.js",
@@ -39,7 +39,7 @@
     "test:run": "vitest run",
     "test:coverage": "vitest run --coverage",
     "build": "tsc && npm run build:scripts",
-    "build:scripts": "esbuild scripts/extract-metadata.ts scripts/build-database.ts scripts/build-fts.ts --bundle --platform=node --format=esm --target=node24 --packages=external --outdir=dist/scripts && esbuild src/metadata/symbolCountsWorker.ts --bundle --platform=node --format=esm --target=node24 --packages=external --outdir=dist/scripts",
+    "build:scripts": "esbuild scripts/extract-metadata.ts scripts/build-database.ts scripts/build-fts.ts --bundle --platform=node --format=esm --target=node24 --packages=external --outdir=dist/scripts && esbuild src/metadata/symbolCountsWorker.ts src/metadata/buildIndexWorker.ts src/metadata/indexWarmupWorker.ts src/metadata/startupIndexWorker.ts --bundle --platform=node --format=esm --target=node24 --packages=external --outdir=dist/scripts",
     "bridge:build": "node scripts/bridgeBuild.mjs",
     "bridge:attest": "node scripts/bridgeAttest.mjs check",
     "prepublishOnly": "npm run build",
@@ -47,6 +47,7 @@
     "test": "vitest",
     "test:integration": "vitest run --config vitest.integration.config.ts",
     "extract-metadata": "tsx scripts/extract-metadata.ts",
+    "extract-binary-models": "tsx scripts/extract-binary-models.ts",
     "build-database": "node --max-old-space-size=6144 --import tsx/esm scripts/build-database.ts",
     "build-fts": "node --max-old-space-size=6144 --import tsx/esm scripts/build-fts.ts",
     "index-metadata": "tsx scripts/extract-metadata.ts && node --max-old-space-size=6144 --import tsx/esm scripts/build-database.ts",
@@ -55,6 +56,7 @@
     "select-config": "tsx src/cli/index.ts config --xpp-config",
     "test-stdio": "tsx scripts/test-stdio.ts",
     "db-maintenance": "node --import tsx/esm scripts/db-maintenance.mjs",
+    "xref:bench": "tsx scripts/xref-bench.ts",
     "eval:score": "tsx src/eval/oracle/cli.ts",
     "eval:clusters": "tsx src/eval/improver/cli.ts",
     "eval:report": "tsx src/eval/improver/reportCli.ts",
@@ -64,7 +66,20 @@
     "eval:fixtures": "tsx src/eval/fixtures/cli.ts",
     "eval:flakes": "tsx src/eval/improver/flakeDetectionCli.ts",
     "eval:mine": "tsx src/eval/improver/caseMiningCli.ts",
-    "eval:brief": "tsx src/eval/improver/fixBriefCli.ts"
+    "eval:brief": "tsx src/eval/improver/fixBriefCli.ts",
+    "oracle:sweep": "tsx scripts/oracles/validatorSweep.ts",
+    "oracle:form-sweep": "tsx scripts/oracles/formPatternSweep.ts",
+    "oracle:form-expansions": "tsx scripts/oracles/formExpansionSweep.ts",
+    "oracle:form-patterns": "tsx scripts/oracles/patternAnalyzer.ts",
+    "catalog:form-patterns": "tsx scripts/capture-form-pattern-definitions.ts",
+    "oracle:census": "tsx scripts/oracles/census.ts",
+    "oracle:probe": "tsx scripts/oracles/xppcProbe.ts",
+    "oracle:members": "tsx scripts/oracles/aotMembers.ts",
+    "oracle:kernel-enums": "tsx scripts/oracles/kernelEnumAudit.ts",
+    "oracle:terms": "tsx scripts/oracles/termProbe.ts",
+    "oracle:atl": "tsx scripts/oracles/atlNodes.ts",
+    "oracle:usage": "tsx scripts/oracles/usageCensus.ts",
+    "oracle:demand": "tsx scripts/mine-copilot-demand.ts"
   },
   "keywords": [
     "mcp",
@@ -76,12 +91,13 @@
   "author": "",
   "license": "MIT",
   "dependencies": {
+    "@azure/msal-node": "^7.1.1",
     "@azure/storage-blob": "^12.31.0",
     "@clack/prompts": "^1.6.0",
     "@modelcontextprotocol/sdk": "^1.27.0",
     "commander": "^15.0.0",
     "compression": "^1.8.1",
-    "dotenv": "^17.4.2",
+    "dotenv": "^18.0.4",
     "express": "^5.2.1",
     "express-rate-limit": "^8.4.1",
     "xml2js": "^0.6.2",
@@ -93,11 +109,11 @@
     "@types/express": "^5.0.6",
     "@types/node": "^26.0.1",
     "@types/xml2js": "^0.4.14",
-    "@vitest/coverage-v8": "^4.1.4",
+    "@vitest/coverage-v8": "^5.0.2",
     "esbuild": "^0.28.1",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",
-    "vitest": "^4.1.4"
+    "vitest": "^5.0.2"
   },
   "engines": {
     "node": ">=24.0.0"

@@ -46,6 +46,12 @@ describe('isToolAllowedInMode', () => {
     expect(isToolAllowedInMode('write-only', 'd365fo_file')).toBe(true);
   });
 
+  it('allows find_references in every mode: only the local companion reaches DYNAMICSXREFDB', () => {
+    for (const mode of MODES) {
+      expect(isToolAllowedInMode(mode, 'find_references'), `find_references in ${mode}`).toBe(true);
+    }
+  });
+
   it('write-only allows local tools and blocks search/analysis tools', () => {
     for (const tool of LOCAL_TOOLS) {
       expect(isToolAllowedInMode('write-only', tool), `${tool} in write-only`).toBe(true);
@@ -80,7 +86,9 @@ describe('tool profile', () => {
     // trigger_db_sync were folded into d365fo_file(action="undo"),
     // get_workspace_info(changes=true) and build_d365fo_project(dbSync), all
     // three of which are already core. The loop lost no capability.
-    expect(core).toHaveLength(15);
+    // 16 with axdb_sql, which only appears once SQL is configured; 17 with
+    // trace_d365fo, which only appears once tracing is enabled.
+    expect(core).toHaveLength(17);
   });
 
   it('every CORE_TOOLS entry is a published tool (no ghosts after a rename)', () => {

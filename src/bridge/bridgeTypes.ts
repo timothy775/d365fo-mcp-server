@@ -7,6 +7,8 @@
 // Protocol types
 // ===========================
 
+export type AxDbMethod = 'axdbStatus' | 'axdbSchema' | 'axdbQuery';
+
 export interface BridgeRequest {
   id: string;
   method: string;
@@ -25,6 +27,7 @@ export interface BridgeError {
 }
 
 export interface BridgeReadyPayload {
+  axdbSqlAvailable?: boolean;
   version: string;
   status: 'ready';
   packagesPath: string;
@@ -54,6 +57,10 @@ export interface BridgeTableInfo {
   clusteredIndex?: string;
   primaryIndex?: string;
   saveDataPerCompany?: string;
+  /** "Read=Allow, Create=Deny" — the permissions the AccessGrant sets; absent when none are. */
+  subscriberAccessLevel?: string;
+  /** "Yes" when set; absent from bridges built before it was read. */
+  allowRowVersionChangeTracking?: string;
   extends?: string;
   supportInheritance?: string;
   instanceRelationType?: string;
@@ -350,7 +357,16 @@ export interface BridgeReportDesign {
 
 export interface BridgeReferenceResult {
   objectPath: string;
+  /** Rows returned — capped per target shape (X++ code, declarative metadata). */
   count: number;
+  /** Every matching reference, and how many of them are declarative metadata. Absent from older bridges. */
+  total?: number;
+  metadataTotal?: number;
+  /**
+   * Set by the xref SQLite provider when a count stopped at its cap: total and
+   * metadataTotal are then lower bounds. The bridge counts without a cap.
+   */
+  totalCapped?: boolean;
   references: BridgeReferenceInfo[];
   /** Set by the C# bridge when the xref query failed in-band (e.g. SQL error) — count is 0 but this is NOT an authoritative "no references". */
   error?: string;
@@ -455,6 +471,20 @@ export interface BridgeWriteResult {
    * create ops and on add-control; the write itself still succeeded.
    */
   unsupportedProperties?: string[];
+  /**
+   * The bridge declined the operation and changed NOTHING — an element with that
+   * name is already there. `success` stays true because nothing failed, so a
+   * caller that reads only `success` reports a write that did not happen. Render
+   * it with skippedMessage() (bridgeAdapter.ts) rather than the success branch.
+   *
+   * Returned today by add-field (data-entity-extension), add-field-to-field-group,
+   * add-menu-item-to-menu and add-data-source. It was absent from this interface
+   * for as long as the bridge has been sending it, which is precisely why four
+   * wrappers could ignore it without so much as a type error.
+   */
+  skipped?: boolean;
+  /** Why the bridge skipped, in its own words. Only set alongside `skipped`. */
+  reason?: string;
   api?: string;
 }
 
@@ -691,6 +721,13 @@ export interface BridgeExtensionClassEntry {
   className: string;
   path?: string;
   module?: string;
+  /**
+   * AOT path this class actually extends, read from its [ExtensionOf] declaration —
+   * "/Tables/SalesTable", "/Forms/SalesTable/DataSources/SalesLine", etc. Needed because a
+   * name can belong to several objects at once: "SalesTable" is both a table and a form,
+   * and the form's data sources, controls and data fields are extended separately again.
+   */
+  extendedElement?: string;
   /** Methods that the extension class wraps via CoC */
   wrappedMethods?: string[];
 }
@@ -723,6 +760,12 @@ export interface BridgeEventSubscriberResult {
   count: number;
   handlers: BridgeEventSubscriberEntry[];
   _source: string;
+  /**
+   * Set by the xref SQLite provider when it examined only the first `scanned`
+   * references to the target (its scan cap): more handlers may exist.
+   */
+  scanCapped?: boolean;
+  scanned?: number;
 }
 
 // ===========================
@@ -751,4 +794,6 @@ export interface BridgeApiUsageCallersResult {
   callersByClass: BridgeApiUsageCallersByClass[];
   callers: BridgeApiUsageCallerEntry[];
   _source: string;
+  /** Set by the xref SQLite provider when more callers exist than were returned. */
+  more?: boolean;
 }

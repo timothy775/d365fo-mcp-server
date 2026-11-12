@@ -8,25 +8,24 @@ import type { CallToolRequest } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import type { XppServerContext } from '../../types/context.js';
 import * as fs from 'fs/promises';
-// Taken from node:fs rather than fs/promises: the value is the same, but the
-// promises namespace is routinely replaced wholesale by test mocks that only
-// stub the functions, and reading .constants off such a mock is a TypeError.
-import { constants as FS_CONSTANTS } from 'fs';
-import { execFile } from 'child_process';
-import util from 'util';
 
 import path from 'path';
 import { parseStringPromise } from '../../utils/xml.js';
 import { sayOncePerSession, resetRepeatedNoteMemory } from '../../utils/repeatedNotes.js';
+import {
+  planRecoverableModification, keptBackupNote, discardBackup, settleFailedModification, fileUnchangedSince, type BackupSlot,
+} from './modifyBackup.js';
 import { getConfigManager, extractModelFromFilePath } from '../../utils/configManager.js';
 import { isStandardModel, resolveRegularObjectPrefixToken, resolveObjectPrefix, deriveExtensionInfix } from '../../utils/modelClassifier.js';
+import { normalizeModelToken } from '../../utils/modelToken.js';
 import { normalizeObjectName } from '../../utils/objectNaming.js';
 import { findBaseObjectXml, findBaseFormXml } from '../../utils/baseObjectXml.js';
+import { describeTableAlreadyBound } from './formDataSourceNote.js';
 import { assertWritePathAllowed } from '../../utils/pathContainment.js';
 import { writeFileAtomic } from '../../utils/atomicFileWrite.js';
 import {
   bridgeValidateAfterWrite, canBridgeModify,
-  bridgeAddMethod, bridgeRemoveMethod, bridgeAddField, bridgeSetProperty, bridgeReplaceCode,
+  bridgeAddField, bridgeSetProperty, bridgeReplaceCode,
   bridgeModifyField, bridgeRenameField, bridgeRemoveField, bridgeReplaceAllFields,
   bridgeAddIndex, bridgeRemoveIndex, bridgeAddRelation, bridgeRemoveRelation,
   bridgeAddFullTextIndex, bridgeRemoveFullTextIndex,
@@ -38,9 +37,19 @@ import {
   bridgeRefreshProvider,
 } from '../../bridge/index.js';
 import * as debouncedRefresh from '../../bridge/debouncedRefresh.js';
+import {
+  claimedMarkerFor,
+  preserveDroppedProperties,
+  renderClaimCheck,
+  renderPreservationNote,
+} from './preserveMetadataElements.js';
 import { ProjectFileFinder, registerFileInActiveProject } from '../../workspace/projectFile.js';
 import { heuristicEdtBaseType, resolveEdtBaseType, isEnumName, resolveEdtEnumType, bridgeEdtBaseType } from '../smart/generateSmartTable.js';
 import { normalizeD365Xml } from '../../utils/d365XmlNormalizer.js';
+import {
+  entityAddDataSource, entityAddFieldBindingError, entityAddField, modifyFieldOp, ENTITY_AND_FIELD_ZOD_PARAMS,
+} from './dataEntityOps.js';
+import { formStructureOp, FORM_STRUCTURE_ZOD_PARAMS } from './formStructureOps.js';
 import {
   upsertFormExtensionControlProperty, resolveControlPropertyTarget,
 } from '../../utils/formExtensionControlModifications.js';
@@ -55,7 +64,8 @@ import {
 } from '../analysis/validateFormPattern.js';
 import { validateEdtExtensionChange } from '../../utils/edtExtensionValidator.js';
 import { upsertWrittenFileIntoIndex } from './inlineIndexUpsert.js';
-import { verifyWrittenFile, renderWriteVerification, runInlineBpCheck, membershipOf, renderBatchEditHint } from './inlineWriteVerification.js';
+import { applySecurityReferenceOperation, securityReferenceTypeRefusal } from './securityReferences.js';
+import { verifyWrittenFile, renderWriteVerification, runInlineBpCheck, membershipOf, renderBatchEditHint, verifyFormElementOrder } from './inlineWriteVerification.js';
 import { lintXppSelect } from '../../utils/xppSelectLint.js';
 import { validateWrittenXpp } from './inlineXppValidation.js';
 import { createPhaseTimer } from '../../utils/phaseTimer.js';
@@ -64,20 +74,29 @@ import {
   findIgnoredParams, renderIgnoredParamsWarning, findMissingMutationParams,
   paramCorrectionCandidates, canonicalParamForAlias, D365FO_FILE_OP_SPECS,
 } from '../specs/d365foFileOpSpecs.js';
+import { isPublishedDefault } from '../specs/opSpecs.js';
 import { lookupSymbolNocase } from '../../utils/symbolLookup.js';
+import { isValidModuleReferenceName } from '../../metadata/modelDescriptor.js';
 import { decodeXmlEntitiesFromXppSource } from '../../utils/xmlEscape.js';
-import { findD365FileOnDisk, expectedD365FilePath } from '../../utils/objectFileLookup.js';
+import {
+  findD365FileOnDisk, expectedD365FilePath, findModelDescriptorPath, moduleExistenceNote,
+} from '../../utils/objectFileLookup.js';
 import {
   crossModelWriteRefusal, standDownNotice, baseObjectOf, type ExistingExtension,
 } from '../../utils/crossModelWriteGuard.js';
-import { resolveAnchorModel } from './writeAnchorGuard.js';
+import { resolveAnchorModel, resolveModelDependency } from './writeAnchorGuard.js';
 import { resolveOrCreateLabelRef, type AutoLabelTarget } from './createLabel.js';
 import { isRawLabelText } from '../../utils/labelReference.js';
+import { readFileEol, withEol } from '../../utils/eolUtils.js';
+import { methodScopedLines } from '../../utils/methodSourceSpans.js';
+import { nextEnumValue } from '../../utils/axEnumProperties.js';
 // The direct-XML writers moved to their own module; this file dispatches to them.
 import {
   directXmlReplaceCode,
-  directXmlModifyProperty,
+  directXmlModifyProperty, directXmlSetBpAccessProperty, directXmlSetRelationOnDelete,
   directXmlAddMenuItemToMenu,
+  directXmlAddMenuItemToMenuExtension,
+  directXmlAddSubmenu,
   viaXmlFallback,
   directXmlAddControl,
   coerceNoYesFlag,
@@ -90,12 +109,18 @@ import {
   DELETE_ACTION_TYPES,
   directXmlDeleteAction,
   directXmlRemoveControl,
+  addBaseFormControl,
+  addControlMovesExisting,
   directXmlAddEntryPoint,
   directXmlRemoveEntryPoint,
   directXmlRemoveDiagnosticSuppression,
   directXmlAddDiagnosticSuppression,
-  directXmlEnsureRelationProperties,
+  directXmlAddModuleReference,
+  directXmlRemoveModuleReference,
+  directXmlEnsureRelationProperties, directXmlModifyControlProperty, directXmlAddViewField, directXmlSetFormDataSourceInsertIfEmpty,
 } from './directXmlWriters.js';
+import { addMethodWithXmlFallback, removeMethodWithXmlFallback } from './methodXmlFallback.js';
+import { addReportParameter, refreshReportDataset } from './reportDesignXml.js';
 
 
 /**
@@ -340,37 +365,42 @@ export function preflightReplaceCode(
   content: string,
   oldCode: string,
   newCode: string,
+  methodName?: string,
 ): ReplaceCodeVerdict | null {
   const normOld = oldCode.replace(/\r\n/g, '\n');
   const normNew = newCode.replace(/\r\n/g, '\n');
   if (normOld.length === 0) return null;
 
-  const hits = occurrenceLines(content, normOld);
+  // Both the match count and the already-applied check look where the bridge acts: newCode
+  // in ANOTHER method is not this edit being done, and must not turn it into a no-op.
+  const inScope = (needle: string) => methodScopedLines(content, needle, methodName) ?? occurrenceLines(content, needle);
+  const hits = inScope(normOld);
+  const newHits = normNew.length > 0 ? inScope(normNew) : [];
 
   if (hits.length === 0) {
     // Not an error here — the bridge may still reach source this file-level view
     // cannot (form control overrides). But if the intended result is already
     // present, say THAT instead of letting "oldCode not found" imply the opposite.
-    if (normNew.length > 0 && content.includes(normNew)) {
+    if (newHits.length > 0) {
       return {
         kind: 'noop',
         message:
           `Nothing to do — the file already contains newCode ` +
-          `(line ${occurrenceLines(content, normNew)[0]}), and oldCode is not present. ` +
+          `(line ${newHits[0]}), and oldCode is not present. ` +
           `This edit has already been applied; do not retry it.`,
       };
     }
     return null;
   }
 
-  if (normNew.includes(normOld) && content.includes(normNew)) {
+  if (normNew.includes(normOld) && newHits.length > 0) {
     return {
       kind: 'noop',
       message:
         `Nothing to do — this edit is already applied, and repeating it would nest the text.\n` +
         `   oldCode  : ${JSON.stringify(normOld)}\n` +
         `   newCode  : ${JSON.stringify(normNew)}\n` +
-        `newCode is already in the file at line ${occurrenceLines(content, normNew)[0]}, and oldCode is a ` +
+        `newCode is already in the file at line ${newHits[0]}, and oldCode is a ` +
         `substring of it — so the ${hits.length} "match(es)" found ARE the newCode occurrence(s). ` +
         `Applying it would produce ${JSON.stringify(normNew.replace(normOld, normNew))}.\n` +
         `If you meant a different edit, pass a full-line oldCode with enough surrounding text to be unambiguous.`,
@@ -383,8 +413,8 @@ export function preflightReplaceCode(
       message:
         `⛔ replace-code refused — oldCode matches ${hits.length} times (lines ${hits.join(', ')}).\n` +
         `The bridge replaces EVERY occurrence, so this would edit all ${hits.length} of them. ` +
-        `Extend oldCode with surrounding lines until it identifies exactly one site, or scope the call ` +
-        `with methodName="<method>".`,
+        `Extend oldCode with surrounding lines until it identifies exactly one site` +
+        (methodName ? ` inside ${methodName}.` : `, or scope the call with methodName="<method>".`),
     };
   }
 
@@ -489,8 +519,9 @@ export const ModifyD365FileArgsSchema = z.object({
     'menu-item-display', 'menu-item-action', 'menu-item-output',
     'menu-item-display-extension', 'menu-item-action-extension', 'menu-item-output-extension',
     'menu', 'menu-extension',
-    'security-privilege', 'security-duty', 'security-role',
+    'security-privilege', 'security-duty', 'security-role', 'security-duty-extension', 'security-role-extension',
     'ignore-diagnostic-list',
+    'model-descriptor',
   ]).describe('Type of D365FO object'),
   objectName: z.string().optional().describe(
     'Name of the object to modify. Optional when filePath is provided — it is then ' +
@@ -510,11 +541,13 @@ export const ModifyD365FileArgsSchema = z.object({
     'add-data-source',
     'modify-property',
     'add-control', 'remove-control',
-    'add-entry-point', 'remove-entry-point',
+    'add-entry-point', 'remove-entry-point', 'add-duty', 'remove-duty', 'add-privilege', 'remove-privilege',
     'remove-diagnostic-suppression', 'add-diagnostic-suppression',
+    'add-module-reference', 'remove-module-reference',
     'add-enum-value', 'modify-enum-value', 'remove-enum-value',
-    'add-display-method', 'add-table-method', 'add-menu-item-to-menu',
+    'add-display-method', 'add-table-method', 'add-menu-item-to-menu', 'add-submenu', 'move-control', 'wrap-controls',
     'add-query-range', 'remove-query-range',
+    'report-design',
   ]).describe(
     'Operation to perform. ' +
     'replace-code REQUIRES parameters: oldCode (exact code to find) + newCode (replacement). ' +
@@ -578,6 +611,12 @@ export const ModifyD365FileArgsSchema = z.object({
     'Type of menu item to add: display (form), action (class), output (report). ' +
     'Used with add-menu-item-to-menu. Defaults to display.'
   ),
+  parentMenuElement: z.string().optional().describe(
+    'Submenu the item or submenu goes under (plain name, e.g. "Inquiries"). Used with add-menu-item-to-menu ' +
+    'and add-submenu; omit it for the top level.'
+  ),
+  submenuName: z.string().optional().describe('Name of the submenu to add. Used with add-submenu.'),
+  submenuLabel: z.string().optional().describe('Label id of the new submenu (e.g. "@MyModel:Rentals"). Used with add-submenu.'),
 
   // For add-control (form-extension only)
   controlName: z.string().optional().describe(
@@ -607,14 +646,15 @@ export const ModifyD365FileArgsSchema = z.object({
     'If omitted the tool auto-picks based on the EDT base type if controlDataField is provided.'
   ),
   controlLabel: z.string().optional().describe(
-    'Optional label for the new control (add-control). Becomes the control <Label>.'
+    'Caption of the new control (add-control); Label, Text or Caption by type.'
   ),
   positionType: z.string().optional().describe(
     'Optional positioning: AfterItem (needs previousSibling) | Begin | End. Omit to append at the ' +
     'end of the parent. Other values are refused — these are the ones D365FO metadata carries.'
   ),
   previousSibling: z.string().optional().describe(
-    'Name of the sibling control to position after. Implies positionType=AfterItem when that is omitted.'
+    'Name of the sibling control to position after. Implies positionType=AfterItem when that is omitted. ' +
+    'On a control the file already defines, add-control MOVES it there.'
   ),
   baseFormName: z.string().optional().describe(
     'Base form name used for auto-resolving parentControl when the extension name does not contain it. ' +
@@ -658,7 +698,7 @@ export const ModifyD365FileArgsSchema = z.object({
   fieldNewName: z.string().optional().describe('New name for the field (required for rename-field operation)'),
   fieldType: z.string().optional().describe('EDT name for the field (for add-field: required — pass the EDT name, e.g. "InventQty", "WHSZoneId"). For modify-field: new EDT to set.'),
   fieldBaseType: z.string().optional().describe(
-    'Base type that determines the XML element for add-field: String | Integer | Real | Date | DateTime | Int64 | GUID | Enum. ' +
+    'Base type that determines the XML element for add-field: String | Integer | Real | Date | DateTime | Int64 | GUID | Enum | Container. ' +
     'REQUIRED when fieldType is an EDT — pass the EDT base type so the correct AxTableFieldReal/AxTableFieldDate/… is used. ' +
     'Examples: fieldType="InventQty" fieldBaseType="Real"; fieldType="TransDate" fieldBaseType="Date"; fieldType="ItemId" fieldBaseType="String". ' +
     'Without this, all EDT fields default to AxTableFieldString which is WRONG for numeric/date types.'
@@ -667,7 +707,9 @@ export const ModifyD365FileArgsSchema = z.object({
   fieldLabel: z.string().optional().describe('Field label'),
   fieldHelpText: z.string().optional().describe('Field help text (modify-field).'),
   fieldEnumType: z.string().optional().describe('Enum name for an enum-typed field. On add-field this replaces fieldType entirely — it writes AxTableFieldEnum + EnumType and needs no EDT. Also settable later with modify-field.'),
+  fieldEnumValues: z.array(z.unknown()).optional().describe('add-field: values of the enum created when fieldEnumType does not exist (names or {name,label}).'),
   fieldStringSize: z.string().optional().describe('String size to set on the field (modify-field, for string-typed fields).'),
+  ...ENTITY_AND_FIELD_ZOD_PARAMS, ...FORM_STRUCTURE_ZOD_PARAMS,
   fields: z.array(z.object({
     name: z.string(),
     edt: z.string().optional(),
@@ -725,6 +767,7 @@ export const ModifyD365FileArgsSchema = z.object({
   relationCardinality: z.string().optional().describe('Cardinality on local side: ZeroMore | ZeroOne | ExactlyOne (default: ZeroMore).'),
   relatedTableCardinality: z.string().optional().describe('Cardinality on related side: ZeroMore | ZeroOne | ExactlyOne (default: ExactlyOne).'),
   relationshipType: z.string().optional().describe('Relationship type: Association | Composition | Aggregation | Link | Specialization (default: Association).'),
+  relationOnDelete: z.string().optional().describe('OnDelete for add-relation: None | Restricted | Cascade | CascadeRestricted. On a relation that already exists (table or table-extension) it sets only OnDelete.'),
 
   // For add-delete-action / remove-delete-action (table)
   deleteActionTable: z.string().optional().describe(
@@ -735,6 +778,10 @@ export const ModifyD365FileArgsSchema = z.object({
   ),
   deleteActionType: z.enum(DELETE_ACTION_TYPES).optional().describe(
     'None | Restricted (default) | Cascade | CascadeRestricted.'
+  ),
+  deleteActionRelation: z.string().optional().describe(
+    'Relation on this table the delete action follows. Without it xppbp reports ' +
+    'BPUpgradeMetadataDeleteAction ("has no explicit relation set").'
   ),
 
   // For add-field-group / remove-field-group / add-field-to-field-group (table, table-extension)
@@ -782,6 +829,10 @@ export const ModifyD365FileArgsSchema = z.object({
     'Correct+Create+Delete+Read+Update (plus Invoke on a ServiceOperation). Defaults to "view".'
   ),
 
+  // For add-/remove-duty and add-/remove-privilege (security role, duty, their extensions).
+  dutyName: z.string().optional().describe('add-duty / remove-duty: REQUIRED — the duty to reference, by AOT name.'),
+  privilegeName: z.string().optional().describe('add-privilege / remove-privilege: REQUIRED — the privilege to reference, by AOT name.'),
+
   // For remove-diagnostic-suppression (ignore-diagnostic-list).
   diagnosticPath: z.string().optional().describe(
     'remove-diagnostic-suppression: exact <Path> of the <Diagnostic> to remove (e.g. "dynamics://Form/MyForm").'
@@ -817,6 +868,13 @@ export const ModifyD365FileArgsSchema = z.object({
     'diagnosticElementName.'
   ),
 
+  // For add-module-reference / remove-module-reference (model-descriptor).
+  moduleReference: z.string().optional().describe(
+    'add-module-reference / remove-module-reference: REQUIRED — the module (package) name to add to or ' +
+    'remove from the descriptor\'s <ModuleReferences>, spelled exactly as its package folder is ' +
+    '(e.g. "ApplicationSuite", "Ledger", or an ISV package name).'
+  ),
+
   // For add-field-modification (table-extension only)
   // uses fieldName, fieldLabel, fieldMandatory (already defined above)
 
@@ -840,11 +898,47 @@ export const ModifyD365FileArgsSchema = z.object({
     'interval). Pass the two characters "" for the empty-string filter — a range with no value at all ' +
     'filters nothing and is not a shape D365FO ships.'
   ),
+  // ── report-design ─────────────────────────────────────────────────────────
+  // Declared here so a strict MCP client can send them: these are top-level keys,
+  // and an undeclared one is dropped before it reaches the handler.
+  reportAction: z.enum(['refresh-dataset', 'add-parameter']).optional().describe(
+    'report-design: which half to do. "refresh-dataset" copies the temp table fields into the ' +
+    'dataset (needs tableName); "add-parameter" declares a parameter and binds it (needs parameterName). ' +
+    'There is deliberately no "add-column" — that edits the RDL, whose failures surface only in the ' +
+    'SSRS renderer.'
+  ),
+  tableName: z.string().optional().describe(
+    'report-design(refresh-dataset): the temp table whose fields the dataset should carry. Read off ' +
+    'disk, so it must exist; only MISSING fields are added, never rewritten or removed.'
+  ),
+  datasetName: z.string().optional().describe(
+    'report-design: which dataset to act on. Optional when the report has exactly one — required when ' +
+    'it has several, because guessing puts the field on the wrong dataset.'
+  ),
+  parameterName: z.string().optional().describe(
+    'report-design(add-parameter): the parameter to declare and bind.'
+  ),
+  parameterDataType: z.string().optional().describe(
+    'report-design(add-parameter): .NET type name, default System.String. The vocabulary shipped ' +
+    'reports use is System.String / System.Boolean / System.DateTime / System.Int32 / System.Int64.'
+  ),
+  parameterHidden: z.boolean().optional().describe(
+    'report-design(add-parameter): true writes <UserVisibility>Hidden</UserVisibility>. Leave it off ' +
+    'for a VISIBLE parameter — there is no "Visible" value in any of the 8,977 shipped parameters, a ' +
+    'visible one omits the element, and an unknown value is dropped silently.'
+  ),
+  promptString: z.string().optional().describe(
+    'report-design(add-parameter): the dialog caption. Pass a LABEL id ("@MyModel:FromDate") — it is ' +
+    'user-visible text in metadata, which no BP rule checks.'
+  ),
   joinSource: z.string().optional().describe(
     'Optional name of an existing data source on the form to join the new data source to (add-data-source).'
   ),
   linkType: z.string().optional().describe(
     'Optional join/link type when joinSource is set (add-data-source): InnerJoin | OuterJoin | ExistJoin | NotExistJoin | Delayed | Active | Passive.'
+  ),
+  insertIfEmpty: z.boolean().optional().describe(
+    'add-data-source on a form/form-extension: false writes <InsertIfEmpty>No</InsertIfEmpty> (no empty record is created when the data source has none). Omitted = platform default (Yes).'
   ),
 
   // For add-field on data-entity-extension: the mapped field's source binding.
@@ -860,7 +954,8 @@ export const ModifyD365FileArgsSchema = z.object({
   propertyPath: z.string().optional().describe(
     'Property name to set. ' +
     'For tables (AxTable): TableGroup, TitleField1, TitleField2, TableType (TempDB/RegularTable/InMemory), ' +
-    'CacheLookup, ClusteredIndex, PrimaryIndex, SaveDataPerCompany, Label, HelpText, Extends, SystemTable. ' +
+    'CacheLookup, ClusteredIndex, PrimaryIndex, SaveDataPerCompany, Label, HelpText, Extends, SystemTable, ' +
+    'OperationalDomain, SubscriberAccessLevel (also on menu items; values in the modify-property op-spec). ' +
     'For table-extensions (AxTableExtension): properties are stored inside <PropertyModifications> as ' +
     '<AxPropertyModification> entries. Supported: Label, HelpText, TableGroup, CacheLookup, TitleField1, TitleField2, ' +
     'ClusteredIndex, PrimaryIndex, SaveDataPerCompany, TableType, SystemTable, ' +
@@ -1164,12 +1259,47 @@ export interface ModifyOutcome {
    * model guards and the direct-XML fallbacks all still apply.
    */
   createExtensionFirst?: { objectType: string; objectName: string };
+  /**
+   * Set by the dispatcher once it has created that extension. An atomic batch restores
+   * a file to its bytes before the batch's first write to it, which for a file this
+   * call created is the empty extension, not "nothing": the rollback has to say so.
+   */
+  createdExtension?: { objectType: string; objectName: string; filePath: string };
+  /**
+   * The bridge declined this operation and wrote nothing (an element of that
+   * name is already there). The call did not fail, so it is not counted as a
+   * failure — but it must not be counted as applied either, which is what
+   * "3/3 operation(s) applied" did for three writes that never landed.
+   */
+  skipped?: boolean;
+  /** Set by an atomic operations[] batch: capture the target's bytes before the write. */
+  captureOriginal?: boolean;
+  /** The target's raw bytes before this operation (null: unreadable), when captureOriginal. */
+  originalBytes?: Buffer | null;
 }
 
 export async function modifyD365FileTool(
   request: CallToolRequest,
   context: XppServerContext,
   outcome?: ModifyOutcome,
+) {
+  const backup: BackupSlot = {};
+  const result = await runModify(request, context, outcome, backup);
+  // Every path that returns before the success response — a refusal, a bridge
+  // error, a throw — lands here with the backup still pending.
+  if (backup.pending && !backup.settled) {
+    const note = await settleFailedModification(backup.pending);
+    const first = result.content[0];
+    if (note && first?.type === 'text') first.text += note;
+  }
+  return result;
+}
+
+async function runModify(
+  request: CallToolRequest,
+  context: XppServerContext,
+  outcome: ModifyOutcome | undefined,
+  backup: BackupSlot,
 ) {
   const timer = createPhaseTimer();
   try {
@@ -1187,7 +1317,7 @@ export async function modifyD365FileTool(
     // told it was dropped. Measured on the NORMALISED keys, so a key that has
     // just been corrected is not also reported as ignored.
     const rawArgs = normalized.args;
-    const providedKeys = Object.keys(rawArgs).filter(k => rawArgs[k] !== undefined);
+    const providedKeys = Object.keys(rawArgs).filter(k => rawArgs[k] !== undefined && !isPublishedDefault(k, rawArgs[k]));
     const ignoredParams = findIgnoredParams(String(args.operation), providedKeys);
     const ignoredParamsWarning = renderIgnoredParamsWarning(String(args.operation), ignoredParams);
 
@@ -1212,8 +1342,8 @@ export async function modifyD365FileTool(
 
     // Decode XML entities in X++ payloads. An AI that copied entity-encoded code (an
     // SSRS <Text> block, or escaped doc comments like "/// &lt;summary&gt;") sends
-    // &lt;/&gt;/&amp;/&quot;/&apos;; the serializer would otherwise write them literally
-    // into the source. No-op for clean X++ — literal <, >, && and " are not entities.
+    // &lt;/&gt;/&amp;/&quot;/&apos;. Real X++ round-trips unchanged: a doc comment's
+    // P&amp;L and markup in string literals stay as written (see utils/xmlEscape.ts).
     if (args.sourceCode) args.sourceCode = decodeXmlEntitiesFromXppSource(args.sourceCode);
     if ((args as any).methodCode) (args as any).methodCode = decodeXmlEntitiesFromXppSource((args as any).methodCode);
     if (args.newCode) args.newCode = decodeXmlEntitiesFromXppSource(args.newCode);
@@ -1225,7 +1355,17 @@ export async function modifyD365FileTool(
     if (!args.objectName) {
       if (args.filePath) {
         (args as any).objectName = path.win32.basename(args.filePath, '.xml');
-      } else {
+      } else if (args.objectType === 'model-descriptor') {
+        // A descriptor has no name of its own — the file is <Model>.xml, so the
+        // model IS the object name. Requiring it to be repeated as objectName
+        // would be the only place in this tool where the caller spells one value
+        // twice, and getting them to disagree is a refusal, not a write.
+        (args as any).objectName =
+          (args.modelName && args.modelName !== 'any' ? args.modelName : null)
+          || getConfigManager().getModelName()
+          || undefined;
+      }
+      if (!(args as any).objectName) {
         return {
           content: [{
             type: 'text',
@@ -1236,9 +1376,22 @@ export async function modifyD365FileTool(
       }
     }
 
+    const securityRefusal = securityReferenceTypeRefusal(String(args.operation), args.objectType);
+    if (securityRefusal) return { content: [{ type: 'text', text: securityRefusal }], isError: true };
+
     // Grounding enforcement: modifying an extension changes the behaviour of an
     // existing base object — when GROUNDING_ENFORCE=true the model must prove
     // (via prepare_change) that it inspected the real object first.
+    //
+    // objectType="model-descriptor" is DELIBERATELY not gated, the same way
+    // ignore-diagnostic-list is not. Grounding asks the agent to prove it read a
+    // base object before changing that object's behaviour, and `prepare` has no
+    // mode that produces a token for a descriptor — there is no base object, no
+    // signature and no CoC eligibility to inspect. Gating it would make every
+    // descriptor edit unreachable under GROUNDING_ENFORCE=true, which is exactly
+    // the hand-edited-XML hole this operation closes. What DOES gate it is the
+    // containment + cross-model guard below: only the active model's own
+    // descriptor is writable.
     if (args.objectType.endsWith('-extension')) {
       const groundingError = enforceGrounding(
         args.groundingToken,
@@ -1359,12 +1512,17 @@ export async function modifyD365FileTool(
       // null → form not found or no match; proceed with original value (compiler will catch it)
     }
 
+    // A move (see addControlMovesExisting) uses neither argument the pre-flights below judge.
+    const isControlMove = operation === 'add-control'
+      && await addControlMovesExisting(args as any, objectType, objectName, explicitFilePath, symbolIndex);
+
     // ── DataGroup pre-flight for add-control ──────────────────────────────────
     // A parent carrying <DataGroup> is filled by the compiler from that table
     // field group. A hand-added bound control there duplicates the generated
     // one — an error that exists only after compilation, so it cannot be found
     // by inspecting the XML on disk.
     if (
+      !isControlMove &&
       operation === 'add-control' &&
       (objectType === 'form' || objectType === 'form-extension') &&
       args.parentControl &&
@@ -1427,6 +1585,7 @@ export async function modifyD365FileTool(
     // verify the new control's type is allowed there. Blocking when
     // FORM_PATTERN_ENFORCE is enabled (default); advisory note otherwise.
     if (
+      !isControlMove &&
       operation === 'add-control' &&
       (objectType === 'form' || objectType === 'form-extension') &&
       args.parentControl &&
@@ -1478,7 +1637,33 @@ export async function modifyD365FileTool(
       objectType === 'ignore-diagnostic-list' && operation === 'add-diagnostic-suppression';
 
     // 1. Find the file
-    let filePath = await findD365File(symbolIndex, objectType, objectName, modelName, workspacePath, explicitFilePath, args.packagePath);
+    //
+    // A descriptor is not in the symbol index (it is not an AOT object) and does
+    // not live at the AOT layout findD365File searches, so it gets its own
+    // resolver. An explicit filePath still wins, as everywhere else.
+    let filePath: string | null;
+    if (objectType === 'model-descriptor') {
+      if (explicitFilePath) {
+        filePath = explicitFilePath;
+      } else {
+        const found = await findModelDescriptorPath(modelName || objectName, args.packagePath);
+        filePath = found?.filePath ?? null;
+        if (!filePath) {
+          throw new Error(
+            `No descriptor found for model "${modelName || objectName}".\n\n` +
+            `A descriptor lives at <root>\\<Package>\\Descriptor\\<Model>.xml and is NOT created ` +
+            `here — a model without one is a wrong model name or a packages root this server is not ` +
+            `configured for, not a model waiting to be given a manifest.\n` +
+            `  1. Check the model name (get_workspace_info reports the configured one).\n` +
+            `  2. Pass packagePath="<root that contains the package>" if the metadata lives outside ` +
+            `the configured PackagesLocalDirectory.\n` +
+            `  3. Pass filePath="<...>\\Descriptor\\<Model>.xml" to bypass lookup.`,
+          );
+        }
+      }
+    } else {
+      filePath = await findD365File(symbolIndex, objectType, objectName, modelName, workspacePath, explicitFilePath, args.packagePath);
+    }
 
     // Lookup gates every candidate on existence, so for that one operation a miss
     // is the ordinary first-suppression case rather than a failure. Fall back to
@@ -1544,7 +1729,10 @@ export async function modifyD365FileTool(
     //     honored as an allowed root — findD365File already resolves against it, so the
     //     containment list must include it too or valid writes get wrongly rejected.
     const extraRoots = args.packagePath ? [args.packagePath] : undefined;
-    const containment = await assertWritePathAllowed(filePath, modelName, { extraRoots });
+    const containment = await assertWritePathAllowed(filePath, modelName, {
+      extraRoots,
+      allowDescriptor: objectType === 'model-descriptor',
+    });
     if (!containment.ok) {
       throw new Error(containment.reason || 'Path containment check failed');
     }
@@ -1565,7 +1753,27 @@ export async function modifyD365FileTool(
           `To extend a standard object, create an extension instead:\n` +
           `  • Table: d365fo_file(action="create", objectType="table-extension", objectName="${objectName}.${configuredModel || 'YourModel'}Extension")\n` +
           `  • Class: d365fo_file(action="create", objectType="class-extension", objectName="${objectName}_Extension")\n` +
-          `  • Form:  d365fo_file(action="create", objectType="form-extension", objectName="${objectName}.${configuredModel || 'YourModel'}Extension")`
+          `  • Form:  d365fo_file(action="create", objectType="form-extension", objectName="${objectName}.${configuredModel || 'YourModel'}Extension")\n` +
+          `  • Role / duty: objectType="security-role-extension" / "security-duty-extension", same objectName form`
+        );
+      }
+    }
+
+    // 1b-i. The same ownership guard for a descriptor, which 1b cannot see:
+    //       extractModelFromFilePath keys on the `/<Model>/Ax<Type>/` segment an
+    //       AOT path has and a descriptor path does not, so it returns null here
+    //       and 1b stands down — leaving ApplicationSuite's own manifest writable.
+    //       The model a descriptor describes is its own basename, which
+    //       assertWritePathAllowed has already put in modelSegment.
+    if (objectType === 'model-descriptor') {
+      const descriptorModel = containment.modelSegment ?? objectName;
+      if (isStandardModel(descriptorModel) && (!modelName || modelName !== descriptorModel)) {
+        throw new Error(
+          `⛔ Refusing to modify the descriptor of standard Microsoft model "${descriptorModel}".\n\n` +
+          `Module references are declared by the model that NEEDS them. To use a type from ` +
+          `"${descriptorModel}", add "${descriptorModel}" to YOUR model's <ModuleReferences> instead:\n` +
+          `  d365fo_file(action="modify", objectType="model-descriptor", modelName="<YourModel>", ` +
+          `operation="add-module-reference", params: { moduleReference: "${descriptorModel}" })`,
         );
       }
     }
@@ -1591,6 +1799,7 @@ export async function modifyD365FileTool(
       activeModel,
       toolSwitchedModel: getConfigManager().getToolProjectSwitch()?.forcedModel ?? null,
       action: 'modify' as const,
+      dependency: await resolveModelDependency(owningModel, activeModel, filePath),
       existingExtensions: findExtensionsInModel(
         symbolIndex,
         baseObjectOf(objectName, objectType),
@@ -1639,12 +1848,11 @@ export async function modifyD365FileTool(
       }
     }
 
-    // 3. Create backup of the actual XML file. When the target is NOT inside a
-    //    git work tree, the documented undo path (undo_last_modification →
-    //    git checkout) cannot revert the change — force a backup even with
-    //    createBackup=false so a bad modify is never unrecoverable. Skipped
-    //    outright when the file does not exist yet: there is nothing to back up.
-    const backupNote = targetFileExists ? await ensureRecoverableModification(actualFilePath, createBackup) : '';
+    // 3. Back up the file before the operation runs (planRecoverableModification
+    //    decides whether one is needed). Settled below on success, in
+    //    modifyD365FileTool on failure — a call that changed nothing keeps no copy.
+    //    Skipped outright when the file does not exist yet: nothing to back up.
+    backup.pending = targetFileExists ? await planRecoverableModification(actualFilePath, createBackup) : null;
 
     // 3b. Derive the authoritative object name from the resolved file path.
     //     The caller may pass objectName="RentEquipment" while the file on disk
@@ -1738,10 +1946,21 @@ export async function modifyD365FileTool(
     // trip plus a full rebuild. Free when no write is outstanding.
     await timer.time('provider refresh (pending writes)', () => debouncedRefresh.flush());
 
-    let bridgeResult: { success: boolean; message: string; viaXmlFallback?: boolean } | null = null;
+    let bridgeResult: { success: boolean; message: string; viaXmlFallback?: boolean; skipped?: boolean } | null = null;
     /** File content captured before a replace-code, to diff the reply against. */
     let replaceCodeBefore: string | null = null;
+    /**
+     * The whole file as it stood before this operation, for the preservation
+     * guard below. Read once, and only for the XML shapes it can reason about —
+     * see preserveMetadataElements.ts for why a write that drops a property
+     * nobody asked about has to be caught here rather than at the next build.
+     */
+    const preImage: string | null = await timer.time('pre-write image',
+      async () => readForMatching(actualFilePath).catch(() => null));
+    if (outcome?.captureOriginal && outcome.originalBytes === undefined) outcome.originalBytes = await fs.readFile(actualFilePath).catch(() => null);
     let _bridgeRetried = false;
+    const addMethodOrXml = (methodName: string, source: string) =>
+      addMethodWithXmlFallback(context.bridge, objectType, objectName, actualFilePath, methodName, source);
     // Retry loop: on the first null result with all required params present,
     // refresh the bridge provider (picks up objects created this session) and
     // re-run the operation once. Max 1 auto-refresh retry (_bridgeRetried guard).
@@ -1762,7 +1981,8 @@ export async function modifyD365FileTool(
 
           if (bodies.length > 1) {
             const added: string[] = [];
-            let lastResult: { success: boolean; message: string } | null = null;
+            let lastResult: { success: boolean; message: string; viaXmlFallback?: boolean } | null = null;
+            let failed = false;
             for (const body of bodies) {
               const mName = extractMethodNameFromSource(body);
               if (!mName) {
@@ -1781,26 +2001,33 @@ export async function modifyD365FileTool(
                   `Ensure each method has a complete signature (e.g. "public void foo()").`,
                 );
               }
-              lastResult = await bridgeAddMethod(context.bridge, objectType, objectName, mName, body);
+              lastResult = await addMethodOrXml(mName, body);
               if (!lastResult) {
                 throw new Error(
                   `Bridge add-method failed for '${mName}' (${added.length} of ${bodies.length} method(s) added successfully: ${added.join(', ') || 'none'}).`,
                 );
               }
+              // Stop at the first refusal and hand it to the shared failure path
+              // with its own message — summarising it as "Added N methods" made a
+              // failed write read as a list of successes.
+              if (!lastResult.success) {
+                failed = true;
+                bridgeResult = {
+                  ...lastResult,
+                  message: `${lastResult.message} ('${mName}'; ${added.length} of ${bodies.length} method(s) added before it: ${added.join(', ') || 'none'})`,
+                };
+                break;
+              }
               added.push(mName);
             }
             // Summarize as a single result for the downstream success message.
-            bridgeResult = lastResult
-              ? { ...lastResult, message: `Added ${added.length} methods: ${added.join(', ')}` }
-              : null;
+            if (!failed) {
+              bridgeResult = lastResult
+                ? { ...lastResult, message: `Added ${added.length} methods: ${added.join(', ')}` }
+                : null;
+            }
           } else if (args.methodName) {
-            bridgeResult = await bridgeAddMethod(
-              context.bridge,
-              objectType,
-              objectName,
-              args.methodName,
-              methodSource,
-            );
+            bridgeResult = await addMethodOrXml(args.methodName, methodSource);
           }
         }
         break;
@@ -1819,13 +2046,7 @@ export async function modifyD365FileTool(
             `\`${(args as any).displayMethodReturnEdt}\` (stub — fill in the computation).`;
         }
         if (methodName && methodSource) {
-          bridgeResult = await bridgeAddMethod(
-            context.bridge,
-            objectType,
-            objectName,
-            methodName,
-            methodSource,
-          );
+          bridgeResult = await addMethodOrXml(methodName, methodSource);
         }
         break;
       }
@@ -1854,23 +2075,14 @@ export async function modifyD365FileTool(
           methodName = (args as any).tableMethodType as string;
         }
         if (methodName && methodSource) {
-          bridgeResult = await bridgeAddMethod(
-            context.bridge,
-            objectType,
-            objectName,
-            methodName,
-            methodSource,
-          );
+          bridgeResult = await addMethodOrXml(methodName, methodSource);
         }
         break;
       }
       case 'remove-method': {
         if (args.methodName) {
-          bridgeResult = await bridgeRemoveMethod(
-            context.bridge,
-            objectType,
-            objectName,
-            args.methodName,
+          bridgeResult = await removeMethodWithXmlFallback(
+            context.bridge, objectType, objectName, actualFilePath, args.methodName,
           );
         }
         break;
@@ -1925,6 +2137,48 @@ export async function modifyD365FileTool(
           }
           break;
         }
+        // A data-entity's own mapped field (the bridge only maps fields on an EXTENSION).
+        if (objectType === 'data-entity' && args.fieldName) {
+          const bindingError = entityAddFieldBindingError(args as any);
+          if (bindingError) return { content: [{ type: 'text', text: bindingError }], isError: true };
+          bridgeResult = await entityAddField(actualFilePath, args as any);
+          break;
+        }
+        // A view field is an AxViewFieldBound: a field of one of the view's data
+        // sources, with no EDT of its own. Views used to fall through to the table
+        // path below — dataField/dataSource were refused as "data-entity only", and
+        // fieldType reached the bridge, whose AddField resolves tables only.
+        if (objectType === 'view' && args.fieldName) {
+          const dataSource = ((args as any).dataSource as string | undefined)?.trim();
+          const dataField = ((args as any).dataField as string | undefined)?.trim() || args.fieldName;
+          if (!dataSource) {
+            return {
+              content: [{
+                type: 'text',
+                text:
+                  `❌ add-field on a view needs dataSource — nothing was written.\n` +
+                  `A view field has no EDT of its own: it binds fieldName to dataField (default: fieldName) ` +
+                  `on dataSource, one of the view's data sources.` +
+                  (args.fieldType || (args as any).fieldEnumType
+                    ? ` fieldType/fieldEnumType do not apply to a view field.` : '') +
+                  `\n\n${renderOpSpec('add-field')}`,
+              }],
+              isError: true,
+            };
+          }
+          const bad = [args.fieldName, dataField, dataSource].find(v => !/^[A-Za-z_]\w*$/.test(v));
+          if (bad) {
+            return {
+              content: [{ type: 'text', text: `❌ "${bad}" is not a valid AOT name — nothing was written.` }],
+              isError: true,
+            };
+          }
+          bridgeResult = viaXmlFallback(
+            await directXmlAddViewField(actualFilePath, args.fieldName, dataField, dataSource, args.fieldLabel),
+          );
+          break;
+        }
+
         // Everything else is an AxTableField. `required` on add-field is only fieldName
         // (the mapped-field path above has no fieldType at all), so the type-specific half
         // of the contract is enforced here instead of silently falling through to a null
@@ -1976,6 +2230,29 @@ export async function modifyD365FileTool(
           }
         }
 
+        // Container field with NO EDT — the minority spelling (52 of 332 shipped
+        // container fields; the other 280 name a container EDT and never reach here,
+        // the ladder below resolves AxEdtContainer on its own). `container` is a
+        // primitive, never an EDT name, so it used to be refused with "extended data
+        // type 'Container' does not exist — create the EDT first". The bridge has
+        // handled it all along; only this side never routed to it. See
+        // tests/tools/addFieldContainer.test.ts for the census and the BP cost.
+        const containerRequested =
+          /^container$/i.test((((args as Record<string, unknown>).fieldBaseType as string | undefined) ?? '').trim())
+          || /^container$/i.test((args.fieldType ?? '').trim());
+        if (args.fieldName && containerRequested && !enumTypeArg) {
+          bridgeResult = await bridgeAddField(
+            context.bridge,
+            objectName,
+            args.fieldName,
+            'Container',
+            undefined,           // a container field takes no EDT
+            args.fieldMandatory,
+            args.fieldLabel,
+          );
+          break;
+        }
+
         if (args.fieldName && !args.fieldType && !enumTypeArg) {
           const mappedOnly = (args as any).dataField || (args as any).dataSource;
           return {
@@ -1987,8 +2264,8 @@ export async function modifyD365FileTool(
                     `objectType="${objectType}" — nothing was written.\n` +
                     `On a table or table-extension a field needs fieldType (its EDT), or ` +
                     `fieldEnumType for an enum field.\n`
-                  : `❌ add-field on objectType="${objectType}" requires fieldType (the EDT), or ` +
-                    `fieldEnumType for an enum field — nothing was written.\n`) +
+                  : `❌ add-field on objectType="${objectType}" requires fieldType (the EDT), ` +
+                    `fieldEnumType for an enum field, or fieldBaseType="Container" for a container field — nothing was written.\n`) +
                 `\n${renderOpSpec('add-field')}`,
             }],
             isError: true,
@@ -2013,7 +2290,8 @@ export async function modifyD365FileTool(
           // enumType parameter, while ModifyField does. Doing it here keeps this a
           // single tool call for the caller AND works with the bridge already deployed —
           // no rebuild, which is the part that silently keeps the old binary.
-          if (bridgeResult?.success) {
+          // Never after a skip: the rollback below would delete the EXISTING field.
+          if (bridgeResult?.success && !bridgeResult.skipped) {
             const enumSet = await bridgeModifyField(
               context.bridge,
               objectName,
@@ -2023,10 +2301,10 @@ export async function modifyD365FileTool(
             if (enumSet && !enumSet.success) {
               // Undo the half-written field. Two calls are not atomic, and what
               // they can leave behind — an AxTableFieldEnum with no enum — is a
-              // field the caller did not ask for. Worse, the bridge's AddField
-              // does not check for an existing field, so an agent that reads
-              // "failed" and simply repeats the call ends up with the field
-              // twice. Rolling back restores the pre-call state, which is the
+              // field the caller did not ask for. (AddField now skips a field that
+              // exists, so a repeat no longer adds it twice, and the skip guard
+              // above keeps this rollback off an existing field.) Rolling back
+              // restores the pre-call state, which is the
               // only state a failed operation may leave.
               const undone = await bridgeRemoveField(context.bridge, objectName, args.fieldName);
               bridgeResult = {
@@ -2082,22 +2360,7 @@ export async function modifyD365FileTool(
         break;
       }
       case 'modify-field': {
-        if (args.fieldName) {
-          // Map the field-* params onto the bare prop keys the bridge expects.
-          const fieldProps: Record<string, string> = {};
-          if ((args as any).fieldLabel) fieldProps.label = (args as any).fieldLabel;
-          if ((args as any).fieldHelpText) fieldProps.helpText = (args as any).fieldHelpText;
-          if ((args as any).fieldMandatory !== undefined) fieldProps.mandatory = String((args as any).fieldMandatory);
-          if ((args as any).fieldType) fieldProps.edt = (args as any).fieldType;
-          if ((args as any).fieldEnumType) fieldProps.enumType = (args as any).fieldEnumType;
-          if ((args as any).fieldStringSize) fieldProps.stringSize = String((args as any).fieldStringSize);
-          bridgeResult = await bridgeModifyField(
-            context.bridge,
-            objectName,
-            args.fieldName,
-            Object.keys(fieldProps).length > 0 ? fieldProps : undefined,
-          );
-        }
+        if (args.fieldName) bridgeResult = await modifyFieldOp(context.bridge, objectName, actualFilePath, args as any, symbolIndex);
         break;
       }
       case 'rename-field': {
@@ -2185,8 +2448,8 @@ export async function modifyD365FileTool(
             if (xmlFallbackResult) bridgeResult = viaXmlFallback(xmlFallbackResult);
           }
           // Valid-time-state key/mode live outside what the bridge's AddIndex knows —
-          // stamp them into the on-disk XML once the index exists (either path).
-          if (bridgeResult?.success) {
+          // stamp them into the on-disk XML once the index exists (either path, not a skip).
+          if (bridgeResult?.success && !bridgeResult.skipped) {
             const vtsResult = await directXmlSetIndexValidTimeState(
               actualFilePath,
               (args as any).indexName,
@@ -2260,6 +2523,8 @@ export async function modifyD365FileTool(
         break;
       }
       case 'add-relation': {
+        const onDel = (args as any).relationOnDelete && (args as any).relationName ? await directXmlSetRelationOnDelete(actualFilePath, objectName, (args as any).relationName, (args as any).relationOnDelete) : null;
+        if (onDel) { if (!onDel.success) return { content: [{ type: 'text', text: onDel.message }], isError: true }; bridgeResult = viaXmlFallback(onDel); break; }
         if ((args as any).relationName && (args as any).relatedTable) {
           // relationConstraints is documented as [{ fieldName, relatedFieldName }], but the
           // bridge/C# WriteRelationConstraint deserializes the JSON keys { field, relatedField }.
@@ -2296,7 +2561,7 @@ export async function modifyD365FileTool(
           // The on-disk writer stays as the fallback for an OLD bridge binary, which
           // ignores the new params without complaint; it no-ops when the properties are
           // already present, so the bridge path costs one file read.
-          if (bridgeResult?.success && !(bridgeResult as any).propertiesWritten) {
+          if (bridgeResult?.success && !bridgeResult.skipped && !(bridgeResult as any).propertiesWritten) {
             const relProps = await directXmlEnsureRelationProperties(
               actualFilePath,
               (args as any).relationName,
@@ -2311,6 +2576,8 @@ export async function modifyD365FileTool(
               };
             }
           }
+          const newOnDel = bridgeResult?.success && (args as any).relationOnDelete ? await directXmlSetRelationOnDelete(actualFilePath, objectName, (args as any).relationName, (args as any).relationOnDelete) : null;
+          if (newOnDel && bridgeResult) bridgeResult = { ...bridgeResult, success: newOnDel.success, message: `${bridgeResult.message}\n${newOnDel.message}` };
         }
         break;
       }
@@ -2335,6 +2602,7 @@ export async function modifyD365FileTool(
             daName,
             (args as any).deleteActionTable,
             (args as any).deleteActionType,
+            (args as any).deleteActionRelation,
           ));
         }
         break;
@@ -2414,6 +2682,11 @@ export async function modifyD365FileTool(
       }
       case 'modify-property': {
         if (args.propertyPath && args.propertyValue !== undefined) {
+          // OperationalDomain / SubscriberAccessLevel on a table or menu item: XML only, never the bridge.
+          const bpWrite = await directXmlSetBpAccessProperty(actualFilePath, objectType, objectName, args.propertyPath, args.propertyValue);
+          if (bpWrite) { if (!bpWrite.success) return { content: [{ type: 'text', text: bpWrite.message }], isError: true }; bridgeResult = viaXmlFallback(bpWrite); break; }
+          const own = await directXmlModifyControlProperty(actualFilePath, objectType, objectName, args.propertyPath, String(args.propertyValue), (args as { controlName?: string }).controlName);
+          if (own) { bridgeResult = viaXmlFallback(own); break; } // a control this file defines (own form, or one an extension adds)
           // ── Form extension targeting a BASE-FORM control ─────────────────────
           // Must run BEFORE the bridge: a control-level request handed to the
           // generic property writer lands in the extension's ROOT
@@ -2545,11 +2818,13 @@ export async function modifyD365FileTool(
           const beforeContent = await readForMatching(actualFilePath);
           if (beforeContent !== null) {
             replaceCodeBefore = beforeContent;
-            const verdict = preflightReplaceCode(beforeContent, args.oldCode!, args.newCode!);
+            const verdict = preflightReplaceCode(beforeContent, args.oldCode!, args.newCode!, args.methodName);
             if (verdict?.kind === 'refuse') throw new Error(verdict.message);
             if (verdict?.kind === 'noop') {
               // An already-correct file is a success; "oldCode not found" would
-              // read as "the file is still wrong" and invite a retry.
+              // read as "the file is still wrong" and invite a retry. Nothing was
+              // written, so a batch must count it as skipped, not applied.
+              if (outcome) outcome.skipped = true;
               return {
                 content: [{
                   type: 'text',
@@ -2561,14 +2836,15 @@ export async function modifyD365FileTool(
             }
           }
 
-          // Try bridge first
+          // Try bridge first, in the file's own line endings: it matches with Contains.
+          const eol = await readFileEol(actualFilePath);
           bridgeResult = await bridgeReplaceCode(
             context.bridge,
             objectType,
             objectName,
             args.methodName,
-            args.oldCode!,
-            args.newCode!,
+            withEol(args.oldCode!, eol),
+            withEol(args.newCode!, eol),
           );
 
           // Fallback: if bridge returns null (unsupported type or not connected)
@@ -2579,6 +2855,7 @@ export async function modifyD365FileTool(
             const xmlFallbackResult = await directXmlReplaceCode(
               actualFilePath, args.oldCode!, args.newCode!,
               describeBridgeFallbackReason(context.bridge, objectType, 'replace-code', bridgeResult),
+              args.methodName,
             );
             if (xmlFallbackResult) {
               bridgeResult = viaXmlFallback(xmlFallbackResult);
@@ -2601,7 +2878,7 @@ export async function modifyD365FileTool(
             context.bridge,
             objectName,
             (args as any).enumValueName,
-            (args as any).enumValueInt ?? 0,
+            (args as any).enumValueInt ?? (objectType === 'enum' ? nextEnumValue(await readForMatching(actualFilePath)) : 0),
             (args as any).enumValueLabel,
             (args as any).enumValueCountryRegionCodes,
           );
@@ -2651,7 +2928,8 @@ export async function modifyD365FileTool(
           const isFormExtension = objectType === 'form-extension';
 
           if (!isFormExtension) {
-            bridgeResult = await bridgeAddControl(
+            // The bridge appends; addBaseFormControl moves the control to previousSibling/positionType.
+            bridgeResult = await addBaseFormControl(actualFilePath, args as any, () => bridgeAddControl(
               context.bridge,
               objectName,
               (args as any).controlName,
@@ -2660,7 +2938,7 @@ export async function modifyD365FileTool(
               (args as any).controlDataSource,
               (args as any).controlDataField,
               (args as any).controlLabel,
-            );
+            ));
           }
 
           if (isFormExtension && (!bridgeResult || !bridgeResult.success)) {
@@ -2674,6 +2952,7 @@ export async function modifyD365FileTool(
               (args as any).controlLabel,
               (args as any).previousSibling,
               (args as any).positionType,
+              args as any,
             );
             if (xmlFallbackResult) bridgeResult = viaXmlFallback(xmlFallbackResult);
           }
@@ -2720,6 +2999,13 @@ export async function modifyD365FileTool(
         }
         break;
       }
+      case 'add-duty': case 'remove-duty': case 'add-privilege': case 'remove-privilege': {
+        // Security objects have no bridge write path at all (see the writer).
+        bridgeResult = viaXmlFallback(await applySecurityReferenceOperation(actualFilePath, operation, args, {
+          objectType, symbolIndex, baseNames: baseObjectNameCandidates(objectName, modelName),
+        }));
+        break;
+      }
       case 'remove-diagnostic-suppression': {
         // Not an AOT object at all — no bridge write path exists (see the writer).
         const diagnosticPath = (args as any).diagnosticPath;
@@ -2747,7 +3033,62 @@ export async function modifyD365FileTool(
         }
         break;
       }
+      case 'add-module-reference':
+      case 'remove-module-reference': {
+        // Not an AOT object at all — no bridge write path exists (see the writer).
+        //
+        // The objectType is re-checked here, and not left to canBridgeModify:
+        // that gate is `op ∈ OPS && (type ∈ TYPES || pair)`, so an operation
+        // listed for the XML-only pair is ALSO admitted on every ordinary bridge
+        // type. Without this, add-module-reference against a table would reach
+        // the writer, be refused for having no <ModuleReferences> element, and
+        // report the descriptor's message about a table — true, and useless.
+        if (objectType !== 'model-descriptor') {
+          bridgeResult = viaXmlFallback({
+            success: false,
+            message:
+              `'${operation}' applies to objectType="model-descriptor" only — it edits a model's ` +
+              `<ModuleReferences>, which a ${objectType} does not have. ` +
+              `Re-run with objectType="model-descriptor" and modelName="<the model that needs the reference>".`,
+          });
+          break;
+        }
+        const moduleRef = String((args as any).moduleReference ?? '').trim();
+        if (!isValidModuleReferenceName(moduleRef)) {
+          // Refused before the existence probe, which would otherwise join an
+          // arbitrary string onto every packages root.
+          bridgeResult = viaXmlFallback({
+            success: false,
+            message:
+              `${operation} needs params.moduleReference spelled exactly as a package folder is ` +
+              `(letters, digits, '_', '-' or '.', no spaces) — got ${JSON.stringify((args as any).moduleReference ?? null)}. ` +
+              `Nothing was written.`,
+          });
+        } else {
+          bridgeResult = operation === 'add-module-reference'
+            ? viaXmlFallback(await directXmlAddModuleReference(
+                actualFilePath, moduleRef, await moduleExistenceNote(moduleRef, args.packagePath),
+              ))
+            : viaXmlFallback(await directXmlRemoveModuleReference(actualFilePath, moduleRef));
+        }
+        break;
+      }
       case 'add-data-source': {
+        // InsertIfEmpty is a FORM data-source property: on a query, a view or an entity
+        // the data source would be added and the setter would then report it "not
+        // found" (or, on an entity, never run) — refuse before anything is written instead.
+        if ((args as any).insertIfEmpty !== undefined && objectType !== 'form' && objectType !== 'form-extension') {
+          bridgeResult = {
+            success: false,
+            message: `insertIfEmpty applies to form data sources only, not to objectType "${objectType}". Omit it and retry.`,
+          };
+          break;
+        }
+        // An entity's datasource is an embedded QUERY datasource the bridge cannot add.
+        if (objectType === 'data-entity') {
+          bridgeResult = await entityAddDataSource(actualFilePath, args as any);
+          break;
+        }
         if ((args as any).dataSourceName && (args as any).dataSourceTable) {
           bridgeResult = await bridgeAddDataSource(
             context.bridge,
@@ -2758,6 +3099,61 @@ export async function modifyD365FileTool(
             (args as any).joinSource,
             (args as any).linkType,
           );
+          // The bridge's AddDataSource takes no InsertIfEmpty, so it is set on the
+          // file it just wrote. On a skip too: the data source of that name is already
+          // there, and this is the only way to set the property on it — and the way a
+          // retry finishes a call whose setter failed after the data source was added.
+          const insertIfEmpty = (args as any).insertIfEmpty as boolean | undefined;
+          if (insertIfEmpty !== undefined && bridgeResult?.success) {
+            const set = await directXmlSetFormDataSourceInsertIfEmpty(actualFilePath, (args as any).dataSourceName, insertIfEmpty);
+            // Credit the writer that changed the file; a setter failure is never the bridge's.
+            const xmlOnly = !!bridgeResult.skipped && !!set.changed;
+            bridgeResult = set.success
+              ? { ...bridgeResult, skipped: bridgeResult.skipped && !set.changed, ...(xmlOnly ? { viaXmlFallback: true } : {}),
+                  message: `${bridgeResult.message} ${set.message}` }
+              : viaXmlFallback({
+                  success: false,
+                  message:
+                    `${bridgeResult.message} — but ${set.message} The data source is in the file; ` +
+                    `retry the same call to set InsertIfEmpty on it.`,
+                });
+          }
+        }
+        break;
+      }
+      case 'report-design': {
+        // The first write path an AxReport has ever had, and deliberately a
+        // narrow one: metadata only, additive only, and the RDL inside the
+        // <![CDATA[…]]> block is never touched. A malformed RDL fails in the
+        // SSRS renderer at run time, where no build and no test can see it.
+        const reportAction = String((args as any).reportAction ?? '').trim();
+        if (reportAction === 'refresh-dataset') {
+          bridgeResult = viaXmlFallback(await refreshReportDataset(
+            actualFilePath,
+            String((args as any).tableName ?? ''),
+            (args as any).datasetName,
+          ));
+        } else if (reportAction === 'add-parameter') {
+          bridgeResult = viaXmlFallback(await addReportParameter(
+            actualFilePath,
+            String((args as any).parameterName ?? ''),
+            {
+              dataType: (args as any).parameterDataType,
+              hidden: (args as any).parameterHidden === true,
+              promptString: (args as any).promptString,
+              datasetName: (args as any).datasetName,
+            },
+          ));
+        } else {
+          bridgeResult = viaXmlFallback({
+            success: false,
+            message:
+              `❌ report-design: reportAction '${reportAction || '(missing)'}' is not one this operation ` +
+              'knows. Pass "refresh-dataset" (sync the dataset with its temp table) or "add-parameter". ' +
+              'There is deliberately no "add-column": placing a column edits the RDL, and a malformed ' +
+              'RDL fails in the SSRS renderer at run time rather than at build time — that half stays ' +
+              'with the Report Designer.',
+          });
         }
         break;
       }
@@ -2801,7 +3197,13 @@ export async function modifyD365FileTool(
         break;
       }
       case 'add-menu-item-to-menu': {
-        if ((args as any).menuItemToAdd) {
+        // No bridge path for a menu extension, and the AxMenu fallback below writes the wrong shape into one.
+        if ((args as any).menuItemToAdd && objectType === 'menu-extension') {
+          bridgeResult = viaXmlFallback(await directXmlAddMenuItemToMenuExtension(actualFilePath, args as any, symbolIndex));
+        } else if ((args as any).menuItemToAdd && (args as any).parentMenuElement) {
+          // The C# op has no parent: an item into a submenu of a menu is XML only.
+          bridgeResult = viaXmlFallback(await directXmlAddMenuItemToMenu(actualFilePath, (args as any).menuItemToAdd, (args as any).menuItemToAddType ?? 'display', (args as any).parentMenuElement));
+        } else if ((args as any).menuItemToAdd) {
           bridgeResult = await bridgeAddMenuItemToMenu(
             context.bridge,
             objectName,
@@ -2821,6 +3223,12 @@ export async function modifyD365FileTool(
             }
           }
         }
+        break;
+      }
+      case 'move-control': case 'wrap-controls': bridgeResult = await formStructureOp(operation, objectType, actualFilePath, args as any); break;
+      case 'add-submenu': {
+        // No C# op adds a submenu: XML only, on a menu and a menu extension alike.
+        if ((args as any).submenuName) bridgeResult = viaXmlFallback(await directXmlAddSubmenu(actualFilePath, args as any, symbolIndex));
         break;
       }
       default:
@@ -2969,8 +3377,12 @@ export async function modifyD365FileTool(
     // contain the object cannot build or hand over the change just made to it.
     // The previous gate stopped at 'registered somewhere', which left an edited
     // object missing from the very project it was edited in.
+    // A descriptor belongs to the PACKAGE, not to any project inside it: no
+    // .rnrproj lists it, Visual Studio edits it through the model's properties
+    // dialog, and registering it would put a file in a project that has no
+    // element type for it.
     let projectMessage = '';
-    if (args.addToProject) {
+    if (args.addToProject && objectType !== 'model-descriptor') {
       const configManager = getConfigManager();
       await configManager.ensureLoaded();
 
@@ -3005,6 +3417,43 @@ export async function modifyD365FileTool(
       }
     }
 
+    // Did this write drop a property it was never asked about? Both halves of the
+    // 2026-08-31 L4-headerlines-document-slice defect looked exactly like a
+    // successful write from here — the note is what turns that silence into an
+    // answer, and the restore is what keeps the value.
+    let preservationNote = '';
+    if (preImage) {
+      try {
+        let postImage = await readForMatching(actualFilePath);
+        if (postImage) {
+          const preserved = preserveDroppedProperties(
+            preImage,
+            postImage,
+            operation,
+            (args as any).propertyPath,
+          );
+          if (preserved.restored.length > 0) {
+            await writeFileAtomic(actualFilePath, normalizeD365Xml(preserved.xml));
+            console.error(
+              `[modify_d365fo_file] 🔧 restored after '${operation}': ${preserved.restored.join(', ')}`,
+            );
+            preservationNote = renderPreservationNote(preserved.restored);
+            postImage = preserved.xml;
+          }
+          // …and did the thing the caller actually asked for survive? Same file
+          // read, the other half of the question.
+          preservationNote += renderClaimCheck(
+            claimedMarkerFor(operation, args as unknown as Record<string, unknown>),
+            postImage,
+          );
+        }
+      } catch (e) {
+        // Advisory. A guard that turns a good write into a reported failure is a
+        // worse defect than the one it guards against.
+        console.error(`[modify_d365fo_file] preservation guard skipped: ${e}`);
+      }
+    }
+
     // Advisory X++ select-statement lint on the source just written (add-method /
     // replace-code etc.). Non-blocking: surfaces a likely "WHERE after join" mistake
     // up front instead of letting it become a build error the agent hunts by hand.
@@ -3019,7 +3468,7 @@ export async function modifyD365FileTool(
 
     // The offline rule set on the same text. The object's <Declaration> supplies
     // the class header a method snippet lacks; without it, fewer rules apply.
-    const xppRuleNote = writtenXpp ? validateWrittenXpp(writtenXpp, afterContent) : '';
+    const xppRuleNote = writtenXpp ? validateWrittenXpp(writtenXpp, afterContent, operation === 'replace-code' ? args.oldCode : undefined) : '';
 
     const changedLinesNote = replaceCodeBefore !== null && afterContent !== null
       ? renderChangedLines(replaceCodeBefore, afterContent)
@@ -3033,8 +3482,20 @@ export async function modifyD365FileTool(
     // made one: every add-field manufactured a second round trip. It now points at
     // operations[], where the group entry travels in the SAME call as the field —
     // and stays quiet when that call already carries one.
+    // A skip wrote nothing: every trailer below that describes the write would
+    // describe one that did not happen (runModifyBatch drops them the same way).
+    const wasSkipped = bridgeResult.skipped === true;
+
+    // Settled here, so the failure path in modifyD365FileTool leaves it alone. A success
+    // can still have changed nothing (a value already set, an idempotent writer that
+    // does not say skipped): the bytes decide, as they do on the failure path.
+    backup.settled = true;
+    const keepBackup = !!backup.pending && !wasSkipped && !(await fileUnchangedSince(backup.pending));
+    if (backup.pending && !keepBackup) await discardBackup(backup.pending);
+    const backupNote = keepBackup ? keptBackupNote(backup.pending!) : '';
+
     let addFieldBpNote = '';
-    if (operation === 'add-field' && (objectType === 'table' || objectType === 'table-extension')) {
+    if (!wasSkipped && operation === 'add-field' && (objectType === 'table' || objectType === 'table-extension')) {
       const notes: string[] = [];
       // Silent when the group entry is already in this batch — the advice has
       // been taken, and repeating it teaches the agent that these warnings do
@@ -3077,6 +3538,7 @@ export async function modifyD365FileTool(
     // agent that does not know it goes and builds the form extension anyway.
     let fieldGroupRenderNote = '';
     if (
+      !wasSkipped &&
       (operation === 'add-field-to-field-group' || operation === 'add-field-group') &&
       (objectType === 'table' || objectType === 'table-extension') &&
       (args as any).fieldGroupName
@@ -3092,6 +3554,12 @@ export async function modifyD365FileTool(
           describeUnrenderedFieldGroup(baseTableName, groupName, symbolIndex));
       }
     }
+
+    // Written, not refused — but name the existing bindings (formDataSourceNote.ts).
+    const dataSourceTableNote = !wasSkipped && bridgeResult.success && operation === 'add-data-source'
+      ? await timer.time('data-source table probe', () => describeTableAlreadyBound(actualFilePath,
+          objectType, objectName, (args as any).dataSourceName, (args as any).dataSourceTable, symbolIndex))
+      : '';
 
     // Corrections the server applied on its own. Kept in the payload so the agent
     // learns the correct form for next time and the write stays auditable.
@@ -3112,6 +3580,7 @@ export async function modifyD365FileTool(
       outcome.objectType = objectType;
       outcome.objectName = objectName;
       outcome.modelName = modelName || getConfigManager().getModelName() || undefined;
+      outcome.skipped = wasSkipped;
     }
 
     // Re-index the modified object in-process. A modify changes the symbols the
@@ -3119,7 +3588,7 @@ export async function modifyD365FileTool(
     // making the agent spend a round trip on update_symbol_index for a file this
     // process just wrote, and another on the lookup that failed for want of it,
     // was pure waste.
-    const indexNote = inBatch ? '' : await timer.time('symbol index upsert',
+    const indexNote = inBatch || wasSkipped ? '' : await timer.time('symbol index upsert',
       () => upsertWrittenFileIntoIndex(actualFilePath, context));
 
     // Verify the write here rather than leaving the caller to spend a
@@ -3129,7 +3598,11 @@ export async function modifyD365FileTool(
     // .rnrproj check still happens (config reads are cached).
     const verifyProjectPath =
       args.projectPath || (await getConfigManager().getProjectPath()) || undefined;
-    const verifyNote = inBatch ? '' : renderWriteVerification(
+    // membershipOf returns undefined for a type with no Ax* folder (a model
+    // descriptor), so no .rnrproj question is asked about one. The guard lives
+    // there rather than here because this is not the only call site — the batch
+    // wrapper in d365foFile.ts asks the same question.
+    const verifyNote = inBatch || wasSkipped ? '' : renderWriteVerification(
       await timer.time('write verification', () => verifyWrittenFile(
         actualFilePath,
         verifyProjectPath,
@@ -3138,17 +3611,28 @@ export async function modifyD365FileTool(
     );
     const bpNote = await timer.time('inline BP check',
       () => runInlineBpCheck((args as any).bpCheck, objectType, objectName, context));
+    // A modify can INTRODUCE an out-of-order element — an insertion at the wrong
+    // offset is exactly the #979 defect — and the deserializer drops those in
+    // silence. Only checkable after the operation has applied (#989).
+    const formOrderNote = await timer.time('form element order',
+      () => verifyFormElementOrder(actualFilePath, objectType));
 
     return {
       content: [
         {
           type: 'text',
           text:
-            `✅ ${operation} on ${objectType} "${objectName}" — applied via ${bridgeResult.viaXmlFallback
-              ? "this server's XML writer (no bridge path for this operation)"
-              : 'IMetadataProvider.Update()'}${crossModelNotice}${autoCorrectNote}\n\n` +
+            // A skip is not an application. Saying "✅ … applied via
+            // IMetadataProvider.Update()" over a write the provider declined is
+            // how three dropped data sources read as three successes; the 🔧 API
+            // line below carries the bridge's own reason.
+            (bridgeResult.skipped
+              ? `⏭️ ${operation} on ${objectType} "${objectName}" — SKIPPED, nothing was written${crossModelNotice}${autoCorrectNote}\n\n`
+              : `✅ ${operation} on ${objectType} "${objectName}" — applied via ${bridgeResult.viaXmlFallback
+                  ? "this server's XML writer (no bridge path for this operation)"
+                  : 'IMetadataProvider.Update()'}${crossModelNotice}${autoCorrectNote}\n\n`) +
             `**File:** ${actualFilePath}${addControlNote}${generationNote}${bridgeValidation}${projectMessage}\n` +
-            `🔧 API: ${bridgeResult.message}${changedLinesNote}${xppLintNote}${xppRuleNote}${addFieldBpNote}${fieldGroupRenderNote}${backupNote}${verifyNote}${indexNote}${bpNote}${timer.render()}` +
+            `🔧 API: ${bridgeResult.message}${preservationNote}${changedLinesNote}${xppLintNote}${xppRuleNote}${addFieldBpNote}${fieldGroupRenderNote}${dataSourceTableNote}${backupNote}${verifyNote}${indexNote}${bpNote}${formOrderNote}${timer.render()}` +
             // "Review changes in Visual Studio" is not something the caller can act
             // on, and it rode along on every write.
             (ignoredParamsWarning ? `\n\n${ignoredParamsWarning}` : '') +
@@ -3232,7 +3716,10 @@ export function baseObjectNameCandidates(objectName: string, modelName?: string)
   if (!stripped) return [];
   const out = [stripped];
   const prefix = resolveObjectPrefix(modelName ?? '');
-  for (const token of [deriveExtensionInfix(prefix, modelName), prefix]) {
+  // The model token too: model-name style (and naming.prefixSource=none, which
+  // forces it) writes Base_Model_Extension, whose base is Base.
+  const modelToken = modelName ? normalizeModelToken(modelName) : '';
+  for (const token of [deriveExtensionInfix(prefix, modelName), prefix, modelToken]) {
     if (!token) continue;
     if (stripped.toLowerCase().endsWith(token.toLowerCase())) {
       const shorter = stripped.slice(0, -token.length).replace(/_+$/, '');
@@ -3294,6 +3781,9 @@ async function missingExtensionVerdict(
   let baseFound: string | null = null;
   for (const candidate of baseObjectNameCandidates(objectName, modelName)) {
     baseFound = await resolveD365FileByName(symbolIndex, baseType, candidate, undefined, packagePath);
+    // The name lookup reads security types in the configured model only, and the
+    // base of a role extension is usually Microsoft's: ask the index as well.
+    if (!baseFound && baseType.startsWith('security-')) baseFound = await findBaseObjectXml(baseType, candidate, symbolIndex);
     if (baseFound) break;
   }
   // Nothing to extend — fall through to the ordinary "file not found" answer,
@@ -3663,110 +4153,6 @@ async function resolveD365FileByName(
   // Filesystem fallback: handles newly created files not yet in the symbol index,
   // and all types not covered by the symbol DB (edt, report, extensions, security, menu …).
   return findD365FileOnDisk(objectType, objectName, modelName, packagePath);
-}
-
-
-/**
- * Create file backup and verify it was written successfully.
- * Throws if the source file is missing or the copy fails, so callers
- * always know whether a valid backup exists before overwriting.
- * Returns the backup file path.
- *
- * The name carries MILLISECONDS and, if that still collides, a counter. At the old
- * one-second resolution two modifies of the same file inside the same second
- * produced the same backup name, so the second copy overwrote the first with
- * already-modified content — on a target outside git (exactly the case that forces
- * a backup, see ensureRecoverableModification) the original was then unrecoverable.
- * COPYFILE_EXCL is what makes the retry a claim rather than a check: it fails
- * instead of overwriting, so two callers racing on the same name cannot both win.
- *
- * Exported for unit tests.
- */
-export async function createFileBackup(filePath: string): Promise<string> {
-  const timestamp = new Date().toISOString().replace(/[:.]/g, '-').replace(/Z$/, '');
-  const base = `${filePath}.backup-${timestamp}`;
-
-  for (let attempt = 0; ; attempt++) {
-    const backupPath = attempt === 0 ? base : `${base}-${attempt}`;
-    try {
-      await fs.copyFile(filePath, backupPath, FS_CONSTANTS.COPYFILE_EXCL);
-      // Confirm the backup has non-zero size before proceeding
-      const stat = await fs.stat(backupPath);
-      if (stat.size === 0) {
-        throw new Error('Backup file was created but is empty');
-      }
-      return backupPath;
-    } catch (error: any) {
-      if (error?.code === 'EEXIST' && attempt < 100) {
-        continue;
-      }
-      throw new Error(
-        `Failed to create backup at "${backupPath}": ${error instanceof Error ? error.message : String(error)}`
-      );
-    }
-  }
-}
-
-const execFileAsync = util.promisify(execFile);
-
-// Directory → inside-git-work-tree result, cached for the process lifetime so
-// repeated modifies don't re-spawn git for the same metadata folder.
-const gitWorkTreeCache = new Map<string, boolean>();
-
-/**
- * Cheap check whether a file lives inside a git work tree — i.e. whether
- * undo_last_modification (git checkout) could revert a change to it.
- * git not installed, timeout, or any other error → treated as "not a repo".
- */
-async function isInsideGitWorkTree(filePath: string): Promise<boolean> {
-  const dir = path.dirname(filePath);
-  const cached = gitWorkTreeCache.get(dir);
-  if (cached !== undefined) return cached;
-  let inside = false;
-  try {
-    const { stdout } = await execFileAsync('git', ['rev-parse', '--is-inside-work-tree'], {
-      cwd: dir,
-      timeout: 5_000,
-      windowsHide: true,
-    });
-    inside = stdout.trim() === 'true';
-  } catch {
-    inside = false;
-  }
-  gitWorkTreeCache.set(dir, inside);
-  return inside;
-}
-
-/**
- * Backup guard for modify operations. Honors an explicit createBackup=true;
- * with createBackup=false it force-enables the backup when the target is not
- * inside a git work tree, because the documented undo path
- * (undo_last_modification → git checkout) only works inside a repo.
- * Returns a note to append to the success response ('' when no forced backup
- * was needed). Exported for unit tests.
- */
-export async function ensureRecoverableModification(
-  actualFilePath: string,
-  createBackup: boolean,
-): Promise<string> {
-  if (createBackup) {
-    await createFileBackup(actualFilePath);
-    return '';
-  }
-  if (await isInsideGitWorkTree(actualFilePath)) {
-    return '';
-  }
-  const backupPath = await createFileBackup(actualFilePath);
-  // Keyed by the MODEL folder (<...>/<Package>/<Model>/Ax<Type>/<file>.xml), not
-  // the file: "this metadata tree is not under git" is a property of the tree, so
-  // once said it is said for every object in it.
-  return sayOncePerSession(
-    'git-backup',
-    path.win32.dirname(path.win32.dirname(actualFilePath)),
-    `\n\nℹ️ Target is not under git — created backup ${backupPath} automatically ` +
-      `(d365fo_file(action="undo") would not work here — it is a git checkout).`,
-    `\n\nℹ️ Backup: ${backupPath}`,
-  );
 }
 
 // ─── Form parent-control auto-resolution ────────────────────────────────────
@@ -4257,9 +4643,10 @@ function resolveFieldEdt(tableName: string, fieldName: string, db: any): string 
       `SELECT signature FROM symbols WHERE type = 'field' AND parent_name = ? AND name = ? COLLATE NOCASE LIMIT 1`
     ).get(canonical, fieldName) as { signature: string | null } | undefined;
     const sig = row?.signature?.trim();
-    // The index stores the field's BASE TYPE (e.g. "String"), not its EDT. A base-type
-    // keyword is not a usable X++ parameter type, so treat it as unresolved — the caller
-    // then falls back to the field name, which is conventionally the EDT.
+    // The signature is the field's EDT/EnumType, but it is a BASE TYPE (e.g. "String") for
+    // a field that has neither, and for every field in an index built before the full build
+    // stored the EDT. A base-type keyword is not a usable X++ parameter type, so treat it as
+    // unresolved — the caller then falls back to the field name, which is conventionally the EDT.
     if (!sig || isMetadataBaseTypeKeyword(sig)) return null;
     return sig;
   } catch {

@@ -1,4 +1,4 @@
-﻿/**
+/**
  * D365FO File Creator Tool
  * Creates physical XML files in the AOT package structure
  */
@@ -7,6 +7,8 @@ import * as fs from 'fs/promises';
 import { directXmlSetIndexValidTimeState, coerceNoYesFlag } from './directXmlWriters.js';
 import { writeFileAtomic } from '../../utils/atomicFileWrite.js';
 import { XmlTemplateGenerator } from '../xml/xmlTemplateGenerator.js';
+import { findIgnoredEntityProperties, stagingTableNote } from '../xml/dataEntityXml.js';
+import { fieldPropertiesFromSpecs, applyFieldPropertyPatches } from '../xml/tableFieldPropertyEdit.js';
 import * as path from 'path';
 import type { CallToolRequest } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
@@ -17,29 +19,49 @@ import { ProjectFileManager, ProjectFileFinder, registerFileInActiveProject } fr
 import { verifyWrittenFile, renderWriteVerification, runInlineBpCheck, membershipOf, renderBatchEditHint } from './inlineWriteVerification.js';
 import { validateWrittenXpp } from './inlineXppValidation.js';
 import { createPhaseTimer } from '../../utils/phaseTimer.js';
-import { registerCustomModel } from '../../utils/modelClassifier.js';
-import { normalizeObjectName } from '../../utils/objectNaming.js';
+import { isAsGivenNamingMode, registerCustomModel } from '../../utils/modelClassifier.js';
+import {
+  COC_BASE_SYMBOL_TYPES, asGivenNameProblem, formatNameProblemAsGiven, inferExtendedBase, normalizeObjectName,
+  resolveFormattedExtensionName,
+} from '../../utils/objectNaming.js';
+import { lookupSymbolsNocase } from '../../utils/symbolLookup.js';
 import { PackageResolver } from '../../utils/packageResolver.js';
 import { crossModelWriteRefusal, standDownNotice } from '../../utils/crossModelWriteGuard.js';
-import { resolveAnchorModel } from './writeAnchorGuard.js';
+import { resolveAnchorModel, resolveModelDependency } from './writeAnchorGuard.js';
 import { xppMethodSourceForXml } from '../../utils/xppFormat.js';
-import { bridgeValidateAfterWrite, canBridgeCreate, bridgeCreateObject, bridgeCreateSmartTable, isBridgeFailure, describeBridgeFailure } from '../../bridge/index.js';
+import { bridgeValidateAfterWrite, canBridgeCreate, bridgeCreateObject, bridgeCreateSmartTable, isBridgeFailure, describeBridgeFailure, rejectedBridgeInput } from '../../bridge/index.js';
 import type { BridgeFailure } from '../../bridge/index.js';
 import * as debouncedRefresh from '../../bridge/debouncedRefresh.js';
+import { subscriberAccessLevelValue } from '../../utils/subscriberAccessLevel.js';
+import {
+  checkObjectIdentity,
+  renderIdentityRefusal,
+  rewriteRootObjectName,
+} from './objectIdentityGate.js';
 import { enforceGrounding } from '../../utils/provenanceStore.js';
 import { gateOnFormPatternErrors, isFormPatternEnforceEnabled } from '../analysis/validateFormPattern.js';
+import { gateOnControlElementOrder } from '../../validation/formControlElementOrder.js';
 import { validateFormExtensionControlShape, buildFormExtensionShapeError } from '../../utils/formExtensionShapeValidator.js';
 import { gateOnReferenceErrors } from './resolveReferences.js';
 import { normalizeD365Xml } from '../../utils/d365XmlNormalizer.js';
 import { resolveEdtBaseType, resolveEdtEnumType, heuristicEdtBaseType, isEnumName, bridgeEdtBaseType } from '../smart/generateSmartTable.js';
+import { withEdtTypeFromExtends, bridgeEdtBaseTypeName } from './edtBaseTypeFromExtends.js';
 import { recordCreatedArtifact } from '../../workspace/createdArtifactLedger.js';
 import { resolveOrCreateLabelRef, type AutoLabelTarget } from './createLabel.js';
 import { isRawLabelText } from '../../utils/labelReference.js';
 import { sayOncePerSession } from '../../utils/repeatedNotes.js';
+import { ensureFormMetadataNamespace, FORM_METADATA_NAMESPACE } from '../../utils/formMetadataNamespace.js';
+import { parseExtensionOfAttribute } from '../../metadata/xppDeclaration.js';
 import {
   reconcileTableCreateProperties,
   renderTableCreateHonestyReport,
 } from '../xml/createTablePropertyHonesty.js';
+import { relationOnDeleteFromSpecs, type TableBpDefaultsOptions } from '../xml/tableBpDefaults.js';
+import { fieldEdtNames, resolveEdtRelations } from '../xml/edtRelationResolver.js';
+import { applyMenuItemBpDefaults, renderMenuItemBpNote } from '../xml/menuItemBpDefaults.js';
+import { menuItemFormAllLocal } from '../xml/formDataSourceDomain.js';
+import { menuItemKindOf } from '../../utils/bpCreateDefaults.js';
+import type { XppServerContext } from '../../types/context.js';
 
 
 /**
@@ -343,6 +365,8 @@ export function normalizeFieldSpecsForBridge(
   return fields.map((f) => {
     let fieldType = f.type ?? f.fieldType;
     if (typeof fieldType === 'string') fieldType = fieldType.replace(/^AxTableField/, '');
+    // enumType alone is the type: without it the bridge writes an AxTableFieldString with an <EnumType>.
+    if ((fieldType == null || fieldType === '') && f.enumType) fieldType = 'Enum';
     const out: Record<string, unknown> = { name: f.name };
     if (fieldType != null && fieldType !== '') out.type = fieldType;
     if (f.edt != null) out.edt = f.edt;
@@ -574,6 +598,21 @@ export function sourceAsWritten(sourceCode: string | undefined, finalObjectName:
   }
 }
 
+/** Notes for a data-entity create: `properties` keys it did not read, and the staging table it did not create. */
+function dataEntityCreateNotes(objectType: string, properties: unknown, entityName: string): string {
+  if (objectType !== 'data-entity') return '';
+  const props = properties as Record<string, any> | undefined;
+  const ignored = findIgnoredEntityProperties(props);
+  return (
+    (ignored.length
+      ? `\n⚠️ ${ignored.length} property key(s) were NOT written — the data-entity generator does not read: ` +
+        `${ignored.join(', ')}. Anything else can be set afterwards with modify (modify-property / ` +
+        `add-data-source / add-field).`
+      : '') +
+    stagingTableNote(entityName, props)
+  );
+}
+
 /**
  * Warn, on an extensible enum create, that xppc allows only equality on it.
  *
@@ -596,6 +635,18 @@ function extensibleEnumOrderingWarning(objectType: string, properties: unknown, 
 }
 
 /**
+ * `subscriberAccessLevel` in the "Read=Allow,Create=Deny" / "None" text the
+ * bridge's property setter reads, so an object value reaches it too. Any other
+ * key passes through unchanged. An invalid value never gets here:
+ * handleCreateD365File refuses it before the create.
+ */
+function bridgeSubscriberAccessLevel(key: string, value: unknown): unknown {
+  if (key.toLowerCase() !== 'subscriberaccesslevel' || value === null || value === undefined) return value;
+  const v = subscriberAccessLevelValue(value);
+  return v.ok ? v.bridgeText : value;
+}
+
+/**
  * Post-write parameter honesty for a table create (cluster #35).
  *
  * The metadata writer — bridge or template — accepts `properties` it does not know
@@ -609,19 +660,93 @@ function extensibleEnumOrderingWarning(objectType: string, properties: unknown, 
 async function reconcileCreatedTableProperties(
   filePath: string | undefined,
   properties: unknown,
+  db?: unknown,
 ): Promise<string> {
-  if (!filePath || !properties || typeof properties !== 'object') return '';
+  if (!filePath) return '';
   try {
     const onDisk = await fs.readFile(filePath, 'utf-8');
-    const reconciled = reconcileTableCreateProperties(onDisk, properties as Record<string, unknown>);
-    if (reconciled.patched.length > 0) {
-      await writeFileAtomic(filePath, normalizeD365Xml(reconciled.xml));
+    // No properties still reconciles: every table gets the OperationalDomain and
+    // SubscriberAccessLevel xppbp expects, which no bridge create writes.
+    const props = properties && typeof properties === 'object' ? (properties as Record<string, unknown>) : undefined;
+    // The bridge wrote this file, so its parent-pointing delete actions are its own (tableBpDefaults.ts).
+    const reconciled = reconcileTableCreateProperties(onDisk, props, await tableBpOptions(onDisk, props, db, true));
+    // AllowEdit / IgnoreEDTRelation have no key in the bridge's create payload: applied to the XML on top of the reconcile.
+    const fieldSpecs = props?.fields;
+    const fieldPatches = Array.isArray(fieldSpecs)
+      ? fieldPropertiesFromSpecs(fieldSpecs as Array<Record<string, unknown>>)
+      : [];
+    let fieldNote = '';
+    let finalXml = reconciled.xml;
+    if (fieldPatches.length > 0) {
+      const applied = applyFieldPropertyPatches(finalXml.replace(/\r\n/g, '\n'), fieldPatches);
+      finalXml = applied.xml;
+      if (applied.failed.length > 0) {
+        fieldNote = `\n⚠️ Field properties NOT applied: ${applied.failed.join('; ')}`;
+      }
     }
-    return renderTableCreateHonestyReport(reconciled);
+    if (finalXml !== onDisk) {
+      await writeFileAtomic(filePath, normalizeD365Xml(finalXml));
+    }
+    return renderTableCreateHonestyReport(reconciled) + fieldNote;
   } catch (e) {
     console.error(`[create_d365fo_file] table property reconcile skipped: ${e}`);
     return '';
   }
+}
+
+/**
+ * The structural BP-default options for a table create (tableBpDefaults.ts):
+ * the EDT relations of its fields, resolved from the index, and the caller's
+ * relations[].onDelete. `writerXml` says the document came from one of this
+ * server's writers rather than from the caller's xmlContent.
+ */
+async function tableBpOptions(
+  xml: string,
+  props: Record<string, unknown> | undefined,
+  db: unknown,
+  writerXml: boolean,
+): Promise<TableBpDefaultsOptions> {
+  return {
+    edtRelations: await resolveEdtRelations(fieldEdtNames(xml), db),
+    relationOnDelete: relationOnDeleteFromSpecs(props?.relations),
+    dropWriterDeleteActions: writerXml,
+  };
+}
+
+/** The symbol index's read handle, or undefined when there is none. */
+function readDbOf(context: Pick<XppServerContext, 'symbolIndex'> | Partial<Pick<XppServerContext, 'symbolIndex'>> | undefined): unknown {
+  try {
+    return context?.symbolIndex?.getReadDb?.();
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * OperationalDomain and SubscriberAccessLevel on a menu item the bridge wrote
+ * (menuItemBpDefaults.ts). The bridge's SetAxMenuItemProperty() knows neither.
+ * Best-effort, like the table reconcile: a failure never fails the create.
+ */
+async function reconcileCreatedMenuItem(filePath: string | undefined, properties: unknown, db: unknown): Promise<string> {
+  if (!filePath) return '';
+  try {
+    const onDisk = await fs.readFile(filePath, 'utf-8');
+    const props = properties && typeof properties === 'object' ? (properties as Record<string, unknown>) : undefined;
+    const r = applyMenuItemBpDefaults(onDisk, props, { allDataSourcesLocal: await menuItemFormAllLocal(onDisk, db) });
+    if (r.xml !== onDisk) await writeFileAtomic(filePath, normalizeD365Xml(r.xml));
+    return renderMenuItemBpNote(r);
+  } catch (e) {
+    console.error(`[create_d365fo_file] menu item BP defaults skipped: ${e}`);
+    return '';
+  }
+}
+
+/** Keys the bridge cannot set on this object type and this tool writes itself after the create. */
+function writtenAfterBridgeCreate(objectType: string, key: string): boolean {
+  const k = key.toLowerCase();
+  if (objectType === 'table') return k === 'operationaldomain';
+  if (menuItemKindOf(objectType)) return k === 'operationaldomain' || k === 'subscriberaccesslevel';
+  return false;
 }
 
 /**
@@ -640,6 +765,8 @@ async function reconcileCreatedTableProperties(
 export interface CreateOutcome {
   finalObjectName?: string;
   filePath?: string;
+  /** The object was already on disk and overwrite was not set: nothing was written. */
+  alreadyExisted?: boolean;
 }
 
 export async function handleCreateD365File(
@@ -721,7 +848,7 @@ export async function handleCreateD365File(
 
     // If projectPath is available, extract model name from it
     if (projectPathToUse) {
-      const projectManager = new ProjectFileManager();
+      const projectManager = new ProjectFileManager({ withinSolutionRoots: true });
       const extractedModelName = await timer.time('model name from .rnrproj', () =>
         projectManager.extractModelName(projectPathToUse!));
       if (extractedModelName) {
@@ -743,7 +870,7 @@ export async function handleCreateD365File(
       );
       
       if (foundProjectPath) {
-        const projectManager = new ProjectFileManager();
+        const projectManager = new ProjectFileManager({ withinSolutionRoots: true });
         const extractedModelName = await projectManager.extractModelName(
           foundProjectPath
         );
@@ -841,6 +968,23 @@ export async function handleCreateD365File(
       `[create_d365fo_file] Final ModelName to use: ${actualModelName}${wasAutoExtracted ? ' (auto-extracted ✓)' : ' (as-is, NOT auto-extracted ⚠️)'}`
     );
 
+    // An invalid subscriberAccessLevel is refused before anything is written. Sent
+    // on, it made the bridge's AccessGrant parse throw inside Create(), and the
+    // whole table fell back to the XML template for one bad property value.
+    if (args.objectType === 'table' && args.properties && typeof args.properties === 'object') {
+      const salKey = Object.keys(args.properties).find(k => k.toLowerCase() === 'subscriberaccesslevel');
+      const salValue = salKey ? (args.properties as Record<string, unknown>)[salKey] : undefined;
+      if (salValue !== undefined && salValue !== null) {
+        const parsed = subscriberAccessLevelValue(salValue);
+        if (!parsed.ok) {
+          return {
+            content: [{ type: 'text', text: `❌ ${parsed.error} Nothing was created.` }],
+            isError: true,
+          };
+        }
+      }
+    }
+
     // Guard: refuse to create objects in generic placeholder model names.
     // These are never real D365FO models — if the AI reaches this point with a placeholder,
     // the workspace was not detected correctly and the file would land in the wrong location.
@@ -877,13 +1021,15 @@ export async function handleCreateD365File(
     // Resolved, not read synchronously: where the model comes only from the
     // background .rnrproj scan, the sync getter can still be null here — and a
     // null anchor makes the guard stand down.
+    const anchorModel = await resolveAnchorModel(getConfigManager());
     const crossModelCheck = {
       objectName: args.objectName,
       objectType: args.objectType,
       owningModel: actualModelName,
-      activeModel: await resolveAnchorModel(getConfigManager()),
+      activeModel: anchorModel,
       toolSwitchedModel: getConfigManager().getToolProjectSwitch()?.forcedModel ?? null,
       action: 'create' as const,
+      dependency: await resolveModelDependency(actualModelName, anchorModel),
     };
     const crossModelCreateRefusal = crossModelWriteRefusal(crossModelCheck);
     if (crossModelCreateRefusal) {
@@ -898,11 +1044,57 @@ export async function handleCreateD365File(
     // Name normalisation lives in utils/objectNaming so that modify resolves the
     // very same name from the very same arguments — the ninety lines that used to
     // sit here inline were the reason it did not. See normalizeObjectName.
+    // The base an extension class names in [ExtensionOf] (or properties.baseClass)
+    // tells "SalesTable + Mcp + CreditHold" — a name that already carries the token —
+    // apart from a base that merely contains it. See ApplyObjectPrefixOptions.extendedBase.
+    const statedBaseClass = (args.properties as Record<string, unknown> | undefined)?.baseClass;
+    const extensionOf = parseExtensionOfAttribute(args.sourceCode ?? args.xmlContent ?? '');
+    // The extended object's TYPE selects the class name format (EXTENSION_CLASS_NAME_FORMAT_*):
+    // from the [ExtensionOf(<kind>Str(…))] the caller wrote, else as stated. Never from the name.
+    const statedBaseType = (args.properties as Record<string, unknown> | undefined)?.baseObjectType;
+    const extendedBaseType =
+      extensionOf?.baseKind ?? (typeof statedBaseType === 'string' && statedBaseType ? statedBaseType : undefined);
+    // With neither, the index stands in — the same inference prepare and
+    // validate_object_naming use, so the name they predict is the name written.
+    const extendedBase =
+      extensionOf?.baseObjectName ??
+      (typeof statedBaseClass === 'string' && statedBaseClass ? statedBaseClass : undefined) ??
+      inferExtendedBase(args.objectName, actualModelName, n => {
+        try {
+          const db = context?.symbolIndex?.getReadDb?.();
+          return !!db && lookupSymbolsNocase(db, n, { types: COC_BASE_SYMBOL_TYPES, limit: 1 }).length > 0;
+        } catch {
+          return false;
+        }
+      });
+    // naming.prefixSource=as-given: the name is final, so one that cannot be a
+    // valid AOT name is refused with the reason instead of repaired (#1134).
+    const formatOptions = { extendedBase, baseType: extendedBaseType };
+    const asGivenProblem = isAsGivenNamingMode()
+      ? asGivenNameProblem(args.objectName, args.objectType) ??
+        formatNameProblemAsGiven(args.objectName, args.objectType, formatOptions)
+      : null;
+    if (asGivenProblem) {
+      return {
+        content: [{ type: 'text', text: `❌ Not created: ${asGivenProblem}` }],
+        isError: true,
+      };
+    }
+    // A configured name format that cannot name this extension stops the write:
+    // no format for the case (the user is asked), or a format that is wrong.
+    const formatted = resolveFormattedExtensionName(args.objectName, args.objectType, formatOptions);
+    if (formatted.kind === 'ask' || formatted.kind === 'invalid') {
+      return {
+        content: [{ type: 'text', text: `❌ Not created: ${formatted.message}` }],
+        isError: true,
+      };
+    }
     const finalObjectName = normalizeObjectName(
       args.objectName,
       args.objectType,
       actualModelName,
       (note: string) => console.error(`[create_d365fo_file] ${note}`),
+      formatOptions,
     );
     if (finalObjectName !== args.objectName) {
       console.error(`[create_d365fo_file] Applied naming: ${args.objectName} → ${finalObjectName}`);
@@ -1147,6 +1339,7 @@ export async function handleCreateD365File(
 
     if (fileExisted) {
       if (!args.overwrite) {
+        if (outcome) outcome.alreadyExisted = true;
         // Surface what's already on disk so the caller doesn't have to read the
         // file in chunks just to discover its contents. Previously this branch
         // returned only "already exists", forcing repeated read_file calls.
@@ -1222,10 +1415,13 @@ export async function handleCreateD365File(
     // Falls back to TypeScript XML generation if bridge unavailable or unsupported type
     // (report, data-entity, tile, kpi, business-event, security-privilege/duty/role, etc.).
     //
-    // EXCEPTION — extensible enums: the C# bridge does not set UseEnumValue=No and
-    // emits explicit <Value> elements, both of which xppc rejects with
-    // "UseEnumValue property must be set to 'No' when IsExtensible is True".
-    // Use the TypeScript XML generator (which handles this correctly) instead.
+    // EXCEPTION — extensible enums: the C# bridge does not set UseEnumValue=No,
+    // which xppc rejects with "UseEnumValue property must be set to 'No' when the
+    // IsExtensible property is 'True'". Use the TypeScript XML generator instead.
+    // (The <Value> elements were never the problem — an xppc probe on 2026-09-01
+    // compiled IsExtensible=true + UseEnumValue=No + explicit non-positional
+    // values clean, and 645 shipped extensible enums have exactly that shape.
+    // See resolveEnumValueMode.)
     //
     // EXCEPTION — security-privilege/duty/role: excluded from BRIDGE_CREATE_TYPES
     // entirely (see bridgeAdapter.ts) because the bridge silently drops their
@@ -1233,19 +1429,17 @@ export async function handleCreateD365File(
     //
     // EXCEPTION — any enum carrying values at all.
     //
-    // The bridge writes <UseEnumValue> only when the caller passes the scalar, and
-    // it serialises a <Value> per numbered entry except the zeros .NET omits as a
-    // type default. Both shapes are wrong:
-    //   • numbered   → <Value>1/2/3</Value> with the caller's 0 silently gone;
-    //   • unnumbered → no <UseEnumValue> and no <Value>, which xppc reads as
-    //                  UseEnumValue=Yes, making every member 0 ("Duplicate value
-    //                  '0' detected"). Only a FULL build reports it; the
-    //                  incremental build and validate_code pass clean.
+    // The bridge writes <UseEnumValue> only when the caller passes the scalar, so
+    // an unnumbered list reaches the file with no <UseEnumValue> and no <Value> at
+    // all, which xppc reads as UseEnumValue=Yes with every member at 0
+    // ("Duplicate value '0' detected") — and only a FULL build reports it; the
+    // incremental build and validate_code pass clean.
     //
     // Numbering is not what the bridge gets wrong — <UseEnumValue> is, and every
     // values payload depends on it. generateAxEnumXml emits it unconditionally and
-    // honours suppressExplicitValues, so it writes all of them. The bridge keeps
-    // the one shape it cannot get wrong: an enum with no values.
+    // writes an explicit <Value> for every non-zero member, which is the shape
+    // shipped enums use. The bridge keeps the one shape it cannot get wrong: an
+    // enum with no values.
     const enumMustSkipBridge = (): boolean => {
       if (args.objectType !== 'enum') return false;
       const props = args.properties as Record<string, unknown> | undefined;
@@ -1262,6 +1456,11 @@ export async function handleCreateD365File(
     // create that lands there because of a bridge outage must not answer with the
     // same ✅ as one the bridge performed.
     let bridgeFailure: BridgeFailure | null = null;
+
+    // Both writers below default an EDT to a string one; its parent decides instead.
+    if (args.objectType === 'edt') {
+      args.properties = await withEdtTypeFromExtends(args.properties, context?.bridge, context?.symbolIndex?.getReadDb?.());
+    }
 
     if (!args.xmlContent && !skipBridgeForEnum && context?.bridge && actualModelName && canBridgeCreate(args.objectType)) {
       try {
@@ -1282,6 +1481,9 @@ export async function handleCreateD365File(
         const scalarProperties: Record<string, string> | undefined = args.properties
           ? Object.fromEntries(
               Object.entries(args.properties as Record<string, unknown>)
+                // Written after the create instead, so the bridge does not report them as unapplied.
+                .filter(([k]) => !writtenAfterBridgeCreate(args.objectType, k))
+                .map(([k, v]): [string, unknown] => [k, bridgeSubscriberAccessLevel(k, v)])
                 .filter(([, v]) => v != null && (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean'))
                 .map(([k, v]) => [k, String(v)]),
             )
@@ -1429,7 +1631,7 @@ export async function handleCreateD365File(
         // edtType:"Real", extends:"AmountCur" — the written XML came back i:type="AxEdtString".
         if (args.objectType === 'edt' && bridgeParams.properties && 'edtType' in bridgeParams.properties) {
           const { edtType, ...rest } = bridgeParams.properties;
-          bridgeParams.properties = { ...rest, BaseType: edtType };
+          bridgeParams.properties = { ...rest, BaseType: bridgeEdtBaseTypeName(edtType) as string };
         }
 
         // For plain 'table' creates, prefer the bridge's BP-smart path
@@ -1491,7 +1693,7 @@ export async function handleCreateD365File(
               if (args.addToProject !== false) {
                 if (projectPathToUse) {
                   try {
-                    const projectManager = new ProjectFileManager();
+                    const projectManager = new ProjectFileManager({ withinSolutionRoots: true });
                     await projectManager.addToProject(
                       projectPathToUse,
                       args.objectType,
@@ -1509,7 +1711,7 @@ export async function handleCreateD365File(
                       actualModelName,
                     );
                     if (detectedPath) {
-                      const projectManager = new ProjectFileManager();
+                      const projectManager = new ProjectFileManager({ withinSolutionRoots: true });
                       await projectManager.addToProject(
                         detectedPath,
                         args.objectType,
@@ -1518,7 +1720,7 @@ export async function handleCreateD365File(
                       );
                       projectMsg = `\n✅ Added to project: ${path.basename(detectedPath)}`;
                     } else {
-                      projectMsg = `\n⚠️ Could not find .rnrproj for model '${actualModelName}' in ${solutionPathToUse}`;
+                      projectMsg = `\n⚠️ ${await ProjectFileFinder.describeNoProject(solutionPathToUse, actualModelName)}`;
                     }
                   } catch (projErr) {
                     projectMsg = `\n⚠️ Could not add to project: ${projErr}`;
@@ -1528,21 +1730,32 @@ export async function handleCreateD365File(
                 }
               }
 
-              // Schedule (do not await) the provider rebuild that makes the new object
-              // resolvable to subsequent bridge calls. Awaiting it serialized a full
-              // DiskProvider rebuild into every create's response — once per object on a
-              // multi-object scaffold — for a provider generation the create itself never
-              // reads. The flush() gate at the top of this block and in modify_d365fo_file
-              // is what preserves same-session resolvability.
-              void debouncedRefresh.refresh(context.bridge);
-
               const rawLabelWarning = rawLabelBpWarning(args.properties, finalObjectName);
               // #35: CreateSmartTable ignores every property its C# switch does not
               // know (configurationKey, formRef, …) — repair or report, never drop.
               const honestyReport = await reconcileCreatedTableProperties(
                 smartResult.filePath,
                 args.properties,
+                readDbOf(context),
               ) + await stampIndexValidTimeState(smartResult.filePath, args.properties);
+
+              // Schedule (do not await) the provider rebuild that makes the new object
+              // resolvable to subsequent bridge calls. Awaiting it serialized a full
+              // DiskProvider rebuild into every create's response — once per object on a
+              // multi-object scaffold — for a provider generation the create itself never
+              // reads. The flush() gate at the top of this block and in modify_d365fo_file
+              // is what preserves same-session resolvability.
+              // ORDER MATTERS, and it was wrong. This used to be scheduled BEFORE
+              // the property reconcile below, which patches the file on disk
+              // behind the provider's back. The provider then rebuilt from the
+              // PRE-patch bytes, the next modify's flush() saw a refresh newer
+              // than its own request and did nothing, and the first bridge-backed
+              // Update() on the object serialised the cached copy back over the
+              // patch — silently, with "Verified: on disk" on both writes. That is
+              // reproduction 1 of the 2026-08-31 L4-headerlines-document-slice run
+              // (CacheLookup=None on ConDemoRentLine). Refresh AFTER the last byte
+              // this call writes, never before it.
+              void debouncedRefresh.refresh(context.bridge);
               const bp = smartResult.bpDefaults;
               const bpSummary = bp
                 ? `\n📋 BP defaults: CacheLookup=${bp.cacheLookup ?? '(n/a)'}, TitleField1=${bp.titleField1 ?? '(none)'}, ` +
@@ -1612,7 +1825,7 @@ export async function handleCreateD365File(
           if (args.addToProject !== false) {
             if (projectPathToUse) {
               try {
-                const projectManager = new ProjectFileManager();
+                const projectManager = new ProjectFileManager({ withinSolutionRoots: true });
                 await projectManager.addToProject(
                   projectPathToUse,
                   args.objectType,
@@ -1631,7 +1844,7 @@ export async function handleCreateD365File(
                   actualModelName,
                 );
                 if (detectedPath) {
-                  const projectManager = new ProjectFileManager();
+                  const projectManager = new ProjectFileManager({ withinSolutionRoots: true });
                   await projectManager.addToProject(
                     detectedPath,
                     args.objectType,
@@ -1640,7 +1853,7 @@ export async function handleCreateD365File(
                   );
                   projectMsg = `\n✅ Added to project: ${path.basename(detectedPath)}`;
                 } else {
-                  projectMsg = `\n⚠️ Could not find .rnrproj for model '${actualModelName}' in ${solutionPathToUse}`;
+                  projectMsg = `\n⚠️ ${await ProjectFileFinder.describeNoProject(solutionPathToUse, actualModelName)}`;
                 }
               } catch (projErr) {
                 projectMsg = `\n⚠️ Could not add to project: ${projErr}`;
@@ -1651,15 +1864,19 @@ export async function handleCreateD365File(
           }
 
           // Scheduled, not awaited — see the smart-table path above.
-          void debouncedRefresh.refresh(context.bridge);
-
           const rawLabelWarning = rawLabelBpWarning(args.properties, finalObjectName);
           // #35: C# CreateTable() runs the same SetAxTableProperty() switch as the
           // smart path and ignores its return value just as thoroughly.
           const honestyReport = args.objectType === 'table'
-            ? await reconcileCreatedTableProperties(bridgeResult.filePath, args.properties)
+            ? await reconcileCreatedTableProperties(bridgeResult.filePath, args.properties, readDbOf(context))
               + await stampIndexValidTimeState(bridgeResult.filePath, args.properties)
-            : '';
+            : menuItemKindOf(args.objectType)
+              ? await reconcileCreatedMenuItem(bridgeResult.filePath, args.properties, readDbOf(context))
+              : '';
+
+          // Refresh only after the reconcile — see the smart-table path for what
+          // scheduling it first cost.
+          void debouncedRefresh.refresh(context.bridge);
 
           // Record the freshly-created file for non-git undo (see smart-table path).
           if (!fileExisted) {
@@ -1704,6 +1921,20 @@ export async function handleCreateD365File(
       }
     }
 
+    // The bridge validated a value and rejected it: the template would write the
+    // same value unchecked, so stop here instead of falling back.
+    const rejectedInput = bridgeFailure ? rejectedBridgeInput(bridgeFailure) : null;
+    if (rejectedInput) {
+      return {
+        content: [{
+          type: 'text',
+          text: `❌ Nothing was written — the bridge rejected an input value for ${args.objectType} ` +
+            `"${finalObjectName}": ${rejectedInput}\nCorrect the value and create it again.`,
+        }],
+        isError: true,
+      };
+    }
+
     // A view's <DataSource> must name the referenced QUERY'S ROOT DATASOURCE, not
     // the query. Neither `query` nor `view` is a bridge create type, so this
     // template is the only writer for them — read the query off disk (same model
@@ -1742,7 +1973,11 @@ export async function handleCreateD365File(
           args.objectType,
           finalObjectName,
           args.sourceCode,
-          effectiveProperties
+          // A class-extension skeleton derives its [ExtensionOf] target from the name
+          // when no baseClass is given — against THIS model's prefix and token.
+          args.objectType === 'class-extension' && !effectiveProperties?.modelName
+            ? { ...effectiveProperties, modelName: actualModelName }
+            : effectiveProperties
         );
 
     // Guard against HTML-entity-escaped xmlContent (e.g. "&lt;?xml..." instead of "<?xml...").
@@ -1782,10 +2017,16 @@ export async function handleCreateD365File(
       const classStrPattern = new RegExp(`\\bclassStr\\(\\s*${escapedOrig}\\s*\\)`, 'gi');
       replaced = replaced.replace(classStrPattern, (m) => m.replace(new RegExp(escapedOrig, 'i'), final));
 
+      // 4. the metadata <Name> — the identity this block used to leave behind.
+      //    Rewriting the declaration alone produced a file whose name, whose X++
+      //    and whose <Name> disagreed, reported ✅, and killed the next build
+      //    ("must be named X instead of Y to be consistent with its file name").
+      replaced = rewriteRootObjectName(replaced, orig, final);
+
       if (replaced !== xmlContent) {
         console.error(
-          `[create_d365fo_file] ✅ Fixed class name inconsistency: ` +
-          `replaced \`${orig}\` with \`${final}\` in XML content (class decl, classnum, classStr)`,
+          `[create_d365fo_file] ✅ Fixed name inconsistency: ` +
+          `replaced \`${orig}\` with \`${final}\` in XML content (<Name>, class decl, classnum, classStr)`,
         );
         xmlContent = replaced;
       }
@@ -1825,6 +2066,22 @@ export async function handleCreateD365File(
       xmlContent = XmlTemplateGenerator.sanitizeEnumXml(xmlContent);
     }
 
+    // Forms and form extensions are the only AOT roots in the metadata namespace,
+    // and their grandchildren must leave it again. Caller XML without it builds
+    // clean and then fails xppbp ("Error reading FormExtension") — so fix it here
+    // and say so. See formMetadataNamespace.ts for the census.
+    let namespaceNote = '';
+    if ((args.objectType === 'form' || args.objectType === 'form-extension') && args.xmlContent) {
+      const ns = ensureFormMetadataNamespace(xmlContent);
+      if (ns.changed) {
+        xmlContent = ns.xml;
+        namespaceNote =
+          `\n🔧 Added xmlns="${FORM_METADATA_NAMESPACE}" to the root and xmlns="" to its grandchildren — ` +
+          `the layout every shipped ${args.objectType === 'form' ? 'AxForm' : 'AxFormExtension'} has. ` +
+          `Without it the file builds but xppbp cannot read it.`;
+      }
+    }
+
     // Safety net: ensure every pair of adjacent </Method>…<Method> is separated by
     // exactly one blank line. This guards against xmlContent supplied by callers
     // (e.g. from generate or generate_d365fo_xml) that might already be
@@ -1843,9 +2100,22 @@ export async function handleCreateD365File(
     // used to come back as an identical ✅.
     let tableHonestyReport = '';
     if (args.objectType === 'table') {
-      const reconciled = reconcileTableCreateProperties(xmlContent, args.properties);
+      const props = args.properties as Record<string, unknown> | undefined;
+      const reconciled = reconcileTableCreateProperties(
+        xmlContent,
+        props,
+        // Caller xmlContent keeps its own delete actions: only the template's are ours.
+        await tableBpOptions(xmlContent, props, readDbOf(context), !args.xmlContent),
+      );
       xmlContent = reconciled.xml;
       tableHonestyReport = renderTableCreateHonestyReport(reconciled);
+    } else if (menuItemKindOf(args.objectType)) {
+      // Same report slot: the BP defaults a menu item got (menuItemBpDefaults.ts).
+      const r = applyMenuItemBpDefaults(xmlContent, args.properties as Record<string, unknown> | undefined, {
+        allDataSourcesLocal: await menuItemFormAllLocal(xmlContent, readDbOf(context)),
+      });
+      xmlContent = r.xml;
+      tableHonestyReport = renderMenuItemBpNote(r);
     }
 
     // Why this writer ran at all. Only set when a bridge create threw — an
@@ -1858,7 +2128,7 @@ export async function handleCreateD365File(
         `back with get_object_info before building on it.\n`
       : '';
 
-    // Form pattern gate: structural pattern violations (FP001-FP005, FP007)
+    // Form pattern gate: what the compiler rejects (FP001-FP005, FP007, FP011)
     // block the write when FORM_PATTERN_ENFORCE is enabled (default).
     // Recommendations are appended to the success message instead.
     let formPatternWarnings = '';
@@ -1872,6 +2142,32 @@ export async function handleCreateD365File(
       }
       if (gate.warningsText) {
         formPatternWarnings = `\n${gate.warningsText}\n`;
+      }
+    }
+
+    // Element-order gate (#989). The pattern validator above cannot see this: it
+    // parses with `explicitArray: false`, and no XML object model in this repo
+    // keeps sibling order — which is the one property being checked.
+    //
+    // An out-of-order element is DROPPED by the metadata deserializer without a
+    // word, so the write succeeds and produces a file the compiler reads
+    // differently from the one the caller sent. #979 is what that costs: two
+    // controls in the file and invisible to the platform, found only because a
+    // reader's count disagreed with the document. The scaffold cannot write that
+    // shape any more, but nothing stopped a caller from handing it straight to
+    // create. Form EXTENSIONS are gated too — they spell the control element
+    // `<FormControl i:type>`, and it is just as droppable.
+    if (args.objectType === 'form' || args.objectType === 'form-extension') {
+      const orderGate = gateOnControlElementOrder(
+        xmlContent,
+        `d365fo_file(action="create", ${args.objectType} ${finalObjectName})`,
+        isFormPatternEnforceEnabled(),
+      );
+      if (orderGate.blocked) {
+        return orderGate.blocked;
+      }
+      if (orderGate.warningsText) {
+        formPatternWarnings += `\n${orderGate.warningsText}\n`;
       }
     }
 
@@ -1899,6 +2195,26 @@ export async function handleCreateD365File(
     console.error(
       `[create_d365fo_file] XML preview: ${xmlContent.substring(0, 200)}...`
     );
+
+    // Last gate before the bytes land: file name, <Name> and the X++ declaration
+    // must name the same object. See objectIdentityGate.ts — this is refused
+    // rather than written because xppc refuses it anyway, one build later, and
+    // "Verified: on disk" cannot see it.
+    const identityProblems = checkObjectIdentity(xmlContent, finalObjectName);
+    if (identityProblems.length > 0) {
+      return {
+        content: [{
+          type: 'text',
+          text: renderIdentityRefusal(
+            args.objectType,
+            finalObjectName,
+            path.basename(normalizedFullPath),
+            identityProblems,
+          ),
+        }],
+        isError: true,
+      };
+    }
 
     // Write file matching D365FO convention: no BOM, CRLF, no trailing newline
     try {
@@ -1976,9 +2292,8 @@ export async function handleCreateD365File(
           console.error(
             `[create_d365fo_file] No .rnrproj found in solution directory`
           );
-          projectMessage = `\n⚠️ Could not find .rnrproj file for model '${actualModelName}' in solution directory.\n` +
-            `Searched in: ${solutionPathToUse}\n` +
-            `Please specify projectPath parameter explicitly or add it to .mcp.json.\n`;
+          projectMessage =
+            `\n⚠️ ${await ProjectFileFinder.describeNoProject(solutionPathToUse, actualModelName)}\n`;
         } else {
           console.error(
             `[create_d365fo_file] Found project file: ${detectedPath}`
@@ -2002,7 +2317,7 @@ export async function handleCreateD365File(
           const absoluteXmlPath = normalizedFullPath;
 
           // Add to project
-          const projectManager = new ProjectFileManager();
+          const projectManager = new ProjectFileManager({ withinSolutionRoots: true });
           const wasAdded = await timer.time('.rnrproj registration', () => projectManager.addToProject(
             projectPath,
             args.objectType,
@@ -2102,12 +2417,14 @@ export async function handleCreateD365File(
             `${finalObjectName !== args.objectName ? ` (prefixed from "${args.objectName}")` : ''}` +
             `${crossModelNotice}\n📁 ${normalizedFullPath}\n` +
             bridgeValidation +
+            namespaceNote +
             formPatternWarnings +
             bridgeFallbackNote +
             tableHonestyReport +
             rawLabelBpWarning(args.properties, finalObjectName) +
             labelAutoNote +
             extensibleEnumOrderingWarning(args.objectType, args.properties, finalObjectName) +
+            dataEntityCreateNotes(args.objectType, args.properties, finalObjectName) +
             projectMessage +
             verifyNote +
             indexNote +

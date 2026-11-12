@@ -3,10 +3,17 @@
  * Generate X++ code templates for common patterns
  */
 
+import { atlNodesForTable, atlArrangeLine } from '../../knowledge/atlNodes.generated.js';
 import type { CallToolRequest } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import { readMethodCall } from '../../utils/methodBodyHint.js';
-import { resolveObjectPrefix, applyObjectPrefix, deriveExtensionInfix, getObjectSuffix, applyObjectSuffix } from '../../utils/modelClassifier.js';
+import {
+  resolveObjectPrefix, applyObjectPrefix, deriveExtensionInfix, getObjectSuffix, applyObjectSuffix,
+  getExtensionClassNamingStyle, isAsGivenNamingMode, isNoPrefixMode,
+} from '../../utils/modelClassifier.js';
+import { normalizeModelToken } from '../../utils/modelToken.js';
+import { normalizeObjectName, resolveFormattedExtensionName } from '../../utils/objectNaming.js';
+import { classFormatsActive } from '../../utils/extensionNameFormat.js';
 import { getConfigManager } from '../../utils/configManager.js';
 import { enforceGrounding } from '../../utils/provenanceStore.js';
 
@@ -44,6 +51,10 @@ const CodeGenArgsSchema = z.object({
     'Required for extension patterns when EXTENSION_PREFIX is not configured. ' +
     'NEVER pass generic placeholders like "MyModel" — always use the real model name from .mcp.json.'
   ),
+  className: z.string().optional().describe(
+    'For the CoC extension patterns, under a configured extension class name format: the full class name ' +
+    '(ending in _Extension) the user chose for a case no format defines — the server asks for it.'
+  ),
   menuItemType: z.enum(['display', 'action', 'output']).optional()
     .describe('For menu-item pattern: type of menu item (display=form, action=class, output=report)'),
   baseName: z.string().optional()
@@ -54,9 +65,30 @@ const CodeGenArgsSchema = z.object({
     ),
   testMethods: z.array(z.string()).optional()
     .describe(
-      'For the systest pattern: the target class methods to write a test for. ' +
+      'For the systest pattern: the target methods to write a test for. ' +
       'One [SysTestMethod] per entry, each failing until its assertion is written. ' +
       'Read them from get_object_info(objectType="class", options:{members:"names"}).'
+    ),
+  /**
+   * Extra CLASS-level attributes for a systest, written as they appear in source
+   * (`SysTestGranularity(SysTestGranularity::Unit)`, `SysTestCheckInTest`).
+   * Placement is measured, not chosen — see applySysTestAttributes.
+   */
+  attributes: z.array(z.string()).optional(),
+  /** Where a systest's fixtures come from: a raw buffer (default) or ATL. */
+  arrange: z.enum(['buffer', 'atl']).optional(),
+  testTargetType: z.enum(['class', 'table', 'coc', 'event-handler', 'service', 'report-dp']).optional()
+    .describe(
+      'For the systest pattern: what `name` denotes, which decides the SHAPE of the test. ' +
+      '"class" (default) constructs and asserts. "table" emits the buffer shape — initValue(), ' +
+      'assertFalse(buffer.validateWrite()) and assertExpectedInfoLogMessage() — for a table rule, ' +
+      'including one a CoC class wraps. "coc" tests a class-method wrapper through the BASE class ' +
+      '(naming the _Extension class proves nothing about `next`). "event-handler" performs the write ' +
+      'and reads back what the handler changed. "service" calls a SysOperation service directly with ' +
+      'a hand-built contract (pass the contract class as `baseName`). "report-dp" drives a report data ' +
+      'provider directly: contract, processReport(), and the rows read back through the dataset getter ' +
+      '(name it in `datasetAccessor` — it is developer-written and cannot be derived). ' +
+      'prepare(mode="test") reports which one the target is and emits this parameter for you.'
     ),
   targetObject: z.string().optional()
     .describe('For menu-item pattern: target form/class/report name'),
@@ -232,18 +264,15 @@ class ${name}Service extends SysOperationServiceBase
   'er-custom-function': erCustomFunctionTemplate,
 };
 
-// Templates for EXTENSION elements: (baseName = element being extended, prefix = model/ISV infix)
-// Naming rules per https://learn.microsoft.com/en-us/dynamics365/fin-ops-core/dev-itpro/extensibility/naming-guidelines-extensions:
-//   table-extension class : {BaseTable}{Prefix}_Extension   (e.g. CustTableWHS_Extension)
-//   form-handler class    : {BaseForm}{Prefix}Form_Extension (e.g. SalesTableWHSForm_Extension)
+// Templates for EXTENSION classes: (baseName = element being extended, className = the
+// class name, computed by codeGenTool through extensionClassName() so the skeleton names
+// exactly what d365fo_file(action="create") will write — see there for why.
 
-function formHandlerTemplate(baseName: string, prefix: string): string {
-  // Class name: {BaseForm}{Prefix}Form_Extension
-  const className = baseName + prefix + 'Form_Extension';
+function formHandlerTemplate(baseName: string, className: string): string {
   return `
 /// <summary>
-/// Form extension class for ${baseName} (prefix: ${prefix})
-/// Naming: {BaseForm}{Prefix}Form_Extension per MS naming guidelines
+/// Form extension class for ${baseName}
+/// Named by the model's extension-class style — the exact name d365fo_file(action="create") writes.
 /// </summary>
 [ExtensionOf(formStr(${baseName}))]
 final class ${className}
@@ -277,13 +306,11 @@ final class ${className}
 }`;
 }
 
-function tableExtensionTemplate(baseName: string, prefix: string): string {
-  // Class name: {BaseTable}{Prefix}_Extension
-  const className = baseName + prefix + '_Extension';
+function tableExtensionTemplate(baseName: string, className: string): string {
   return `
 /// <summary>
-/// Table extension class for ${baseName} (prefix: ${prefix})
-/// Naming: {BaseTable}{Prefix}_Extension per MS naming guidelines
+/// Table extension class for ${baseName}
+/// Named by the model's extension-class style — the exact name d365fo_file(action="create") writes.
 /// </summary>
 [ExtensionOf(tableStr(${baseName}))]
 final class ${className}
@@ -326,13 +353,11 @@ final class ${className}
 }`;
 }
 
-function classExtensionTemplate(baseName: string, prefix: string): string {
-  // Class name: {BaseClass}{Prefix}_Extension per MS naming guidelines
-  const className = baseName + prefix + '_Extension';
+function classExtensionTemplate(baseName: string, className: string): string {
   return `
 /// <summary>
-/// Extension class for ${baseName} (prefix: ${prefix})
-/// Naming: {BaseClass}{Prefix}_Extension per MS naming guidelines
+/// Extension class for ${baseName}
+/// Named by the model's extension-class style — the exact name d365fo_file(action="create") writes.
 /// </summary>
 [ExtensionOf(classStr(${baseName}))]
 final class ${className}
@@ -359,14 +384,12 @@ final class ${className}
 }`;
 }
 
-function formDataSourceExtensionTemplate(formName: string, prefix: string, dataSourceName: string): string {
-  // Class name: {FormName}_{DataSourceName}{Prefix}DS_Extension per MS naming guidelines
+function formDataSourceExtensionTemplate(formName: string, className: string, dataSourceName: string): string {
   const dsName = dataSourceName || formName;
-  const className = `${formName}_${dsName}${prefix}DS_Extension`;
   return `
 /// <summary>
-/// Form data source extension class for ${formName}.${dsName} (prefix: ${prefix})
-/// Naming: {FormName}_{DataSourceName}{Prefix}DS_Extension per MS naming guidelines
+/// Form data source extension class for ${formName}.${dsName}
+/// Named by the model's extension-class style — the exact name d365fo_file(action="create") writes.
 /// Use this to wrap data source methods (init, executeQuery, write, delete, validateWrite, active).
 /// </summary>
 [ExtensionOf(formDataSourceStr(${formName}, ${dsName}))]
@@ -422,20 +445,26 @@ final class ${className}
 }`;
 }
 
-function formControlExtensionTemplate(formName: string, prefix: string, controlName: string): string {
-  // Class name: {FormName}_{ControlName}{Prefix}Ctrl_Extension per MS naming guidelines
+function formControlExtensionTemplate(formName: string, className: string, controlName: string): string {
   const ctrlName = controlName || 'ControlName';
-  const className = `${formName}_${ctrlName}${prefix}Ctrl_Extension`;
   return `
 /// <summary>
-/// Form control extension class for ${formName}.${ctrlName} (prefix: ${prefix})
-/// Naming: {FormName}_{ControlName}{Prefix}Ctrl_Extension per MS naming guidelines
+/// Form control extension class for ${formName}.${ctrlName}
+/// Named by the model's extension-class style — the exact name d365fo_file(action="create") writes.
 /// Use this to wrap a specific control's methods (modified, validate, lookup, gotFocus, …).
 /// IMPORTANT: Use get_object_info(objectType="form", name="${formName}", options={searchControl:"${ctrlName}"}) first to verify the exact control name.
 /// </summary>
 [ExtensionOf(formControlStr(${formName}, ${ctrlName}))]
 final class ${className}
 {
+    // Button / CommandButton control: wrap clicked() instead — modified, validate and lookup
+    // are for value-bearing controls and never run on a click:
+    //   public void clicked()
+    //   {
+    //       next clicked();
+    //       // TODO: Add logic that runs when the button is clicked
+    //   }
+
     /// <summary>
     /// Fires when the control value is changed by the user.
     /// </summary>
@@ -471,13 +500,11 @@ final class ${className}
 }`;
 }
 
-function mapExtensionTemplate(baseName: string, prefix: string): string {
-  // Class name: {MapName}{Prefix}_Extension per MS naming guidelines
-  const className = `${baseName}${prefix}_Extension`;
+function mapExtensionTemplate(baseName: string, className: string): string {
   return `
 /// <summary>
-/// Map extension class for ${baseName} (prefix: ${prefix})
-/// Naming: {MapName}{Prefix}_Extension per MS naming guidelines
+/// Map extension class for ${baseName}
+/// Named by the model's extension-class style — the exact name d365fo_file(action="create") writes.
 /// Use this to add or wrap methods on an X++ Map (InventItemOrdered, LogisticsPostalAddress, …).
 /// </summary>
 [ExtensionOf(mapStr(${baseName}))]
@@ -520,8 +547,84 @@ final class ${className}
  *  - rollback is the framework default, so there is no attribute to add and no
  *    cleanup to write.
  */
+/**
+ * Merges caller-supplied attributes into the generated class attribute block.
+ *
+ * Placement is not a style choice and it is not guessed. A census of the 488
+ * shipped test classes that mention SysTest (2026-09-02) puts SysTestTarget
+ * (15/15), SysTestGranularity (135/136), SysTestCaseConfigurationKeyConstraint
+ * (75/75), SysTestCaseUseSingleInstance (28/28) and SysTestCaseDataDependency
+ * (7/7) on the CLASS, and SysTestMethod (331/331) plus SysTestCheckInTest
+ * (1,616/1,621) on the METHOD. So `attributes` lands on the class, except
+ * SysTestCheckInTest, which is routed to the methods where it belongs.
+ *
+ * The multi-attribute form is the stacked block shipped code uses — one per line
+ * inside ONE pair of brackets, comma separated. Separate bracket pairs stacked on
+ * a member are a compile error (validator ATTR003), so this never emits them.
+ */
+export function applySysTestAttributes(code: string, attributes: readonly string[]): string {
+  const wanted = attributes.map(a => a.trim()).filter(Boolean);
+  if (wanted.length === 0) return code;
+
+  // SysTestCheckInTest marks which TESTS run at check-in, so it goes on the
+  // methods. Everything else configures the class.
+  const isCheckIn = (a: string) => /^SysTestCheckInTest(Attribute)?$/i.test(a);
+  const classAttrs = wanted.filter(a => !isCheckIn(a));
+  const methodAttrs = wanted.filter(isCheckIn);
+
+  let out = code;
+  if (classAttrs.length > 0) {
+    out = out.replace(/^\[(SysTestTarget\([^\n]*?\))\]$/m, (_m, target: string) =>
+      `[\n${[target, ...classAttrs].join(',\n')}\n]`);
+  }
+  if (methodAttrs.length > 0) {
+    // `[SysTestMethod]` on its own line becomes `[SysTestMethod, SysTestCheckInTest]`.
+    out = out.replace(/^(\s*)\[SysTestMethod\]$/gm, (_m, indent: string) =>
+      `${indent}[${['SysTestMethod', ...methodAttrs].join(', ')}]`);
+  }
+  return out;
+}
+
+/**
+ * Rewrites the generated Arrange sections to build fixtures through ATL.
+ *
+ * ATL is the platform's own answer to "arrange", and the part nobody can guess is
+ * the tree: `AtlDataRootNode` declares ONE accessor of its own and every module
+ * arrives on an extension class in another package, which is why a model without
+ * the reference fails on `data.invent()` rather than on the class. The node index
+ * is generated from the AOT (scripts/oracles/atlNodes.ts), so the emitted line is
+ * read, never composed.
+ */
+export function applyAtlArrange(code: string, targetTable: string | undefined): string {
+  const candidates = targetTable ? atlNodesForTable(targetTable) : [];
+  const line = candidates.length > 0
+    ? `        ${targetTable} atlRecord = ${atlArrangeLine(candidates[0])};`
+    : '';
+  const alternatives = candidates.slice(1, 3)
+    .map(n => `        //   ${atlArrangeLine(n)}`).join('\n');
+
+  const block = [
+    '        // ATL fixture. A validation test does NOT need one — table rules run on an',
+    '        // unsaved buffer — so delete this when the buffer below is enough.',
+    '        AtlDataRootNode data = AtlDataRootNode::construct();',
+    line,
+    alternatives ? '        // Other nodes produce the same buffer and are NOT interchangeable:' : '',
+    alternatives,
+    !targetTable || candidates.length > 0 ? '' :
+      `        // ATL ships no node for ${targetTable}: build the buffer directly with initValue().`,
+  ].filter(Boolean).join('\n');
+
+  // INSERT after the Arrange comment rather than replacing it. Each template's
+  // marker carries the reason that section exists ("an unsaved buffer is enough",
+  // "the BASE class"), and replacing the line deleted all of it. The first draft
+  // matched `// Arrange$` — anchored at the end — so it replaced nothing at all,
+  // which is how the loss was caught before it shipped.
+  return code.replace(/^([ \t]*\/\/ Arrange\b.*)$/gm, (_m, marker: string) => `${marker}\n${block}`);
+}
+
 function sysTestTemplate(targetClass: string, methods: string[]): string {
   const testFor = (method: string): string => {
+    // (class targets — the table shape is sysTestTableTemplate below)
     const cap = method.charAt(0).toUpperCase() + method.slice(1);
     return `
     /// <summary>
@@ -584,7 +687,463 @@ ${bodies}
 }`;
 }
 
-const extensionTemplates: Record<string, (baseName: string, prefix: string) => string> = {
+/**
+ * SysTest case for a TABLE method — the shape the daily loop actually needs.
+ *
+ * The class template above cannot express it. A table's validation rules are not
+ * reached through `new X()`: they run on a buffer, they answer with a boolean,
+ * and they say why they refused through the infolog rather than by throwing. So
+ * a test for `validateWrite` arranges a buffer, calls the method, and asserts
+ * BOTH halves — the verdict and the message — or it passes for the wrong reason.
+ *
+ * Across 1,593 real MCP calls the single most-requested X++ topic was the table
+ * CoC contract (validateWrite / next placement / checkFailed / orig()), and this
+ * was the one thing the TDD path could not scaffold: both `prepare(mode="test")`
+ * and this generator accepted classes only.
+ *
+ * Every construct below was compiled on the VM before it was written here
+ * (`scripts/oracles/probes/coverage-v3b.ts`, probe `TableMethodTest`):
+ *  - `UtilElementType::Table` is the right second argument to SysTestTarget;
+ *  - `assertExpectedInfoLogMessage(_infoMessage, _message)` exists on SysTestCase
+ *    and is called AFTER the act, because it scans the infolog for the text —
+ *    which is the resolved LABEL TEXT, not the "@Label:Id" the code passes;
+ *  - a buffer needs `initValue()` and no insert: validation runs on an unsaved row.
+ */
+function sysTestTableTemplate(targetTable: string, methods: string[]): string {
+  /** Validation methods answer with a boolean AND an infolog line. */
+  const VALIDATION = new Set(['validatewrite', 'validatefield', 'validatedelete']);
+  /** Write methods need a transaction and a re-read to prove anything. */
+  const WRITE = new Set(['insert', 'update', 'delete']);
+
+  const testFor = (method: string): string => {
+    const cap = method.charAt(0).toUpperCase() + method.slice(1);
+    const lower = method.toLowerCase();
+
+    if (VALIDATION.has(lower)) {
+      const arg = lower === 'validatefield' ? `fieldNum(${targetTable}, <Field>)` : '';
+      return `
+    /// <summary>
+    /// TODO: name the rule this pins down — "rejects a downgrade", not "tests ${method}".
+    /// </summary>
+    [SysTestMethod]
+    public void test${cap}Rejects()
+    {
+        // Arrange — an unsaved buffer is enough; validation does not need a row.
+        ${targetTable} ${lcFirst(targetTable)};
+
+        ${lcFirst(targetTable)}.initValue();
+        // TODO: set the fields that make the rule fire, and only those.
+
+        // Act + Assert — the verdict…
+        this.assertFalse(${lcFirst(targetTable)}.${method}(${arg}), '${method} must reject this row');
+
+        // …and the reason. Pass the RESOLVED label text: the assertion scans the
+        // infolog, which holds the text, not the "@Label:Id" the rule passed.
+        this.assertExpectedInfoLogMessage('TODO: the text the rule writes');
+    }
+
+    /// <summary>
+    /// The other half: a row that must be ACCEPTED. Without it a rule that
+    /// refuses everything passes the test above.
+    /// </summary>
+    [SysTestMethod]
+    public void test${cap}Accepts()
+    {
+        ${targetTable} ${lcFirst(targetTable)};
+
+        ${lcFirst(targetTable)}.initValue();
+        // TODO: set a valid combination.
+
+        this.assertTrue(${lcFirst(targetTable)}.${method}(${arg}), '${method} must accept a valid row');
+    }
+`;
+    }
+
+    if (WRITE.has(lower)) {
+      return `
+    /// <summary>
+    /// TODO: state what ${method}() must do beyond writing the row.
+    /// </summary>
+    [SysTestMethod]
+    public void test${cap}()
+    {
+        ${targetTable} ${lcFirst(targetTable)};
+        ${targetTable} reread;
+
+        ttsbegin;
+        ${lcFirst(targetTable)}.initValue();
+        // TODO: set the fields the logic reads.
+        ${lcFirst(targetTable)}.${method}();
+        ttscommit;
+
+        // Prove it from the DATABASE, not from the buffer in hand.
+        select firstonly reread
+            where reread.RecId == ${lcFirst(targetTable)}.RecId;
+
+        // TODO: assert what ${method}() defaulted, stamped or cascaded.
+        this.fail('test${cap} is not implemented yet.');
+    }
+`;
+    }
+
+    return `
+    /// <summary>
+    /// TODO: state the behaviour this pins down, in one sentence.
+    /// </summary>
+    [SysTestMethod]
+    public void test${cap}()
+    {
+        ${targetTable} ${lcFirst(targetTable)};
+
+        ${lcFirst(targetTable)}.initValue();
+        // TODO: arrange the fields ${method}() reads, then call it.
+
+        // TODO: replace with the assertion this test exists for.
+        this.fail('test${cap} is not implemented yet.');
+    }
+`;
+  };
+
+  const bodies = (methods.length > 0 ? methods : ['validateWrite']).map(testFor).join('');
+
+  return `
+/// <summary>
+/// Unit tests for the table methods of <c>${targetTable}</c>.
+/// </summary>
+/// <remarks>
+/// Each test runs in its own transaction, which the framework rolls back — rows
+/// created here need no cleanup. Table VALIDATION runs on an unsaved buffer, so
+/// most of these tests never touch the database at all.
+/// </remarks>
+[SysTestTarget(tableStr(${targetTable}), UtilElementType::Table)]
+class ${targetTable}Test extends SysTestCase
+{
+    /// <summary>
+    /// Runs before EACH test method. setUpTestCase() runs once for the class.
+    /// </summary>
+    public void setUp()
+    {
+        super();
+
+        // TODO: arrange shared fixtures here, or delete this method.
+    }
+${bodies}}`;
+}
+
+/**
+ * SysTest for a CHAIN OF COMMAND wrapper on a class method.
+ *
+ * The shape is not the plain class shape, and the difference is the whole point:
+ * **a CoC test never names the wrapper**. CoC is transparent at the call site, so
+ * the test constructs the BASE class, calls the (now-wrapped) method and asserts
+ * the transform is observable. That is the behavioural signal a golden diff
+ * cannot give - a golden judges the wrapper SHAPE, not that `next` is actually
+ * reached and its result used.
+ *
+ * Promoted from `eval/systests/L2-coc-extension.xml`, which ran under
+ * SysTestConsole on 2026-08-31 and passed 2/2. The second method is not padding:
+ * a wrapper that ignores `next` and returns a constant passes the first assertion
+ * alone, so a second input has to prove the base value survives.
+ */
+function sysTestCocTemplate(baseClass: string, methods: string[]): string {
+  const testFor = (method: string): string => {
+    const cap = method.charAt(0).toUpperCase() + method.slice(1);
+    return `
+    /// <summary>
+    /// TODO: state what the wrapper ADDS, e.g. "appends the verified suffix".
+    /// </summary>
+    [SysTestMethod]
+    public void test${cap}IsWrapped()
+    {
+        // Arrange - the BASE class. Naming the _Extension class here would test
+        // nothing: CoC is transparent, and a wrapper is only observable through
+        // the method it wraps.
+        ${baseClass} instance = new ${baseClass}();
+
+        // Act
+        // TODO: call instance.${method}(...) with an input the wrapper transforms.
+
+        // Assert - the transformed value, not merely "not empty".
+        this.fail('test${cap}IsWrapped is not implemented yet.');
+    }
+
+    /// <summary>
+    /// The base value survives. Without this, a wrapper that ignores next and
+    /// returns a constant passes the test above.
+    /// </summary>
+    [SysTestMethod]
+    public void test${cap}PreservesBaseValueForDifferentInput()
+    {
+        ${baseClass} instance = new ${baseClass}();
+
+        // TODO: a DIFFERENT input, asserting the base part is carried through
+        // unchanged and only the wrapper contribution is added.
+        this.fail('test${cap}PreservesBaseValueForDifferentInput is not implemented yet.');
+    }
+`;
+  };
+
+  const bodies = (methods.length > 0 ? methods : ['wrappedMethod']).map(testFor).join('');
+
+  return `
+/// <summary>
+/// Runtime tests for the Chain of Command wrapper on <c>${baseClass}</c>.
+/// </summary>
+/// <remarks>
+/// The wrapper class is deliberately not referenced: CoC is transparent at the
+/// call site, so these tests exercise the base class and observe the wrapper
+/// through its effect. Remove the wrapper and they must fail - that is what
+/// proves they test the wrapper at all.
+/// </remarks>
+[SysTestTarget(classStr(${baseClass}), UtilElementType::Class)]
+class ${baseClass}CocTest extends SysTestCase
+{
+${bodies}}`;
+}
+
+/**
+ * SysTest for a table DATA EVENT HANDLER.
+ *
+ * An event handler fires out of band: it cannot return a value or block the call
+ * the way a CoC wrapper can, so the only way to see it is to perform the write
+ * and read back what it changed. A golden diff can confirm the handler class and
+ * its attribute exist with the right signature; it cannot confirm the default is
+ * ever applied.
+ *
+ * Promoted from `eval/systests/L2-event-handler-basic.xml` (ran 2026-08-31,
+ * passed 2/2). Both halves are needed: the handler must fire when it should AND
+ * leave an explicit value alone, or a handler that overwrites unconditionally
+ * passes the first test.
+ */
+function sysTestEventHandlerTemplate(targetTable: string, methods: string[]): string {
+  const buffer = lcFirst(targetTable);
+  const testFor = (event: string): string => {
+    const cap = event.charAt(0).toUpperCase() + event.slice(1);
+    return `
+    /// <summary>
+    /// TODO: state the rule, e.g. "a blank Subject is defaulted on insert".
+    /// </summary>
+    [SysTestMethod]
+    public void test${cap}AppliesTheRule()
+    {
+        ${targetTable} ${buffer};
+
+        // Arrange - set the key and LEAVE BLANK the field the handler fills.
+        // TODO: set the mandatory fields, and only those.
+        ${buffer}.insert();
+
+        // Assert on the buffer AFTER the write: the handler mutated it in place.
+        this.fail('test${cap}AppliesTheRule is not implemented yet.');
+    }
+
+    /// <summary>
+    /// An explicit value is left untouched. Without this, a handler that
+    /// overwrites unconditionally passes the test above.
+    /// </summary>
+    [SysTestMethod]
+    public void test${cap}PreservesAnExplicitValue()
+    {
+        ${targetTable} ${buffer};
+
+        // TODO: set the field the handler would default, to a distinct value.
+        ${buffer}.insert();
+
+        this.fail('test${cap}PreservesAnExplicitValue is not implemented yet.');
+    }
+`;
+  };
+
+  const bodies = (methods.length > 0 ? methods : ['inserting']).map(testFor).join('');
+
+  return `
+/// <summary>
+/// Runtime tests for the data event handlers on <c>${targetTable}</c>.
+/// </summary>
+/// <remarks>
+/// Each test runs in its own transaction, which the framework rolls back - the
+/// rows inserted here need no cleanup. The handler is observed through its
+/// EFFECT, never referenced by name: an event handler cannot return a value, so
+/// performing the write is the only way to see it run.
+/// </remarks>
+[SysTestTarget(tableStr(${targetTable}), UtilElementType::Table)]
+class ${targetTable}EventTest extends SysTestCase
+{
+${bodies}}`;
+}
+
+/**
+ * SysTest for a SysOperation SERVICE method.
+ *
+ * The service is called DIRECTLY, bypassing the controller, the dialog and the
+ * batch queue - exactly as a unit test should, and exactly what makes it fast and
+ * deterministic. A golden diff can confirm the method exists with the right
+ * signature; only this can confirm the arithmetic.
+ *
+ * Promoted from `eval/systests/L3-batch-basic.xml` (ran 2026-08-31, passed 2/2).
+ * The contract class is a PARAMETER, never derived: the sysoperation scaffold
+ * emits `{N}DataContract` while hand-written services commonly use `{N}Contract`,
+ * and guessing produces a class that does not exist.
+ */
+function sysTestServiceTemplate(serviceClass: string, contractClass: string, methods: string[]): string {
+  const testFor = (method: string): string => {
+    const cap = method.charAt(0).toUpperCase() + method.slice(1);
+    return `
+    /// <summary>
+    /// TODO: state the rule as an equation, e.g. "10 * 3 = 30".
+    /// </summary>
+    [SysTestMethod]
+    public void test${cap}()
+    {
+        // Arrange - the contract carries every input; there is no dialog here.
+        ${contractClass} contract = new ${contractClass}();
+        // TODO: contract.parmSomething(<value>);
+
+        ${serviceClass} service = new ${serviceClass}();
+
+        // Act - call the service method directly, not through the controller.
+        // TODO: capture the result of service.${method}(contract).
+
+        // Assert
+        this.fail('test${cap} is not implemented yet.');
+    }
+
+    /// <summary>
+    /// A second input, so the test pins an equation rather than one constant.
+    /// </summary>
+    [SysTestMethod]
+    public void test${cap}WithDifferentInputs()
+    {
+        ${contractClass} contract = new ${contractClass}();
+        // TODO: different values, a different expected result.
+
+        ${serviceClass} service = new ${serviceClass}();
+
+        this.fail('test${cap}WithDifferentInputs is not implemented yet.');
+    }
+`;
+  };
+
+  const bodies = (methods.length > 0 ? methods : ['process']).map(testFor).join('');
+
+  return `
+/// <summary>
+/// Unit tests for the SysOperation service <c>${serviceClass}</c>.
+/// </summary>
+/// <remarks>
+/// The service is exercised directly with a hand-built contract: no controller,
+/// no dialog, no batch. That is what keeps these tests fast and deterministic -
+/// the plumbing is the framework business, the arithmetic is yours.
+/// </remarks>
+[SysTestTarget(classStr(${serviceClass}), UtilElementType::Class)]
+class ${serviceClass}Test extends SysTestCase
+{
+${bodies}}`;
+}
+
+/**
+ * SysTest for a report DATA PROVIDER.
+ *
+ * A report has two halves and only one of them is testable here. The X++ half
+ * ends when the provider has staged its rows; everything after that is RDL, and
+ * whether the design binds a field is a question for the Report Designer. So the
+ * test constructs the provider, hands it a contract, calls `processReport()` and
+ * reads the rows back through the dataset getter — which is exactly the boundary
+ * the framework itself uses.
+ *
+ * Compiler-verified before it was written (probe `coverage-v4g.ts`):
+ * `processReport()` is callable from outside, `parmQuery(new Query())` compiles,
+ * and the dataset getter returns the temp-table buffer.
+ *
+ * The accessor is a PARAMETER and is never derived. `SrsReportDataProviderBase`
+ * has eleven members and none of them is a `getTmp*`: the getter is written by
+ * the developer and carries `[SRSReportDataSetAttribute]`. The platform ships
+ * `geAssetBarCodeTmp` — a typo, and a permanent one — which is why the
+ * `report-dataset-extension` pattern already takes the same name as input rather
+ * than guessing it.
+ */
+function sysTestReportDpTemplate(
+  dpClass: string,
+  contractClass: string,
+  accessor: string,
+  tmpBuffer: string,
+  methods: string[],
+): string {
+  const testFor = (method: string): string => {
+    const cap = method.charAt(0).toUpperCase() + method.slice(1);
+    return `
+    /// <summary>
+    /// TODO: state what this run must produce, e.g. "one row per posted invoice".
+    /// </summary>
+    [SysTestMethod]
+    public void test${cap}StagesRows()
+    {
+        // Arrange - the contract carries every input the dialog would have
+        // collected. There is no controller here and no render request.
+        ${contractClass} contract = new ${contractClass}();
+        // TODO: contract.parmSomething(<value>);
+
+        ${dpClass} dp = new ${dpClass}();
+        dp.parmDataContract(contract);
+
+        // Act - processReport() is the entry point the framework calls, and it
+        // is callable directly (compiler-verified).
+        dp.processReport();
+
+        // Assert - read the rows back through the DATASET GETTER, the method
+        // carrying [SRSReportDataSetAttribute]. That is the contract the RDL
+        // consumes, so it is the thing worth asserting.
+        ${tmpBuffer} staged = dp.${accessor}();
+
+        this.fail('test${cap}StagesRows is not implemented yet.');
+    }
+
+    /// <summary>
+    /// The empty case. A provider that stages rows unconditionally passes the
+    /// test above, so one input that must produce NOTHING is what pins it.
+    /// </summary>
+    [SysTestMethod]
+    public void test${cap}StagesNothingWhenThereIsNoData()
+    {
+        ${contractClass} contract = new ${contractClass}();
+        // TODO: values that select no source rows.
+
+        ${dpClass} dp = new ${dpClass}();
+        dp.parmDataContract(contract);
+        dp.processReport();
+
+        ${tmpBuffer} staged = dp.${accessor}();
+
+        this.fail('test${cap}StagesNothingWhenThereIsNoData is not implemented yet.');
+    }
+`;
+  };
+
+  const bodies = (methods.length > 0 ? methods : ['processReport']).map(testFor).join('');
+
+  return `
+/// <summary>
+/// Unit tests for the report data provider <c>${dpClass}</c>.
+/// </summary>
+/// <remarks>
+/// The provider is exercised directly: a hand-built contract, processReport(),
+/// and the dataset getter. No controller, no dialog, no SSRS render request -
+/// which is what makes this fast, deterministic, and able to fail for exactly
+/// one reason. What it does NOT cover is the design: whether the RDL binds these
+/// fields is a question for the Report Designer, not for a SysTest.
+/// </remarks>
+[SysTestTarget(classStr(${dpClass}), UtilElementType::Class)]
+class ${dpClass}Test extends SysTestCase
+{
+${bodies}}`;
+}
+
+/** `CustTable` → `custTable`, the buffer name the platform's own code uses. */
+function lcFirst(name: string): string {
+  return name.charAt(0).toLowerCase() + name.slice(1);
+}
+
+/** (baseName, className) — className unused by event-handler, which is not an extension class. */
+const extensionTemplates: Record<string, (baseName: string, className: string) => string> = {
   'form-handler': formHandlerTemplate,
   'table-extension': tableExtensionTemplate,
   'event-handler': eventHandlerTemplate,
@@ -718,8 +1277,8 @@ function reportCustomDesignTemplate(
   baseController: string,
   documentType: string,
   designName: string,
+  customReport = `${prefix}${standardReport}`,
 ): string {
-  const customReport = `${prefix}${standardReport}`;
   return `
 // ── 1. Controller — runs YOUR copy of the report ────────────────────────
 /// <summary>
@@ -2174,6 +2733,18 @@ const EXTENSION_PATTERNS = new Set([
   'report-dataset-extension', 'report-custom-design', 'report-menu-redirect',
 ]);
 const XML_PATTERNS = new Set(['security-privilege', 'menu-item']);
+/**
+ * The type of the object each CoC pattern's [ExtensionOf] names — what selects an
+ * extension class name format. event-handler and the report trio write no CoC class.
+ */
+const PATTERN_BASE_TYPE: Record<string, string> = {
+  'class-extension': 'class',
+  'table-extension': 'table',
+  'form-handler': 'form',
+  'map-extension': 'map',
+  'form-datasource-extension': 'form-datasource',
+  'form-control-extension': 'form-control',
+};
 
 export async function codeGenTool(request: CallToolRequest) {
   try {
@@ -2183,7 +2754,24 @@ export async function codeGenTool(request: CallToolRequest) {
     const resolvedModelName = args.modelName || getConfigManager().getModelName() || '';
     const prefix = resolveObjectPrefix(resolvedModelName);
     // Extension infix: PascalCase form without underscore (e.g. "XY" → "Xy" when env has "XY_")
-    const extensionInfix = deriveExtensionInfix(prefix);
+    // With no prefix by choice (naming.prefixSource=none) the model name is the token
+    // these patterns embed, as it is in the extension names the writer produces.
+    const extensionInfix =
+      deriveExtensionInfix(prefix) ||
+      (isNoPrefixMode() && resolvedModelName ? normalizeModelToken(resolvedModelName) : '');
+    const noPrefixNote = '📌 **Naming:** no prefix (naming.prefixSource=none) — ';
+    // The name d365fo_file(action="create") WILL write for an extension class, from the
+    // writer's own function. Assembled here by hand it disagreed with the writer in every
+    // style: the writer puts the token right before "_Extension", so the old
+    // `SalesTableCRForm_Extension` / `SalesTable_SalesLineCRDS_Extension` were written as
+    // `…CRFormCR_Extension` / `…CRDSCR_Extension`, and a model-name class style was
+    // ignored outright. Shipped code agrees with the writer's placement: of 217 form
+    // data-source extension classes, 12 carry the token after "DS" and none before it;
+    // 3 of 596 form extension classes use "{Infix}Form_Extension".
+    const extensionClassName = (stem: string) =>
+      normalizeObjectName(`${stem}_Extension`, 'class-extension', resolvedModelName || undefined, undefined, { knownBase: true });
+    const classStyleLine =
+      `  Style: ${getExtensionClassNamingStyle()} (EXTENSION_CLASS_NAMING_STYLE) — the name d365fo_file(action="create") writes.`;
 
     let code: string;
     let displayName: string;
@@ -2238,26 +2826,45 @@ export async function codeGenTool(request: CallToolRequest) {
       );
       if (groundingError) return groundingError;
 
+      // A configured extension class name format names the CoC class instead of the
+      // style, from the base `name` and the type this pattern extends — the same
+      // resolution d365fo_file(action="create") applies to the [ExtensionOf] it writes.
+      const patternBaseType = PATTERN_BASE_TYPE[args.pattern];
+      const formatted = patternBaseType
+        ? resolveFormattedExtensionName(args.className?.trim() || args.name, 'class-extension', {
+            extendedBase: args.name,
+            baseType: patternBaseType,
+          })
+        : ({ kind: 'none' } as const);
+      if (formatted.kind === 'ask' || formatted.kind === 'invalid') {
+        return { content: [{ type: 'text', text: `❌ Not generated: ${formatted.message}` }], isError: true };
+      }
+      const nameClass = (stem: string) => (formatted.kind === 'name' ? formatted.name : extensionClassName(stem));
+      const styleLine = formatted.kind === 'name'
+        ? `  Format: ${formatted.setting} — the name d365fo_file(action="create") writes.`
+        : classStyleLine;
+      const named = !!extensionInfix || formatted.kind === 'name';
+
       // ── form-datasource-extension / form-control-extension (3-param templates) ──
       if (args.pattern === 'form-datasource-extension') {
         const formName = args.name;
         const dsName = args.baseName || args.name;
-        code = formDataSourceExtensionTemplate(formName, extensionInfix, dsName);
+        const className = nameClass(`${formName}_${dsName}DS`);
+        code = formDataSourceExtensionTemplate(formName, className, dsName);
         displayName = formName;
-        const className = `${formName}_${dsName}${extensionInfix}DS_Extension`;
-        namingNote = extensionInfix
-          ? `📌 **Naming (MS guidelines):** Generated class: \`${className}\`\n  Form: \`${formName}\`, DataSource: \`${dsName}\`, Prefix infix: \`${extensionInfix}\``
-          : `⚠️ **No prefix resolved** — pass \`modelName\` or set \`EXTENSION_PREFIX\` env var.\n  Generated bare name: \`${formName}_${dsName}DS_Extension\` (not MS-compliant without infix).`;
+        namingNote = named
+          ? `📌 **Naming:** Generated class: \`${className}\`\n  Form: \`${formName}\`, DataSource: \`${dsName}\`\n${styleLine}`
+          : `⚠️ **No prefix resolved** — pass \`modelName\` or set \`EXTENSION_PREFIX\` env var.\n  Generated bare name: \`${className}\` (not MS-compliant without infix).`;
 
       } else if (args.pattern === 'form-control-extension') {
         const formName = args.name;
         const ctrlName = args.baseName || 'ControlName';
-        code = formControlExtensionTemplate(formName, extensionInfix, ctrlName);
+        const className = nameClass(`${formName}_${ctrlName}Ctrl`);
+        code = formControlExtensionTemplate(formName, className, ctrlName);
         displayName = formName;
-        const className = `${formName}_${ctrlName}${extensionInfix}Ctrl_Extension`;
-        namingNote = extensionInfix
-          ? `📌 **Naming (MS guidelines):** Generated class: \`${className}\`\n  Form: \`${formName}\`, Control: \`${ctrlName}\`, Prefix infix: \`${extensionInfix}\``
-          : `⚠️ **No prefix resolved** — pass \`modelName\` or set \`EXTENSION_PREFIX\` env var.\n  Generated bare name: \`${formName}_${ctrlName}Ctrl_Extension\` (not MS-compliant without infix).`;
+        namingNote = named
+          ? `📌 **Naming:** Generated class: \`${className}\`\n  Form: \`${formName}\`, Control: \`${ctrlName}\`\n${styleLine}`
+          : `⚠️ **No prefix resolved** — pass \`modelName\` or set \`EXTENSION_PREFIX\` env var.\n  Generated bare name: \`${className}\` (not MS-compliant without infix).`;
 
       } else if (args.pattern === 'report-dataset-extension') {
         const dpClass = args.name;
@@ -2300,15 +2907,18 @@ export async function codeGenTool(request: CallToolRequest) {
         const baseController = args.baseName?.trim() || `${standardReport}Controller`;
         const documentType = args.documentType?.trim() || 'SalesOrderConfirmation';
         const designName = args.designName?.trim() || 'Report';
+        // The copy is a NEW object: under naming.prefixSource=none the model token
+        // trails it (SalesInvoiceABC), so the model name is never a leading prefix.
+        const customReport = isNoPrefixMode() ? `${standardReport}${extensionInfix}` : `${extensionInfix}${standardReport}`;
         code = reportCustomDesignTemplate(
-          standardReport, extensionInfix, baseController, documentType, designName);
-        displayName = `${extensionInfix}${standardReport}`;
+          standardReport, extensionInfix, baseController, documentType, designName, customReport);
+        displayName = customReport;
         namingNote =
-          `📌 **Generated:** \`${extensionInfix}${standardReport}Controller extends ${baseController}\` ` +
-          `+ \`${extensionInfix}${standardReport}PrintMgmtHandler\`` +
+          `📌 **Generated:** \`${customReport}Controller extends ${baseController}\` ` +
+          `+ \`${customReport}PrintMgmtHandler\`` +
           (extensionInfix ? '' : ' — ⚠️ no prefix resolved; set `EXTENSION_PREFIX` or pass `modelName`.') +
           `\n\n**Do this first:** duplicate the standard \`${standardReport}\` report into your model and ` +
-          `rename the copy \`${extensionInfix}${standardReport}\`. Neither class compiles until it exists.\n\n` +
+          `rename the copy \`${customReport}\`. Neither class compiles until it exists.\n\n` +
           `⚠️ **Verify two names against the real objects** — both are compile-time checked: the base ` +
           `controller (\`${baseController}\`) and the DESIGN inside the report (\`${designName}\`). ` +
           `Read the design from the AxReport, not from habit: shipped reports do use "Report", but it is a ` +
@@ -2319,7 +2929,7 @@ export async function codeGenTool(request: CallToolRequest) {
 
       } else if (args.pattern === 'report-menu-redirect') {
         const controllerClass = args.name;
-        const customReport = args.baseName?.trim() || `${extensionInfix}Report`;
+        const customReport = args.baseName?.trim() || (isNoPrefixMode() ? `Report${extensionInfix}` : `${extensionInfix}Report`);
         const designName = args.designName?.trim() || 'Report';
         code = reportMenuRedirectTemplate(controllerClass, extensionInfix, customReport, designName);
         displayName = controllerClass;
@@ -2345,7 +2955,9 @@ export async function codeGenTool(request: CallToolRequest) {
             isError: true,
           };
         }
-        code = extTemplate(baseName, extensionInfix);
+        // event-handler is not an extension class and ignores the name.
+        const className = nameClass(args.pattern === 'form-handler' ? `${baseName}Form` : baseName);
+        code = extTemplate(baseName, className);
         displayName = baseName;
 
         if (args.pattern === 'event-handler') {
@@ -2353,9 +2965,8 @@ export async function codeGenTool(request: CallToolRequest) {
             `  Handles onInserted and onValidatedWrite events of \`${baseName}\`\n` +
             `  Add more handlers by repeating the [SubscribesTo] pattern.`;
         } else if (args.pattern === 'class-extension') {
-          const exampleClass = `${baseName}${extensionInfix}_Extension`;
-          const namingLine = extensionInfix
-            ? `📌 **Naming (MS guidelines):** Generated class: \`${exampleClass}\`\n  Base class: \`${baseName}\`, Prefix infix: \`${extensionInfix}\``
+          const namingLine = named
+            ? `📌 **Naming:** Generated class: \`${className}\`\n  Base class: \`${baseName}\`\n${styleLine}`
             : `⚠️ **No prefix resolved** — set \`EXTENSION_PREFIX\` env var or pass \`modelName\` argument.\n  Generated bare name without prefix infix (e.g. \`${baseName}_Extension\`) which is **not MS-compliant**.`;
           namingNote = namingLine + '\n\n' +
             `🚨 **REQUIRED before adding CoC methods:**\n` +
@@ -2364,32 +2975,88 @@ export async function codeGenTool(request: CallToolRequest) {
             `   in the same class will always cause a compile error.\n` +
             `   The signature tool tells you whether the original is \`static\` or instance, so you generate exactly ONE CoC method.`;
         } else {
-          const exampleClass =
-            args.pattern === 'table-extension'  ? `${baseName}${extensionInfix}_Extension`
-            : args.pattern === 'map-extension'  ? `${baseName}${extensionInfix}_Extension`
-            : `${baseName}${extensionInfix}Form_Extension`;
-          namingNote = extensionInfix
-            ? `📌 **Naming (MS guidelines):** Generated class: \`${exampleClass}\`\n  Base element: \`${baseName}\`, Prefix infix: \`${extensionInfix}\``
+          namingNote = named
+            ? `📌 **Naming:** Generated class: \`${className}\`\n  Base element: \`${baseName}\`\n${styleLine}`
             : `⚠️ **No prefix resolved** — set \`EXTENSION_PREFIX\` env var or pass \`modelName\` argument.\n  Generated bare name without prefix infix (e.g. \`${baseName}_Extension\`) which is **not MS-compliant**.`;
         }
       }
     } else if (args.pattern === 'systest') {
-      // name is the TARGET class; the test class is named after it. No prefix is
-      // applied — the target already carries one, and <Target>Test is the naming
-      // the platform's own tests use.
+      // name is the TARGET (class or table); the test class is named after it. No
+      // prefix is applied — the target already carries one, and <Target>Test is
+      // the naming the platform's own tests use.
       const targetClass = args.name.trim();
       const methods = (args.testMethods ?? []).map(m => m.trim()).filter(Boolean);
-      code = sysTestTemplate(targetClass, methods);
-      displayName = `${targetClass}Test`;
+      const kind = args.testTargetType ?? 'class';
+      // The contract a service test builds is a PARAMETER, never derived: the
+      // sysoperation scaffold emits `{N}DataContract` while hand-written services
+      // commonly use `{N}Contract`, so deriving it produces a class that does not
+      // exist — and the compiler's message for that names the contract, not the
+      // guess that invented it.
+      const contractClass = (args.baseName ?? '').trim()
+        || `${targetClass.replace(/Service$/i, '')}Contract`;
+      const testClassName = {
+        class: `${targetClass}Test`,
+        table: `${targetClass}Test`,
+        coc: `${targetClass}CocTest`,
+        'event-handler': `${targetClass}EventTest`,
+        service: `${targetClass}Test`,
+        'report-dp': `${targetClass}Test`,
+      }[kind] ?? `${targetClass}Test`;
+      // A report DP test needs two names the generator cannot derive: the dataset
+      // getter (developer-written, and the platform ships a typo'd one) and the
+      // temp-table type it returns. `datasetAccessor` already exists for the
+      // report-dataset-extension pattern and means the same thing here.
+      const accessor = (args.datasetAccessor ?? '').trim() || `get${targetClass.replace(/DP$/i, '')}Tmp`;
+      const tmpBuffer = `${targetClass.replace(/DP$/i, '')}Tmp`;
+      code = kind === 'table' ? sysTestTableTemplate(targetClass, methods)
+        : kind === 'coc' ? sysTestCocTemplate(targetClass, methods)
+        : kind === 'event-handler' ? sysTestEventHandlerTemplate(targetClass, methods)
+        : kind === 'service' ? sysTestServiceTemplate(targetClass, contractClass, methods)
+        : kind === 'report-dp'
+          ? sysTestReportDpTemplate(targetClass, contractClass, accessor, tmpBuffer, methods)
+          : sysTestTemplate(targetClass, methods);
+      // Attributes and the ATL arrange are post-processing on purpose: they apply
+      // identically to all six shapes, and threading two more parameters through
+      // six template signatures would put the placement rule in six places.
+      code = applySysTestAttributes(code, args.attributes ?? []);
+      if (args.arrange === 'atl') {
+        // Only a table-shaped target has a buffer ATL could produce; for the rest
+        // the root construct is still the right opening line.
+        code = applyAtlArrange(code, kind === 'table' || kind === 'event-handler' ? targetClass : undefined);
+      }
+      displayName = testClassName;
+      // Per-kind headline. The kinds differ in WHAT they observe, and saying it
+      // wrong is expensive: a CoC test that names the wrapper class tests the
+      // wrapper in isolation and passes with `next` never reached.
+      const kindNote = {
+        class: 'constructing the class and asserting the returned value, plus the expected-exception shape.',
+        table: 'against a **table buffer**: `initValue()`, the boolean verdict, and the infolog line the rule writes. A validation test gets a rejecting AND an accepting case — a rule that refuses everything passes the rejecting one.',
+        coc: 'against the **base class**, never the wrapper: CoC is transparent at the call site, so a test that names the `_Extension` class proves nothing about `next`. Remove the wrapper and these tests must fail — that is what makes them a test OF the wrapper.',
+        'event-handler': 'by performing the **write** and reading back what the handler changed. A handler fires out of band and cannot return a value, so there is nothing else to observe. Both halves are generated: it must fire when it should, AND leave an explicit value alone.',
+        service: 'calling the service **directly** with a hand-built contract — no controller, no dialog, no batch queue. That is what keeps it fast and deterministic.',
+        'report-dp': 'driving the data provider **directly**: a hand-built contract, processReport(), and the staged rows read back through the dataset getter. No controller and no render request — the X++ half of a report ends where the RDL begins, and whether the design binds a field is a Report Designer question, not a SysTest one.',
+      }[kind] ?? 'constructing the class and asserting the returned value.';
       namingNote =
-        `📌 **Generated:** \`${targetClass}Test extends SysTestCase\` — one [SysTestMethod] per ` +
-        `target method${methods.length ? ` (${methods.join(', ')})` : ''}, plus the expected-exception shape.\n\n` +
+        `📌 **Generated:** \`${testClassName} extends SysTestCase\` — one [SysTestMethod] per ` +
+        `target method${methods.length ? ` (${methods.join(', ')})` : ''}, ` + kindNote + '\n\n' +
+        (kind === 'table'
+          ? '⚠️ `assertExpectedInfoLogMessage` scans the infolog for TEXT. Pass the resolved label ' +
+            'text, not the `"@Label:Id"` the rule passes to `checkFailed` — the infolog holds the ' +
+            'resolved string, so the id never matches.\n\n'
+          : '') +
+        (kind === 'service'
+          ? `ℹ️ Contract class: \`${contractClass}\`. Pass \`baseName\` to name a different one — it is not derived from ` +
+            'the service name, because the scaffold emits `{N}DataContract` and hand-written services ' +
+            'commonly use `{N}Contract`.\n\n'
+          : '') +
         `🔴 **Every test fails as written.** That is the point: run it first and watch it fail, so a ` +
         `later pass means the behaviour arrived rather than the assertion being empty. Replace each ` +
-        `\`this.fail(...)\` with the assertion the test exists for.\n\n` +
+        `\`this.fail(...)\` and each TODO with the assertion the test exists for.\n\n` +
         `**The cycle:** \`d365fo_file(action="create", objectType="class")\` → ` +
         `\`build_d365fo_project\` (must COMPILE — red means a failing assertion, not a broken file) → ` +
-        `\`run_systest_class(className="${targetClass}Test")\` (expect failures) → implement → build → ` +
+        `\`run_systest_class(className="${testClassName}")\` — **expect it to fail**, and it will say so: ` +
+        `the runner reports "Red phase confirmed" while the scaffold's \`this.fail(...)\` lines are still ` +
+        `there, and warns you if everything passes on a class created this session. → implement → build → ` +
         `run again (expect green) → \`run_bp_check\`.\n\n` +
         `⚠️ The test model must reference **TestEssentials**; [SysTestCategory], [SysTestOwner] and ` +
         `[SysTestPriority] live there, while [SysTestMethod] and [SysTestCheckInTest] are in ` +
@@ -2405,8 +3072,11 @@ export async function codeGenTool(request: CallToolRequest) {
       namingNote = prefix
         ? `📌 **Naming (MS guidelines):** Object prefix: \`${prefix}\` → generates \`${finalName}DataContract\`, \`${finalName}Controller\`, \`${finalName}Service\`\n` +
           `   Service method: \`${serviceMethod}(${finalName}DataContract _contract)\``
-        : `⚠️ **No prefix resolved** — set \`EXTENSION_PREFIX\` env var or pass \`modelName\`.\n` +
-          `   Service method: \`${serviceMethod}(${finalName}DataContract _contract)\``;
+        : isNoPrefixMode()
+          ? `${noPrefixNote}generates \`${finalName}DataContract\`, \`${finalName}Controller\`, \`${finalName}Service\`\n` +
+            `   Service method: \`${serviceMethod}(${finalName}DataContract _contract)\``
+          : `⚠️ **No prefix resolved** — set \`EXTENSION_PREFIX\` env var or pass \`modelName\`.\n` +
+            `   Service method: \`${serviceMethod}(${finalName}DataContract _contract)\``;
     } else {
       // New element pattern — apply prefix to the name
       const newTemplate = newElementTemplates[args.pattern];
@@ -2423,6 +3093,8 @@ export async function codeGenTool(request: CallToolRequest) {
       displayName = finalName;
       namingNote = prefix
         ? `📌 **Naming (MS guidelines):** Object name with prefix: \`${finalName}\``
+        : isNoPrefixMode()
+        ? `${noPrefixNote}object name as given: \`${finalName}\``
         : `⚠️ **No prefix resolved** — set \`EXTENSION_PREFIX\` env var or pass \`modelName\` to auto-prefix new objects.`;
     }
 
@@ -2435,6 +3107,13 @@ export async function codeGenTool(request: CallToolRequest) {
             `\`\`\`xpp${code}\n\`\`\`\n\n` +
             `---\n\n` +
             namingNote +
+            // as-given (#1134): the server adds no token, so a name derived above is a
+            // placeholder the caller has to rename before create writes it.
+            // A class format named the CoC class: that name is the convention, not a placeholder.
+            (isAsGivenNamingMode() && !(PATTERN_BASE_TYPE[args.pattern] && classFormatsActive())
+              ? `\n⚠️ naming.prefixSource=as-given: names derived here carry no token and are written exactly ` +
+                `as passed — rename them by the project's instruction file before d365fo_file(action="create").`
+              : '') +
             // Only the CoC signature rule earns a line here: guessing static vs
             // instance produces code that fails to compile. The rest was a menu
             // of optional follow-ups — and it named tools that do not exist

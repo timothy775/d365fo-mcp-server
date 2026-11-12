@@ -16,6 +16,9 @@
  * inputs, not configuration.
  */
 
+import { SQL_SETTINGS } from './sqlSettings.js';
+import { TRACE_SETTINGS } from './traceSettings.js';
+
 export type SettingType = 'string' | 'path' | 'boolean' | 'int' | 'list' | 'enum';
 
 /**
@@ -32,6 +35,8 @@ export type SectionId =
   | 'index'
   | 'server'
   | 'bridge'
+  | 'sql'
+  | 'trace'
   | 'behavior'
   | 'azure';
 
@@ -76,6 +81,8 @@ export interface Setting {
   placeholder?: string;
   /** Wizard refuses an empty answer. */
   required?: boolean;
+  /** Optional text validation in the interactive configuration prompts. */
+  validate?: (value: string) => string | undefined;
 }
 
 export interface Section {
@@ -114,6 +121,16 @@ export const SECTIONS: Section[] = [
     id: 'bridge',
     title: 'C# bridge',
     description: 'The metadata-provider child process — the only write path to the AOT.',
+  },
+  {
+    id: 'sql',
+    title: 'AxDB SQL (optional)',
+    description: 'Windows-authenticated SQL access to AxDB on a development VM, for debugging.',
+  },
+  {
+    id: 'trace',
+    title: 'ETW performance trace (optional)',
+    description: 'Capture and analyse an ETW trace of X++ methods and SQL on this D365FO VM.',
   },
   {
     id: 'behavior',
@@ -160,6 +177,20 @@ export const SETTINGS: Setting[] = [
     placeholder: 'C:\\AOSService\\PackagesLocalDirectory',
   },
   {
+    path: 'environment.scanDrives',
+    env: 'D365FO_SCAN_DRIVES',
+    section: 'environment',
+    tier: 'advanced',
+    type: 'string',
+    label: 'Drive letters probed for AosService',
+    description:
+      'Comma-separated letters the packages-root scan probes when no packagePath is configured, e.g. "C,K". ' +
+      'Empty probes C: to Z: — the letters that have ever held AosService first, the rest inside a 2 s budget. ' +
+      'Set it on a machine with a disconnected mapped network drive: one stat on such a drive stalls for the ' +
+      'SMB timeout, and the scan runs on the first tool call of a session.',
+    placeholder: 'C,K',
+  },
+  {
     path: 'environment.customModels',
     env: 'CUSTOM_MODELS',
     section: 'environment',
@@ -202,6 +233,47 @@ export const SETTINGS: Setting[] = [
     label: 'Microsoft X++ root (UDE FrameworkDirectory)',
     description: 'Read-only Microsoft packages folder. Normally read from the XPP config.',
   },
+  {
+    path: 'environment.dataverseUrl',
+    env: 'D365FO_DATAVERSE_URL',
+    section: 'environment',
+    tier: 'basic',
+    type: 'string',
+    label: 'Dataverse environment URL (UDE)',
+    description:
+      'URL of the Dataverse environment your UDE belongs to, e.g. https://contoso-dev.crm.dynamics.com — not the ' +
+      'Finance and Operations URL. run_systest_class sends tests to the cloud runtime through it, signing in as you ' +
+      'in the browser. `pac org list` or the Power Platform admin center shows it.',
+    placeholder: 'https://contoso-dev.crm.dynamics.com',
+    validate: value => !value.trim() || /^https:\/\/[^/\s]+\/?$/i.test(value.trim())
+      ? undefined
+      : 'Enter the environment URL only, e.g. https://contoso-dev.crm.dynamics.com',
+  },
+  {
+    path: 'environment.dataverseClientId',
+    env: 'D365FO_DATAVERSE_CLIENT_ID',
+    section: 'environment',
+    tier: 'advanced',
+    type: 'string',
+    label: 'Client id for Dataverse sign-in (UDE)',
+    description:
+      'Public client (app registration) used to sign in to Dataverse. Defaults to Microsoft\'s sample Dataverse client, ' +
+      'the one Power Platform Tools signs in with; set your own when your tenant blocks it. It needs the ' +
+      'http://localhost redirect URI.',
+    default: '51f81489-12ee-4a9e-aaae-a2591f45987d',
+  },
+  {
+    path: 'environment.dataverseTenant',
+    env: 'D365FO_DATAVERSE_TENANT',
+    section: 'environment',
+    tier: 'advanced',
+    type: 'string',
+    label: 'Tenant for Dataverse sign-in (UDE)',
+    description:
+      'Microsoft Entra tenant id or domain to sign in to. The default, "organizations", signs in to your home tenant; ' +
+      'set the environment\'s tenant when you are a guest in it.',
+    default: 'organizations',
+  },
 
   // ── workspace ────────────────────────────────────────────────────────────
   {
@@ -240,7 +312,12 @@ export const SETTINGS: Setting[] = [
       'The scan resolves the MODEL; it does not pick a project when several .rnrproj under it build that model — ' +
       'get_workspace_info then reports `Project : (not selected)` and names them, and anything that registers a ' +
       'file needs an explicit projectName/projectPath. Picking one meant every write landed in whichever project ' +
-      'the scan saw first.',
+      'the scan saw first. With `workspace.modelName` set, only projects of that model are candidates. It is also ' +
+      'the bound on which .rnrproj the server may write: `d365fo_file(action="project")` and the project ' +
+      'registration done by create, modify, labels and generate_object all refuse a project that is not under ' +
+      'this folder, the IDE\'s workspace/solution path, `workspace.solutionPath`, or the folder of ' +
+      '`workspace.projectPath`. A project activated with `get_workspace_info(projectPath=…)` does not extend the ' +
+      'bound — set this to the folder that holds your projects instead.',
     placeholder: 'K:\\repos\\MySolution\\projects',
   },
   {
@@ -250,7 +327,9 @@ export const SETTINGS: Setting[] = [
     tier: 'advanced',
     type: 'path',
     label: 'Pinned .rnrproj file',
-    description: 'Forces one specific project instead of auto-detection. Rarely needed outside CI.',
+    description:
+      'Forces one specific project instead of auto-detection. Rarely needed outside CI. Its folder counts as a ' +
+      'solution root for project writes (see `workspace.solutionsPath`).',
   },
   {
     path: 'workspace.solutionPath',
@@ -297,9 +376,10 @@ export const SETTINGS: Setting[] = [
       'Your ISV/customer prefix. Prepended to every generated object, field and method name and enforced by the ' +
       'naming validator, so BP checks pass on the first build. Used as the **fallback**: when the active model\'s ' +
       'existing objects already show a prefix, that one wins — see ' +
-      '[Where the prefix comes from](CUSTOM_EXTENSIONS.md#where-the-prefix-comes-from).',
+      '[Where the prefix comes from](CUSTOM_EXTENSIONS.md#where-the-prefix-comes-from). ' +
+      'No prefix at all (a suffix convention)? Leave it empty and set `naming.prefixSource` to `none`; empty ' +
+      'on its own still falls back to the model name.',
     placeholder: 'ISV_',
-    required: true,
   },
   {
     path: 'naming.prefixSource',
@@ -311,12 +391,19 @@ export const SETTINGS: Setting[] = [
     description:
       'Whether the effective prefix is learned from the active model\'s own objects or pinned to the configured ' +
       '`naming.prefix`. Pin it when one model carries several feature prefixes that share a stem — inference learns ' +
-      'the shared stem, while the objects you write need the full one. See ' +
+      'the shared stem, while the objects you write need the full one. `none` is for teams that use no prefix ' +
+      '(e.g. a suffix convention with `naming.suffix`): new objects, fields and methods keep the name as given, ' +
+      'and extension elements/classes embed the model name (CustTable.MyModel, CustTable_MyModel_Extension). ' +
+      '`as-given` goes further: the server renames nothing, extensions included, and only refuses a name that ' +
+      'cannot be an AOT name (no dot on an element extension, no `_Extension` on a class extension) — state the ' +
+      'convention in the project\'s instruction file (AGENTS.md, CLAUDE.md, .github/copilot-instructions.md). See ' +
       '[Where the prefix comes from](CUSTOM_EXTENSIONS.md#where-the-prefix-comes-from).',
     default: 'model',
     choices: [
       { value: 'model', hint: 'the model\'s own objects decide, falling back to naming.prefix' },
       { value: 'config', hint: 'always naming.prefix, inference off (pre-1.8.2 behaviour)' },
+      { value: 'none', hint: 'no prefix at all — names as given; extensions embed the model name' },
+      { value: 'as-given', hint: 'never rename — every name as given, extensions too; convention in your instruction file' },
     ],
   },
   {
@@ -344,6 +431,100 @@ export const SETTINGS: Setting[] = [
     choices: [
       { value: 'prefix', hint: 'CustTable.CrExtension — embeds the extension prefix' },
       { value: 'model-name', hint: 'CustTable.ContosoRobotics — embeds the model name (VS default)' },
+    ],
+  },
+  {
+    path: 'naming.extensionClassStyle',
+    env: 'EXTENSION_CLASS_NAMING_STYLE',
+    section: 'naming',
+    tier: 'advanced',
+    type: 'enum',
+    label: 'How extension CLASSES are named',
+    description:
+      'Overrides naming.extensionStyle for CoC extension classes only, leaving element extensions alone. ' +
+      'Some conventions spell the two differently — Visual Studio elements (CustTable.ContosoRobotics) with ' +
+      'prefix-style classes (CustTableCtso_Extension) — which a single style cannot express: it renames one ' +
+      'or the other. Leave on inherit unless your convention names classes differently from elements.',
+    default: 'inherit',
+    choices: [
+      { value: 'inherit', hint: 'follow naming.extensionStyle — the default, behaviour unchanged' },
+      { value: 'prefix', hint: 'CustTableCtso_Extension — embeds the extension prefix, trailing' },
+      { value: 'model-name', hint: 'CustTable_ContosoRobotics_Extension — embeds the model name' },
+      { value: 'prefix-leading', hint: 'CtsoCustTable_Extension — embeds the extension prefix, leading (e.g. Avanade Development Guidelines)' },
+    ],
+  },
+  {
+    path: 'naming.elementNameFormat',
+    env: 'EXTENSION_ELEMENT_NAME_FORMAT',
+    section: 'naming',
+    tier: 'advanced',
+    type: 'string',
+    label: 'Name format for element extensions',
+    description:
+      'A fixed name shape for every element extension (tables, forms, EDTs, enums, menus, menu items, security ' +
+      'objects …), `{0}` = the extended object: `{0}.Contoso` names the InventTable extension `InventTable.Contoso`. ' +
+      'Set, it replaces `naming.extensionStyle` for element extensions; create, prepare and validate_object_naming ' +
+      'all apply it. Empty (the default) = the style decides, as before. See ' +
+      '[Extension name formats](CUSTOM_EXTENSIONS.md#extension-name-formats).',
+    placeholder: '{0}.Contoso',
+  },
+  {
+    path: 'naming.classNameFormat',
+    env: 'EXTENSION_CLASS_NAME_FORMAT',
+    section: 'naming',
+    tier: 'advanced',
+    type: 'string',
+    label: 'Name format for extension classes',
+    description:
+      'A fixed name shape for CoC extension classes, `{0}` = the extended object; `_Extension` is always appended: ' +
+      '`Contoso_{0}Cls` names the SalesFormLetter extension `Contoso_SalesFormLetterCls_Extension`. Used for classes, ' +
+      'and for tables and forms that have no format of their own. Which format applies depends on the TYPE of the ' +
+      'extended object, which comes from the call (the `[ExtensionOf(tableStr(…))]` in sourceCode, or ' +
+      '`properties.baseObjectType`) and is never guessed from a name. Set, it replaces `naming.extensionClassStyle`. ' +
+      'Empty (the default) = the style decides, as before.',
+    placeholder: 'Contoso_{0}Cls',
+  },
+  {
+    path: 'naming.classNameFormatTable',
+    env: 'EXTENSION_CLASS_NAME_FORMAT_TABLE',
+    section: 'naming',
+    tier: 'advanced',
+    type: 'string',
+    label: 'Name format for extension classes of tables',
+    description:
+      'Like `naming.classNameFormat`, for extension classes of TABLES (`[ExtensionOf(tableStr(…))]`); `_Extension` ' +
+      'is appended: `Contoso_{0}Dbt` → `Contoso_InventTableDbt_Extension`. Empty = `naming.classNameFormat`.',
+    placeholder: 'Contoso_{0}Dbt',
+  },
+  {
+    path: 'naming.classNameFormatForm',
+    env: 'EXTENSION_CLASS_NAME_FORMAT_FORM',
+    section: 'naming',
+    tier: 'advanced',
+    type: 'string',
+    label: 'Name format for extension classes of forms',
+    description:
+      'Like `naming.classNameFormat`, for extension classes of FORMS (`[ExtensionOf(formStr(…))]`); `_Extension` ' +
+      'is appended: `Contoso_{0}Frm` → `Contoso_InventTableFrm_Extension`. Empty = `naming.classNameFormat`.',
+    placeholder: 'Contoso_{0}Frm',
+  },
+  {
+    path: 'naming.undefinedNameFormat',
+    env: 'EXTENSION_NAME_FORMAT_UNDEFINED',
+    section: 'naming',
+    tier: 'advanced',
+    type: 'enum',
+    label: 'Extension classes no format defines',
+    description:
+      'Only read while an extension class name format is set. Decides the extension classes none of them defines — ' +
+      'of form data sources and controls, views, data entities, maps …, and calls that do not state the extended ' +
+      'object\'s type. `ask`: the tool does not invent a name; it answers "ask the user for the name and call again ' +
+      'with an explicit name". `class-format`: `naming.classNameFormat` names them. An explicit full name (ending in ' +
+      '`_Extension`) is accepted for these cases either way.',
+    default: 'ask',
+    choices: [
+      { value: 'ask', hint: 'the tool asks for the name — the user decides' },
+      { value: 'class-format', hint: 'naming.classNameFormat names them' },
     ],
   },
 
@@ -415,6 +596,21 @@ export const SETTINGS: Setting[] = [
       'Second SQLite file for labels (dual-database architecture keeps label writes from locking metadata reads). ' +
       'Defaults to <dbPath>-labels.db.',
     default: './data/xpp-metadata-labels.db',
+  },
+  {
+    path: 'index.xrefSqlitePath',
+    env: 'D365FO_XREF_SQLITE_PATH',
+    section: 'index',
+    tier: 'advanced',
+    type: 'path',
+    label: 'Cross-reference SQLite file',
+    description:
+      'A SQLite export of DYNAMICSXREFDB (tables Modules, Names, References; meta.schema 1) for a server without ' +
+      'the C# bridge, e.g. a shared read-only server. find_references and the extension/event/API-usage lookups ' +
+      'then answer from it instead of a name-based search; the bridge still takes precedence when it has the ' +
+      'database. Opened read-only and immutable on first use: replace the file by rename, never in place (on Windows ' +
+      'an open file cannot be renamed over: stop the server, replace the file, start it again). ' +
+      'A missing or invalid file is logged and ignored. get_workspace_info shows its export date.',
   },
   {
     path: 'index.metadataPath',
@@ -499,15 +695,15 @@ export const SETTINGS: Setting[] = [
     type: 'enum',
     label: 'Tool profile',
     description:
-      'How many tools this server advertises. "full" publishes all 20. "core" publishes only the plan → discover → ' +
-      'write → build → verify loop (15 tools) and leaves out the specialist ones (extension_info, analyze_code, ' +
+      'How many tools this server advertises. "full" publishes all 22 (axdb_sql and trace_d365fo only once configured). "core" publishes only the plan → discover → ' +
+      'write → build → verify loop (17 tools) and leaves out the specialist ones (extension_info, analyze_code, ' +
       'validate_code, security_info, run_systest_class). Worth switching ' +
       'when the workspace runs several MCP servers at once: hosts stop sending the tool catalogue inline past a ' +
       'limit (VS Code: ~100 tools) and make the model search for tools first, which costs a round trip per tool.',
     default: 'full',
     choices: [
-      { value: 'full', hint: 'all 20 tools' },
-      { value: 'core', hint: '15-tool create-and-build loop' },
+      { value: 'full', hint: 'all 22 tools' },
+      { value: 'core', hint: '17-tool create-and-build loop' },
     ],
   },
   {
@@ -809,6 +1005,30 @@ export const SETTINGS: Setting[] = [
     description: 'Absolute path the C# bridge appends its own diagnostics to.',
   },
   {
+    path: 'bridge.xrefDbServer',
+    env: 'D365FO_XREF_DB_SERVER',
+    section: 'bridge',
+    tier: 'advanced',
+    type: 'string',
+    label: 'Cross-reference database server',
+    description:
+      'SQL Server holding the X++ cross-reference database that find_references reads through the bridge. ' +
+      'Leave empty to use the XPP config (UDE), or localhost when only the database name is set. ' +
+      'Takes precedence over the XPP config.',
+  },
+  {
+    path: 'bridge.xrefDbName',
+    env: 'D365FO_XREF_DB_NAME',
+    section: 'bridge',
+    tier: 'advanced',
+    type: 'string',
+    label: 'Cross-reference database name',
+    description:
+      'Name of the X++ cross-reference database — DYNAMICSXREFDB on a traditional VM, where no XPP config ' +
+      'names it and find_references otherwise falls back to a name-based search. Leave empty to use the ' +
+      'XPP config (UDE). Takes precedence over the XPP config.',
+  },
+  {
     path: 'bridge.fsScanTimeoutMs',
     env: 'D365FO_FS_SCAN_TIMEOUT_MS',
     section: 'bridge',
@@ -915,6 +1135,10 @@ export const SETTINGS: Setting[] = [
       'Set the SAME random string on both halves of a hybrid deployment (and on every scaled-out App Service ' +
       'instance) so tokens issued by one process validate in another. Without it, tokens are memory-local.',
   },
+  // ── sql ──────────────────────────────────────────────────────────────────
+  ...SQL_SETTINGS,
+  // ── trace ────────────────────────────────────────────────────────────────
+  ...TRACE_SETTINGS,
 ];
 
 const BY_PATH = new Map(SETTINGS.flatMap(s => (s.path ? [[s.path, s] as const] : [])));
@@ -937,6 +1161,9 @@ export function serializeValue(setting: Setting, value: unknown): string | null 
   if (value === undefined || value === null) return null;
   switch (setting.type) {
     case 'boolean':
+      // A hand-edited `"enabled": "false"` is a non-empty string, so truthiness read it as
+      // true — and switched on what the user had written off. Text reads as parseValue reads it.
+      if (typeof value === 'string') return parseValue(setting, value) ? 'true' : 'false';
       return value ? 'true' : 'false';
     case 'int':
       return String(value);

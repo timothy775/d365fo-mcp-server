@@ -3,12 +3,12 @@ import { CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import type { XppServerContext } from '../types/context.js';
 import { getConfigManager } from '../utils/configManager.js';
 import {
-  SERVER_MODE, LOCAL_TOOLS, TOOL_PROFILE,
+  SERVER_MODE, LOCAL_TOOLS, DB_BACKED_LOCAL_TOOLS, TOOL_PROFILE,
   isToolAllowedInMode, isToolInProfile,
 } from '../server/serverMode.js';
 import { BRIDGE_BACKED_TOOLS, awaitBridgeReady } from '../bridge/bridgeReadiness.js';
 import {
-  BRIDGE_FAILURE_MARKER, runWithBridgeFailureScope, renderBridgeFailureNote,
+  BRIDGE_FAILURE_MARKER, runWithBridgeFailureScope, renderBridgeFailureNote, rejectedBridgeInput,
 } from '../bridge/bridgeFailure.js';
 import type { BridgeFailure } from '../bridge/bridgeFailure.js';
 import {
@@ -34,6 +34,8 @@ import { updateSymbolIndexTool } from './sdlc/updateSymbolIndex.js';
 import { buildProjectTool } from './sdlc/buildProject.js';
 import { dbSyncTool } from './sdlc/dbSync.js';
 import { runBpCheckTool } from './sdlc/runBpCheck.js';
+import { axdbSqlTool } from './sdlc/axdbSql.js';
+import { traceD365foTool } from './sdlc/traceD365fo.js';
 import { sysTestRunnerTool } from './sdlc/sysTestRunner.js';
 import { reviewWorkspaceChangesTool } from './sdlc/reviewWorkspaceChanges.js';
 import { undoLastModificationTool } from './sdlc/undoLastModification.js';
@@ -56,7 +58,8 @@ import { capToolResponse } from './responseCaps.js';
  */
 const WRITE_CAPABLE_TOOLS = new Set(['d365fo_file', 'labels']);
 import { buildProgressMessage } from '../utils/toolProgressMessage.js';
-import { createProgressReporter } from '../utils/progressReporter.js';
+import { createProgressReporter, startProgressHeartbeat } from '../utils/progressReporter.js';
+import { describeDbWait } from '../utils/startupProgress.js';
 
 
 /**
@@ -125,6 +128,9 @@ function extractWorkspaceFromMeta(meta: any): string | null {
  */
 const DB_FREE_TOOLS = new Set(['get_knowledge']);
 
+/** Tools that drive the progress reporter themselves, and must not be doubled up on. */
+const SELF_REPORTING_TOOLS = new Set(['build_d365fo_project']);
+
 export function registerToolHandler(server: Server, context: XppServerContext): void {
   startMetricsLogging();
 
@@ -154,8 +160,13 @@ export function registerToolHandler(server: Server, context: XppServerContext): 
     // ctx.dbReady resolves once the real symbol database is loaded; await it so
     // tools use the real index instead of silently returning empty results.
     // LOCAL_TOOLS need no DB (filesystem/in-memory config only) and skip the
-    // wait; so do DB_FREE_TOOLS, whose answer is in-repo static data.
-    if (context.dbReady && !LOCAL_TOOLS.has(toolName) && !DB_FREE_TOOLS.has(toolName)) {
+    // wait — except DB_BACKED_LOCAL_TOOLS, which are local AND read the index, and
+    // whose exemption cost them the 55 s ceiling too. DB_FREE_TOOLS also skip it,
+    // their answer being in-repo static data.
+    const skipsDbWait =
+      (LOCAL_TOOLS.has(toolName) && !DB_BACKED_LOCAL_TOOLS.has(toolName)) ||
+      DB_FREE_TOOLS.has(toolName);
+    if (context.dbReady && !skipsDbWait) {
       const t0 = Date.now();
       // Race dbReady against a 55-second timeout so VS Code's ~60 s client
       // timeout doesn't silently cancel the request. If the DB is still loading
@@ -178,11 +189,11 @@ export function registerToolHandler(server: Server, context: XppServerContext): 
         if (dbWaitTimer !== undefined) clearTimeout(dbWaitTimer);
       }
       if (result === 'timeout') {
+        // Wording lives in startupProgress: on a first start the build behind
+        // this refusal runs for tens of minutes, and the answer has to say which
+        // model it has reached or every retry reads identically.
         return {
-          content: [{
-            type: 'text',
-            text: `⏳ The MCP server is still loading the X++ symbol database (takes 30–90 s on first start). Please retry the request in a few seconds.`,
-          }],
+          content: [{ type: 'text', text: describeDbWait(toolName) }],
           isError: true,
         };
       }
@@ -310,6 +321,11 @@ export function registerToolHandler(server: Server, context: XppServerContext): 
       // transport writes in call order, so the notification still precedes the result.
       void reportProgress(progressMsg, 0);
 
+      // …and then nothing, for however long the tool takes — see startProgressHeartbeat.
+      const stopHeartbeat = SELF_REPORTING_TOOLS.has(toolName)
+        ? null
+        : startProgressHeartbeat(reportProgress, progressMsg);
+
       return (async () => { switch (toolName) {
       case 'search':
         return searchUnifiedTool(request, context);
@@ -358,19 +374,18 @@ export function registerToolHandler(server: Server, context: XppServerContext): 
         return await buildProjectTool(request.params.arguments as any, context, reportProgress);
       case 'trigger_db_sync':
         return await dbSyncTool(request.params.arguments as any, context);
-      case 'run_bp_check':
-        return await runBpCheckTool(request.params.arguments as any, context);
+      case 'run_bp_check':          return await runBpCheckTool(request.params.arguments as any, context);
+      case 'axdb_sql':              return await axdbSqlTool(request.params.arguments, context);
+      case 'trace_d365fo':          return await traceD365foTool(request.params.arguments, context);
       case 'run_systest_class':
         return await sysTestRunnerTool(request.params.arguments as any, context);
       case 'review_workspace_changes':
         return await reviewWorkspaceChangesTool(request.params.arguments as any, context);
       case 'undo_last_modification':
         return await undoLastModificationTool(request.params.arguments as any, context);
-      case 'get_knowledge':
-        return getKnowledgeTool(request);
+      case 'get_knowledge':         return getKnowledgeTool(request);
       case 'validate_code':        return validateCodeTool(request, context);
-      case 'prepare':
-        return prepareTool(request, context);
+      case 'prepare':               return prepareTool(request, context);
       case 'get_workspace_info':
         return getWorkspaceInfoTool(request, context);
       default:
@@ -383,7 +398,7 @@ export function registerToolHandler(server: Server, context: XppServerContext): 
           ],
           isError: true,
         };
-    } })();
+    } })().finally(() => stopHeartbeat?.());
     }));
     } catch (err) {
       // Safety net: convert any thrown error into a tool result with isError:true
@@ -405,10 +420,10 @@ export function registerToolHandler(server: Server, context: XppServerContext): 
     try {
       capped = capToolResponse(toolName, result);
 
-      // Appended after the cap so truncation can never eat the one line that says the
-      // answer is not authoritative. Skipped when the tool already named the failure
-      // itself (the create/resolve path does) so the response says it once.
-      if (bridgeFailures.length > 0) {
+      // Appended after the cap so truncation can never eat the line saying the answer is
+      // not authoritative. Skipped when the tool named the failure itself, and for a bridge
+      // that only refused an input value ("'Fooo' is not a valid CacheLookup"), which is healthy.
+      if (bridgeFailures.some(f => !rejectedBridgeInput(f))) {
         const alreadyReported = capped?.content?.some(
           (item: any) => typeof item?.text === 'string' && item.text.includes(BRIDGE_FAILURE_MARKER),
         );
@@ -417,7 +432,7 @@ export function registerToolHandler(server: Server, context: XppServerContext): 
           // so it needs the "it landed, do not repeat it" wording rather than the
           // reader's "treat this as unproven and re-run".
           const writeSucceeded = WRITE_CAPABLE_TOOLS.has(toolName) && capped?.isError !== true;
-          capped = appendNote(capped, renderBridgeFailureNote(bridgeFailures, { writeSucceeded }));
+          capped = appendNote(capped, renderBridgeFailureNote(bridgeFailures.filter(f => !rejectedBridgeInput(f)), { writeSucceeded }));
         }
       }
 

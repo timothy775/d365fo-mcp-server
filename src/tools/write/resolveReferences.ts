@@ -11,6 +11,7 @@
  *     formStr/queryStr/methodStr/menuItem*Str(...) — args are compile-time
  *     checked by the real X++ compiler, so they must exist in the index
  *   - Static member access  Type::member  (incl. arity check from signature)
+ *   - Enum values           Enum::Value against the enum's and its extensions' XML
  *   - Variable declarations TypeName varName — type must exist
  *   - Bound buffer access   buffer.Field / buffer.method() when the variable
  *     was declared in the snippet with a table/view type from the index
@@ -40,6 +41,11 @@ import {
   type ModelVisibility,
 } from '../../metadata/modelDescriptor.js';
 import { getConfigManager } from '../../utils/configManager.js';
+import {
+  compiledExtensionMayAddValue,
+  indexedEnumValueNames,
+  type EnumValueSet,
+} from './enumValueNames.js';
 
 export const resolveReferencesArgsSchema = z.object({
   code: z.string().describe(
@@ -67,6 +73,7 @@ export interface ReferenceViolation {
   kind:
     | 'unknown-type'
     | 'unknown-static-member'
+    | 'unknown-enum-value'
     | 'unknown-method'
     | 'unknown-field'
     | 'unknown-label'
@@ -506,7 +513,7 @@ function extensionAddedFields(deps: ResolverDeps, tableName: string): string[] {
 }
 
 /**
- * `AslFinSK_QualityTier` → `qualitytier`. A member added to another model's
+ * `ConSK_QualityTier` → `qualitytier`. A member added to another model's
  * object carries that model's prefix (applyExtensionMemberPrefix mints it), so
  * the name in the agent's X++ and the name on disk routinely differ by exactly
  * this token.
@@ -775,6 +782,16 @@ export function resolveXppReferences(code: string, deps: ResolverDeps): ResolveR
   let verifiedCount = 0;
   const { cleaned, strings } = cleanCode(code);
   const locals = collectLocals(cleaned);
+  // Names this source DECLARES. A new class calling its own static is spelled
+  // `MyClass::helper()` — X++ accepts nothing else, since a bare name resolves
+  // only against predefined functions, Global statics and local functions — so
+  // every non-trivial new class refers to something the index cannot contain
+  // yet. Reporting that as unknown-type blocks writes of correct code under
+  // GROUNDING_ENFORCE, and the fix needs no new plumbing: the declaration is in
+  // the very text being checked.
+  const selfDeclared = new Set<string>(
+    [...cleaned.matchAll(/\b(?:class|interface)\s+([A-Za-z_]\w*)/g)].map(d => d[1].toLowerCase()),
+  );
 
   const typeExistsCache = new Map<string, string[]>();
   const lookupTypes = (name: string): string[] => {
@@ -785,6 +802,15 @@ export function resolveXppReferences(code: string, deps: ResolverDeps): ResolveR
       typeExistsCache.set(key, types);
     }
     return types;
+  };
+
+  // `using Microsoft.Xrm.Sdk.Query;` — not the `using (var x = …)` statement.
+  const hasUsingDirective = /^\s*using\s+[A-Za-z_][\w.]*\s*;/m.test(cleaned);
+  const enumValueCache = new Map<string, EnumValueSet | null>();
+  const enumValues = (name: string): EnumValueSet | null => {
+    const key = name.toLowerCase();
+    if (!enumValueCache.has(key)) enumValueCache.set(key, indexedEnumValueNames(deps.db, name));
+    return enumValueCache.get(key) ?? null;
   };
 
   const isKnownType = (name: string): boolean => {
@@ -868,6 +894,14 @@ export function resolveXppReferences(code: string, deps: ResolverDeps): ResolveR
     const line = lineOf(cleaned, m.index ?? 0);
 
     if (locals.declaredNames.has(target.toLowerCase())) { verifiedCount++; continue; }
+    // A kernel type has no metadata anywhere, so `methodStr(FormStringControl,
+    // lookup)` can never resolve — and the DECLARED-type path already knows
+    // that and only warns. Reporting the same name as an ERROR here was the two
+    // rules disagreeing about the same fact; an eval run hit it on the one
+    // spelling X++ accepts for a control override.
+    if (KERNEL_TYPES.has(target.toLowerCase())) { verifiedCount++; continue; }
+    // …and the class being written is not in the index yet either.
+    if (selfDeclared.has(target.toLowerCase())) { verifiedCount++; continue; }
 
     const types = lookupTypes(target);
     const targetOk = expected === null
@@ -927,6 +961,9 @@ export function resolveXppReferences(code: string, deps: ResolverDeps): ResolveR
     // to a type, and `CustTable custTable;` differs only in the first letter's
     // case — so the guard disabled this check for the commonest code there is.
     if (KERNEL_TYPES.has(lower)) { verifiedCount++; continue; } // no metadata for kernel statics
+    // The class being written cannot be in the index yet; its own members are
+    // checked by the compiler a moment later.
+    if (selfDeclared.has(lower)) { verifiedCount++; continue; }
 
     const types = lookupTypes(typeName);
     if (types.length === 0) {
@@ -942,7 +979,31 @@ export function resolveXppReferences(code: string, deps: ResolverDeps): ResolveR
     // Indexed is not the same as reachable from the model being compiled.
     if (reportIfInvisible(typeName, line)) continue;
     if (types.includes('enum')) {
-      // Enum values are not indexed as symbols — the enum itself is proven.
+      // `Contoso.Contracts.MyEnum::Value` is a .NET enum that happens to share
+      // its name with an X++ one; its values are not in the AOT.
+      const start = m.index ?? 0;
+      if (/\.\s*$/.test(cleaned.slice(Math.max(0, start - 40), start))) { verifiedCount++; continue; }
+      const values = enumValues(typeName);
+      if (values && !values.names.has(member.toLowerCase())
+          && !compiledExtensionMayAddValue(values, member)) {
+        // A `using` directive can bring in a .NET enum of the same name, and the
+        // unqualified name then means THAT enum. All 30 misses over 312,533
+        // `Enum::Value` uses in shipped X++ were exactly this (OrderType,
+        // MessageType, OperationType, Operator under `using Microsoft.Xrm.Sdk.Query;`
+        // and the like), so with a using in sight the finding is only a warning.
+        const imported = hasUsingDirective;
+        violations.push({
+          kind: 'unknown-enum-value',
+          severity: imported ? 'warning' : 'error',
+          line,
+          identifier: `${typeName}::${member}`,
+          detail: `"${member}" is not a value of enum ${values.enumName} (checked the enum and every indexed extension of it). ` +
+            `Use get_object_info(objectType="enum", name="${values.enumName}") for its values.` +
+            (imported ? ' The source has a `using` directive — if it imports a .NET enum of this name, ignore this.' : ''),
+        });
+        continue;
+      }
+      // Values that could not be read (no XML here) leave the enum itself as the proof.
       verifiedCount++;
       continue;
     }

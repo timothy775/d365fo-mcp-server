@@ -102,11 +102,14 @@ vi.mock('../../src/utils/packageResolver', () => ({
 
 vi.mock('../../src/utils/modelClassifier', () => ({
   registerCustomModel: vi.fn(),
+  isAsGivenNamingMode: vi.fn(() => false),
   resolveObjectPrefix: vi.fn(() => ''),
   applyObjectPrefix: vi.fn((name: string) => name),
   getObjectSuffix: vi.fn(() => ''),
   applyObjectSuffix: vi.fn((name: string) => name),
   getExtensionNamingStyle: vi.fn(() => 'prefix'),
+  // Unset EXTENSION_CLASS_NAMING_STYLE inherits the style above; these tests never switch it.
+  getExtensionClassNamingStyle: vi.fn(() => 'prefix'),
   isCustomModel: vi.fn(() => true),
   isStandardModel: vi.fn(() => false),
 }));
@@ -279,7 +282,13 @@ describe('#35 create table: properties.configurationKey must not vanish', () => 
 // ─── The reconciler itself ───────────────────────────────────────────────────
 
 describe('reconcileTableCreateProperties', () => {
-  const base = smartTableXmlAsWrittenByTheBridge('ConDemoGatedSetting');
+  const bridgeBase = smartTableXmlAsWrittenByTheBridge('ConDemoGatedSetting');
+  // With the SubscriberAccessLevel Visual Studio puts on a new table, which the
+  // reconcile otherwise adds — so a document it must leave alone already has it.
+  const base = bridgeBase.replace(
+    '\t<TableGroup>',
+    '\t<SubscriberAccessLevel>\n\t\t<Read>Allow</Read>\n\t</SubscriberAccessLevel>\n\t<TableGroup>',
+  );
 
   it('patches every string property the writer skipped, in canonical order', () => {
     const r = reconcileTableCreateProperties(base, {
@@ -302,7 +311,8 @@ describe('reconcileTableCreateProperties', () => {
     const r = reconcileTableCreateProperties(base, { label: 'Something else' });
     expect(r.patched).toEqual([]);
     expect(r.unhonoured).toEqual([]);
-    expect(r.xml).toBe(base);
+    // Nothing beyond the BP defaults every new table gets.
+    expect(r.xml).toBe(reconcileTableCreateProperties(base, undefined).xml);
   });
 
   it('does not write a value that IS the serializer default', () => {
@@ -315,6 +325,33 @@ describe('reconcileTableCreateProperties', () => {
     });
     expect(r.patched).toEqual([]);
     expect(r.unhonoured).toEqual([]);
+  });
+
+  it('treats cacheLookup:"None" as honoured by absence, and WRITES NotInTTS', () => {
+    // The omitted-default table named the wrong member here, and it cost two
+    // defects pointing opposite ways. RecordCacheLevel.None = 0 (reflection over
+    // Microsoft.Dynamics.AX.Metadata.Core.dll), so the serializer omits it: of the
+    // 1,444 <CacheLookup> elements in 6,995 shipped tables, ZERO say None, while
+    // NotInTTS appears 301 times and 95 shipped Transaction tables carry no
+    // element at all.
+    //
+    // Before the fix: "None" was patched in as an element the platform never
+    // writes — every later metadata round trip normalised it away again, which the
+    // 2026-08-31 capture run read as "a bridge modify destroys properties this
+    // server wrote" — while "NotInTTS", a real non-default value, was reported as
+    // honoured and never written at all.
+    // The real shape: the bridge wrote no <CacheLookup> at all, because the value
+    // it set (None, for a Transaction table) is the one the serializer omits.
+    const noElement = base.replace(/\t<CacheLookup>Found<\/CacheLookup>\n/, '');
+
+    const none = reconcileTableCreateProperties(noElement, { cacheLookup: 'None' });
+    expect(none.patched).toEqual([]);
+    expect(none.unhonoured).toEqual([]);
+    expect(none.xml).toBe(reconcileTableCreateProperties(noElement, undefined).xml);
+    expect(none.xml).not.toContain('<CacheLookup>');
+
+    const notInTts = reconcileTableCreateProperties(noElement, { cacheLookup: 'NotInTTS' });
+    expect(notInTts.xml).toContain('<CacheLookup>NotInTTS</CacheLookup>');
   });
 
   it('writes a NON-default NoYes property with the XML spelling, not true/false', () => {
@@ -355,7 +392,55 @@ describe('reconcileTableCreateProperties', () => {
 
   it('renders nothing when there is nothing to say', () => {
     expect(renderTableCreateHonestyReport({
-      xml: base, patched: [], unhonoured: [], droppedCollections: [],
+      xml: base, patched: [], unhonoured: [], droppedCollections: [], bpDefaults: [],
     })).toBe('');
+  });
+});
+
+// ─── SubscriberAccessLevel (#1073) ───────────────────────────────────────────
+
+describe('create table: SubscriberAccessLevel as Visual Studio writes it', () => {
+  const createVia = (bridge: unknown, properties: Record<string, unknown>) =>
+    handleCreateD365File(
+      req({
+        objectType: 'table',
+        objectName: 'ConDemoGatedSetting',
+        modelName: 'Contoso',
+        packageName: 'Contoso',
+        packagePath: 'K:\\PackagesLocalDirectory',
+        addToProject: false,
+        properties,
+      }),
+      buildContext(bridge),
+    );
+
+  it('gives a table created by a bridge that writes none the Read=Allow VS puts on a new table', async () => {
+    const { bridge } = legacyBridge();
+    const result = await createVia(bridge, { label: 'Gated setting', tableGroup: 'Main' });
+    expect((result as any).isError).toBeFalsy();
+    const onDisk = files.get(TABLE_PATH)!.replace(/\r\n/g, '\n');
+    expect(onDisk).toMatch(/<Label>Gated setting<\/Label>\n\t<OperationalDomain>Company<\/OperationalDomain>\n\t<SubscriberAccessLevel>\n\t\t<Read>Allow<\/Read>\n\t<\/SubscriberAccessLevel>\n\t<TableGroup>/);
+    // The default is not a dropped property — nothing to report.
+    expect(result.content[0].text).not.toMatch(/Written after the create|DROPPED/);
+  });
+
+  it('writes a requested access level and reports that the writer dropped it', async () => {
+    const { bridge } = legacyBridge();
+    const result = await createVia(bridge, { label: 'Gated setting', subscriberAccessLevel: 'Read=Allow,Update=Deny' });
+    const onDisk = files.get(TABLE_PATH)!.replace(/\r\n/g, '\n');
+    expect(onDisk).toContain('\t<SubscriberAccessLevel>\n\t\t<Read>Allow</Read>\n\t\t<Update>Deny</Update>\n\t</SubscriberAccessLevel>');
+    expect(result.content[0].text).toContain('SubscriberAccessLevel');
+  });
+
+  it('refuses an invalid access level before the bridge or the template writes anything', async () => {
+    // Sent on, the bridge's AccessGrant parse threw inside Create() and the whole
+    // table fell back to the XML template for one bad property value.
+    const { bridge, createSmartTable } = legacyBridge();
+    const result = await createVia(bridge, { label: 'Gated setting', subscriberAccessLevel: 'Read=Maybe' });
+    expect((result as any).isError).toBe(true);
+    expect(result.content[0].text).toContain('Nothing was created');
+    expect(createSmartTable).not.toHaveBeenCalled();
+    expect(bridge.createObject).not.toHaveBeenCalled();
+    expect(files.has(TABLE_PATH)).toBe(false);
   });
 });

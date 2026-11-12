@@ -26,6 +26,11 @@ namespace D365MetadataBridge.Services
         // _modelCache in UpdateProvider for the same reason: it is read off the provider.
         private readonly Dictionary<string, bool> _microsoftModelCache = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
 
+        // Cache the package (top-level PackagesLocalDirectory folder) each model lives in —
+        // see ResolvePackageName. Cleared in UpdateProvider: a model deployed or created
+        // since the last refresh may be the one that finally resolves.
+        private readonly Dictionary<string, string> _packageNameCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
         public MetadataWriteService(IMetadataProvider provider, string packagesPath)
         {
             _provider = provider;
@@ -70,6 +75,7 @@ namespace D365MetadataBridge.Services
             _modelCache.Clear();
             _microsoftModelCache.Clear();
             _objectModelCache.Clear();
+            _packageNameCache.Clear();
         }
 
         // ========================
@@ -323,6 +329,10 @@ namespace D365MetadataBridge.Services
 
             var axTable = new AxTable { Name = name };
 
+            // Visual Studio puts SubscriberAccessLevel Read=Allow on a new table (issue
+            // #1073). Set before the caller's properties so an explicit value wins.
+            axTable.SubscriberAccessLevel = AccessGrantText.VisualStudioDefault();
+
             // Apply table-level properties (Label, TableGroup, CacheLookup, etc.).
             // Finding #35: an unknown key was dropped in silence — report it instead.
             var unsupportedProperties = new List<string>();
@@ -332,6 +342,12 @@ namespace D365MetadataBridge.Services
                     if (!SetAxTableProperty(axTable, kv.Key, kv.Value))
                         unsupportedProperties.Add(kv.Key);
             }
+
+            // ...except on TempDB/InMemory tables, which VS creates without one.
+            if ((axTable.TableType == Microsoft.Dynamics.AX.Metadata.Core.MetaModel.TableType.TempDB
+                    || axTable.TableType == Microsoft.Dynamics.AX.Metadata.Core.MetaModel.TableType.InMemory)
+                && !(properties?.Keys.Any(k => k.Equals("subscriberAccessLevel", StringComparison.OrdinalIgnoreCase)) ?? false))
+                axTable.SubscriberAccessLevel = new Microsoft.Dynamics.AX.Metadata.Core.MetaModel.AccessGrant();
 
             // Add fields
             if (fields != null)
@@ -492,6 +508,12 @@ namespace D365MetadataBridge.Services
             axTable.SaveDataPerCompany = isTempTable
                 ? Microsoft.Dynamics.AX.Metadata.Core.MetaModel.NoYes.No
                 : Microsoft.Dynamics.AX.Metadata.Core.MetaModel.NoYes.Yes;
+
+            // ── SubscriberAccessLevel — Read=Allow, as Visual Studio writes on a new
+            // regular table (issue #1073); none on TempDB/InMemory. extraProperties
+            // below can still set another value. ──
+            if (!isTempTable)
+                axTable.SubscriberAccessLevel = AccessGrantText.VisualStudioDefault();
 
             // ── Add fields ──
             var fieldNames = new List<string>();
@@ -729,6 +751,7 @@ namespace D365MetadataBridge.Services
                 case "int": case "integer": axEdt = new AxEdtInt { Name = name }; break;
                 case "real": axEdt = new AxEdtReal { Name = name }; break;
                 case "date": axEdt = new AxEdtDate { Name = name }; break;
+                case "time": case "timeofday": axEdt = new AxEdtTime { Name = name }; break;
                 case "utcdatetime": case "datetime": axEdt = new AxEdtUtcDateTime { Name = name }; break;
                 case "int64": axEdt = new AxEdtInt64 { Name = name }; break;
                 case "enum": axEdt = new AxEdtEnum { Name = name }; break;
@@ -1456,6 +1479,22 @@ namespace D365MetadataBridge.Services
 
                     return new { success = true, operation = "add-method", objectType, objectName, methodName, api = "IMetaViewProvider.Update" };
                 }
+                case "data-entity":
+                {
+                    var axEntity = _provider.DataEntityViews.Read(objectName)
+                        ?? throw new ArgumentException($"Data entity '{objectName}' not found");
+                    var msi = GetModelSaveInfoForObject(_provider.DataEntityViews, objectName);
+
+                    if (!TryUpdateMethodSourceInPlace(axEntity, methodName, source))
+                    {
+                        var axMethod = new AxMethod { Name = methodName, Source = source };
+                        ((dynamic)axEntity).Methods.Add(axMethod);
+                    }
+
+                    ((IMetaDataEntityViewProvider)_provider.DataEntityViews).Update(axEntity, msi);
+
+                    return new { success = true, operation = "add-method", objectType, objectName, methodName, api = "IMetaDataEntityViewProvider.Update" };
+                }
                 case "form-extension":
                 {
                     var axExt = _provider.FormExtensions.Read(objectName)
@@ -1550,6 +1589,8 @@ namespace D365MetadataBridge.Services
             var axTable = _provider.Tables.Read(tableName);
             if (axTable != null)
             {
+                if (HasMemberNamed(axTable.Fields, fieldName))
+                    return AlreadyPresent("add-field", tableName, $"field '{fieldName}'", "Use modify-field to change it.", "IMetaTableProvider.Update");
                 var msi = GetModelSaveInfoForObject(_provider.Tables, tableName);
                 axTable.AddField(axField);
                 var tableProvider = _provider.Tables as IMetaTableProvider
@@ -1561,6 +1602,8 @@ namespace D365MetadataBridge.Services
             var axExt = _provider.TableExtensions.Read(tableName);
             if (axExt != null)
             {
+                if (HasMemberNamed(axExt.Fields, fieldName))
+                    return AlreadyPresent("add-field", tableName, $"field '{fieldName}'", "Use modify-field to change it.", "IMetaTableExtensionProvider.Update");
                 var msi = GetModelSaveInfoForObject(_provider.TableExtensions, tableName);
                 axExt.Fields.Add(axField);
                 var extProvider = _provider.TableExtensions as IMetaTableExtensionProvider
@@ -1571,6 +1614,30 @@ namespace D365MetadataBridge.Services
 
             throw new ArgumentException($"Table or table-extension '{tableName}' not found");
         }
+
+        /// <summary>
+        /// True when a metadata collection already holds a member of this name (by its Name
+        /// property, case-insensitive, as the AOT compares names).
+        /// </summary>
+        /// <remarks>
+        /// The table Add* writes did not look before adding. A field group the caller re-sends
+        /// (table create already writes AutoReport, AutoLookup, …) failed inside the SDK with
+        /// "already exists among elements" and stopped the batch it was in, and the comment on
+        /// the enum add-field path records AddField ending up with the field twice.
+        /// </remarks>
+        private static bool HasMemberNamed(System.Collections.IEnumerable items, string name)
+        {
+            foreach (var item in items)
+            {
+                var itemName = item?.GetType().GetProperty("Name")?.GetValue(item) as string;
+                if (string.Equals(itemName, name, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return false;
+        }
+
+        /// <summary>The skip answer for an element that is already there: nothing written, and why.</summary>
+        private static object AlreadyPresent(string operation, string objectName, string what, string hint, string api) =>
+            new { success = true, operation, objectName, skipped = true, reason = $"{what} already exists on '{objectName}', nothing was written. {hint}", api };
 
         /// <summary>
         /// add-field on a data-entity-view-extension: appends an AxDataEntityViewMappedField
@@ -1663,7 +1730,7 @@ namespace D365MetadataBridge.Services
                         ?? throw new ArgumentException($"Table '{objectName}' not found");
                     var msi = GetModelSaveInfoForObject(_provider.Tables, objectName);
                     if (!SetAxTableProperty(obj, propertyPath, propertyValue))
-                        throw new ArgumentException($"Unknown AxTable property '{propertyPath}' — nothing was written. Supported: label, developerDocumentation, configurationKey, formRef, tableGroup, cacheLookup, clusteredIndex, primaryIndex, replacementKey, saveDataPerCompany, allowRowVersionChangeTracking, createdBy, createdDateTime, createdTransactionId, modifiedBy, modifiedDateTime, modifiedTransactionId, tableType, supportInheritance, instanceRelationType, extends, titleField1, titleField2.");
+                        throw new ArgumentException($"Unknown AxTable property '{propertyPath}' — nothing was written. Supported: label, developerDocumentation, configurationKey, formRef, tableGroup, cacheLookup, clusteredIndex, primaryIndex, replacementKey, saveDataPerCompany, allowRowVersionChangeTracking, subscriberAccessLevel, createdBy, createdDateTime, createdTransactionId, modifiedBy, modifiedDateTime, modifiedTransactionId, tableType, supportInheritance, instanceRelationType, extends, titleField1, titleField2.");
                     ((IMetaTableProvider)_provider.Tables).Update(obj, msi);
                     return new { success = true, operation = "modify-property", objectType, objectName, propertyPath, propertyValue, api = "Update" };
                 }
@@ -1683,7 +1750,7 @@ namespace D365MetadataBridge.Services
                         ?? throw new ArgumentException($"EDT '{objectName}' not found");
                     var msi = GetModelSaveInfoForObject(_provider.Edts, objectName);
                     if (!SetAxEdtProperty(obj, propertyPath, propertyValue))
-                        throw new ArgumentException($"Unknown AxEdt property '{propertyPath}' — nothing was written. Supported: label, helpText, extends, stringSize, referenceTable.");
+                        throw new ArgumentException($"Unknown AxEdt property '{propertyPath}' — nothing was written. Supported: label, helpText, extends, stringSize, referenceTable, enumType (enum EDTs).");
                     ((IMetaEdtProvider)_provider.Edts).Update(obj, msi);
                     return new { success = true, operation = "modify-property", objectType, objectName, propertyPath, propertyValue, api = "Update" };
                 }
@@ -1929,6 +1996,17 @@ namespace D365MetadataBridge.Services
                     ((IMetaViewProvider)_provider.Views).Update(obj, msi);
                     return new { success = true, operation = "replace-code", objectType, objectName, methodName, api = "Update" };
                 }
+                case "data-entity":
+                {
+                    var obj = _provider.DataEntityViews.Read(objectName)
+                        ?? throw new ArgumentException($"Data entity '{objectName}' not found");
+                    var msi = GetModelSaveInfoForObject(_provider.DataEntityViews, objectName);
+                    var replaced = ReplaceInMethods(obj, methodName, oldCode, newCode);
+                    if (!replaced)
+                        throw new InvalidOperationException($"oldCode not found in {objectName}" + (methodName != null ? $".{methodName}" : ""));
+                    ((IMetaDataEntityViewProvider)_provider.DataEntityViews).Update(obj, msi);
+                    return new { success = true, operation = "replace-code", objectType, objectName, methodName, api = "Update" };
+                }
                 case "form-extension":
                 {
                     var obj = _provider.FormExtensions.Read(objectName)
@@ -2029,6 +2107,16 @@ namespace D365MetadataBridge.Services
                     ((IMetaViewProvider)_provider.Views).Update(obj, msi);
                     return new { success = true, operation = "remove-method", objectType, objectName, methodName, api = "IMetaViewProvider.Update" };
                 }
+                case "data-entity":
+                {
+                    var obj = _provider.DataEntityViews.Read(objectName)
+                        ?? throw new ArgumentException($"Data entity '{objectName}' not found");
+                    var msi = GetModelSaveInfoForObject(_provider.DataEntityViews, objectName);
+                    if (!RemoveMethodByName(obj, methodName))
+                        throw new InvalidOperationException($"Method '{methodName}' not found on data entity '{objectName}'");
+                    ((IMetaDataEntityViewProvider)_provider.DataEntityViews).Update(obj, msi);
+                    return new { success = true, operation = "remove-method", objectType, objectName, methodName, api = "IMetaDataEntityViewProvider.Update" };
+                }
                 case "form-extension":
                 {
                     var obj = _provider.FormExtensions.Read(objectName)
@@ -2110,6 +2198,8 @@ namespace D365MetadataBridge.Services
             var axTable = _provider.Tables.Read(tableName);
             if (axTable != null)
             {
+                if (HasMemberNamed(axTable.Indexes, indexName))
+                    return AlreadyPresent("add-index", tableName, $"index '{indexName}'", "To change it, remove-index then add-index.", "IMetaTableProvider.Update");
                 var msi = GetModelSaveInfoForObject(_provider.Tables, tableName);
                 axTable.AddIndex(axIdx);
                 ((IMetaTableProvider)_provider.Tables).Update(axTable, msi);
@@ -2119,6 +2209,8 @@ namespace D365MetadataBridge.Services
             var axExt = _provider.TableExtensions.Read(tableName);
             if (axExt != null)
             {
+                if (HasMemberNamed(axExt.Indexes, indexName))
+                    return AlreadyPresent("add-index", tableName, $"index '{indexName}'", "To change it, remove-index then add-index.", "IMetaTableExtensionProvider.Update");
                 var msi = GetModelSaveInfoForObject(_provider.TableExtensions, tableName);
                 axExt.Indexes.Add(axIdx);
                 var extProvider = _provider.TableExtensions as IMetaTableExtensionProvider
@@ -2421,6 +2513,8 @@ namespace D365MetadataBridge.Services
             var axTable = _provider.Tables.Read(tableName);
             if (axTable != null)
             {
+                if (HasMemberNamed(axTable.Relations, relationName))
+                    return AlreadyPresent("add-relation", tableName, $"relation '{relationName}'", "To change it, remove-relation then add-relation.", "IMetaTableProvider.Update");
                 var msi = GetModelSaveInfoForObject(_provider.Tables, tableName);
                 axTable.AddRelation(axRel);
                 ((IMetaTableProvider)_provider.Tables).Update(axTable, msi);
@@ -2498,6 +2592,8 @@ namespace D365MetadataBridge.Services
                     };
                 }
 
+                if (HasMemberNamed(axExt.Relations, relationName))
+                    return AlreadyPresent("add-relation", tableName, $"relation '{relationName}'", "To change it, remove-relation then add-relation.", "IMetaTableExtensionProvider.Update");
                 axExt.Relations.Add(axRel);
                 extProvider.Update(axExt, msi);
                 return new
@@ -2597,6 +2693,8 @@ namespace D365MetadataBridge.Services
             var axTable = _provider.Tables.Read(tableName);
             if (axTable != null)
             {
+                if (HasMemberNamed(axTable.FieldGroups, groupName))
+                    return AlreadyPresent("add-field-group", tableName, $"field group '{groupName}'", "Use add-field-to-field-group to add fields to it.", "IMetaTableProvider.Update");
                 var msi = GetModelSaveInfoForObject(_provider.Tables, tableName);
                 axTable.AddFieldGroup(axFg);
                 ((IMetaTableProvider)_provider.Tables).Update(axTable, msi);
@@ -2606,6 +2704,8 @@ namespace D365MetadataBridge.Services
             var axExt = _provider.TableExtensions.Read(tableName);
             if (axExt != null)
             {
+                if (HasMemberNamed(axExt.FieldGroups, groupName))
+                    return AlreadyPresent("add-field-group", tableName, $"field group '{groupName}'", "Use add-field-to-field-group to add fields to it.", "IMetaTableExtensionProvider.Update");
                 var msi = GetModelSaveInfoForObject(_provider.TableExtensions, tableName);
                 axExt.FieldGroups.Add(axFg);
                 var extProvider = _provider.TableExtensions as IMetaTableExtensionProvider
@@ -2705,6 +2805,11 @@ namespace D365MetadataBridge.Services
                 if (targetFg == null)
                     throw new InvalidOperationException($"Field group '{groupName}' not found on table '{tableName}'");
 
+                foreach (AxTableFieldGroupField existing in targetFg.Fields)
+                {
+                    if (string.Equals(existing.DataField, fieldName, StringComparison.OrdinalIgnoreCase))
+                        return new { success = true, operation = "add-field-to-field-group", objectName = tableName, groupName, fieldName, extendBaseFieldGroup = false, skipped = true, reason = $"field '{fieldName}' already in field group '{groupName}'", api = "IMetaTableProvider.Update" };
+                }
                 targetFg.AddField(new AxTableFieldGroupField { DataField = fieldName });
 
                 ((IMetaTableProvider)_provider.Tables).Update(axTable, msi);
@@ -2754,6 +2859,11 @@ namespace D365MetadataBridge.Services
                         $"Field group '{groupName}' not found on table-extension '{tableName}'. " +
                         "If it is a group defined by the BASE table, pass extendBaseFieldGroup=true to append the field through <FieldGroupExtensions> instead.");
 
+                foreach (AxTableFieldGroupField existing in targetFg.Fields)
+                {
+                    if (string.Equals(existing.DataField, fieldName, StringComparison.OrdinalIgnoreCase))
+                        return new { success = true, operation = "add-field-to-field-group", objectName = tableName, groupName, fieldName, extendBaseFieldGroup = false, skipped = true, reason = $"field '{fieldName}' already in field group '{groupName}'", api = "IMetaTableExtensionProvider.Update" };
+                }
                 targetFg.AddField(new AxTableFieldGroupField { DataField = fieldName });
                 extProvider.Update(axExt, msi);
                 return new { success = true, operation = "add-field-to-field-group", objectName = tableName, groupName, fieldName, extendBaseFieldGroup = false, api = "IMetaTableExtensionProvider.Update" };
@@ -3483,14 +3593,11 @@ namespace D365MetadataBridge.Services
                         ?? throw new ArgumentException($"Form extension '{objectName}' not found");
                     var msi = GetModelSaveInfoForObject(_provider.FormExtensions, objectName);
 
-                    // Same idempotency rule as the form branch below: skip on a name match,
-                    // and on a different-named data source already bound to the same table.
+                    // Same idempotency rule as the form branch below: skip on a NAME match only.
                     foreach (AxFormDataSourceRoot existing in axExt.DataSources)
                     {
                         if (string.Equals(existing.Name, dsName, StringComparison.OrdinalIgnoreCase))
                             return new { success = true, operation = "add-data-source", objectType, objectName, dsName, table, skipped = true, reason = $"data source '{dsName}' already exists", api = "IMetaFormExtensionProvider.Update" };
-                        if (string.Equals(existing.Table, table, StringComparison.OrdinalIgnoreCase))
-                            return new { success = true, operation = "add-data-source", objectType, objectName, dsName, table, skipped = true, reason = $"data source '{existing.Name}' already binds table '{table}'", api = "IMetaFormExtensionProvider.Update" };
                     }
 
                     axExt.DataSources.Add((AxFormDataSourceRoot)CreateFormDataSourceRoot(dsName, table, joinSource, linkType));
@@ -3506,18 +3613,23 @@ namespace D365MetadataBridge.Services
                         ?? throw new ArgumentException($"Form '{objectName}' not found");
                     var msi = GetModelSaveInfoForObject(_provider.Forms, objectName);
 
-                    // Idempotency: don't append a duplicate. If a data source with the same
-                    // NAME already exists, skip (it may be a template stub already bound to the
-                    // right table). If a DIFFERENT-named data source already binds the same
-                    // TABLE, skip too — adding a second binding to the same table is almost
-                    // always an accident (a stub the caller meant to replace, not duplicate).
+                    // Idempotency: don't append a duplicate. A data source with the same NAME
+                    // already there is a real conflict (it may be a template stub already bound
+                    // to the right table), so skip that one.
+                    //
+                    // A different-named data source already bound to the same TABLE is NOT a
+                    // conflict and must still be written. This used to skip too, on the theory
+                    // that "adding a second binding to the same table is almost always an
+                    // accident" — which is simply untrue: a form routinely joins one table into
+                    // several branches of its query. Microsoft's own PurchLineBackOrder carries
+                    // PurchTable and PurchTable1, both over PurchTable, with different link
+                    // types. The rule silently dropped three legitimate data sources and, because
+                    // `skipped` never reached the caller, reported all three as added.
                     foreach (var existing in axForm.DataSources)
                     {
                         dynamic dyn = existing;
                         if (string.Equals((string)dyn.Name, dsName, StringComparison.OrdinalIgnoreCase))
                             return new { success = true, operation = "add-data-source", objectType, objectName, dsName, table, skipped = true, reason = $"data source '{dsName}' already exists", api = "IMetaFormProvider.Update" };
-                        if (string.Equals((string)dyn.Table, table, StringComparison.OrdinalIgnoreCase))
-                            return new { success = true, operation = "add-data-source", objectType, objectName, dsName, table, skipped = true, reason = $"data source '{(string)dyn.Name}' already binds table '{table}'", api = "IMetaFormProvider.Update" };
                     }
 
                     axForm.AddDataSource(CreateFormDataSourceRoot(dsName, table, joinSource, linkType));
@@ -3535,6 +3647,30 @@ namespace D365MetadataBridge.Services
         // ========================
 
         /// <summary>
+        /// Kernel EDTs: defined by the X++ runtime, with no AxEdt file, so IMetaEdtProvider.Exists
+        /// answers false for them although shipped tables use them (DataAreaId 841 fields, UserId
+        /// 331, RecId 319, ValidFromDateTime 245 ...). Derived by census + readEdt probe on
+        /// 7.0.7996.33 (#1179). Mirrors src/knowledge/kernelEdts.ts; a parity test keeps the two equal.
+        /// </summary>
+        private static readonly HashSet<string> KernelEdtNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "DataAreaId", "SelectableDataArea", "UserId", "RecId", "ValidFromDateTime", "ValidToDateTime",
+            "ValidFromDate", "ValidToDate", "TableName", "FieldName", "CreatedDateTime", "RelationType",
+            "FieldId", "TimeOfDay", "ClassName", "ClassId", "TableId", "IdentifierName",
+            "SecurityRoleAotName", "ModifiedDateTime", "SecurityRoleName", "CreatedBy", "EnumName", "SysRowVersionNumber",
+            "CreatedTransactionId", "NetworkAlias", "ExtendedTypeId", "PartitionKey", "UtilElementName", "UserIdStr",
+            "MethodName", "RecVersion", "InstalledLanguageId", "NetworkDomain", "ModifiedBy", "FormName",
+            "QueryName", "SequenceNum", "EnumId", "SecurityDutyName", "ConfigurationKeyName", "SecurityDutyIdentifier",
+            "MenuItemName", "ReportName", "ResourceName", "ConfigurationKeyId", "ExtendedDataTypeName", "Partition",
+            "MoneyMST", "UtilElementId", "Sid", "SecurityPrivilegeName", "SecurityPrivilegeIdentifier", "SecurableName",
+            "SecurityRoleDescription", "MetadataXmlObject", "PreferredLocale", "WorkflowCategoryName", "MenuItemNameDisplay", "WorkflowTypeName",
+            "LicenseCodeId", "SegregationOfDutiesRuleName", "IndexName", "RowNumber", "ModelName", "WebUrlItemName",
+            "MenuItemNameAction", "DeploymentRecId", "MenuItemNameOutput", "ServiceName", "TableCollectionName", "ModelElementRecid",
+            "SecurityRisk", "SecurityMitigation", "SegregationOfDutiesOverrideComment", "TitleFields", "GlobalObjectCacheScope", "WorkflowApprovalName",
+            "Money", "AssemblyName", "SecurityDutyDescription", "SegmentedEntryField", "Sha1HashCode",
+        };
+
+        /// <summary>
         /// Refuse to write an &lt;ExtendedDataType&gt; naming an EDT the provider does not know.
         /// The metadata writer accepts any string here, so a misspelled EDT serialized fine
         /// and the create/add-field returned success — the only symptom was a later build
@@ -3543,9 +3679,13 @@ namespace D365MetadataBridge.Services
         /// Deliberately fails OPEN when the provider itself throws (an Exists() that cannot
         /// answer is not evidence the EDT is missing, and blocking a valid write on a
         /// provider hiccup is a worse failure than the one this guards).
+        ///
+        /// A kernel EDT passes without asking: Exists() answers false for every one of them
+        /// (they have no AxEdt file), although shipped tables use them thousands of times (#1179).
         /// </summary>
         private void RequireExtendedDataTypeExists(string fieldName, string edtName, string what)
         {
+            if (KernelEdtNames.Contains(edtName)) return;
             bool known;
             try { known = _provider.Edts.Exists(edtName); }
             catch { return; }
@@ -3577,6 +3717,12 @@ namespace D365MetadataBridge.Services
                     break;
                 case "date":
                     axField = new AxTableFieldDate();
+                    break;
+                case "time":
+                case "timeofday":
+                    // 77 shipped fields on the kernel EDT TimeOfDay are AxTableFieldTime; without
+                    // this case "Time" fell to default and was looked up as an EDT name.
+                    axField = new AxTableFieldTime();
                     break;
                 case "utcdatetime":
                 case "datetime":
@@ -3693,6 +3839,11 @@ namespace D365MetadataBridge.Services
                 case "allowrowversionchangetracking":
                     tbl.AllowRowVersionChangeTracking = ParseNoYes(value);
                     break;
+                // "Subscriber access level": an AccessGrant (a struct of six permissions),
+                // written as "Read=Allow,Create=Deny" or "None" (issue #1073).
+                case "subscriberaccesslevel":
+                    tbl.SubscriberAccessLevel = AccessGrantText.Parse(value);
+                    break;
                 case "createdby": tbl.CreatedBy = ParseNoYes(value); break;
                 case "createddatetime": tbl.CreatedDateTime = ParseNoYes(value); break;
                 case "createdtransactionid": tbl.CreatedTransactionId = ParseNoYes(value); break;
@@ -3766,6 +3917,13 @@ namespace D365MetadataBridge.Services
                     strEdt.StringSize = ss;
                     break;
                 case "referencetable": edt.ReferenceTable = value; break;
+                case "enumtype":
+                    // Only an enum EDT has an EnumType. Every shipped child of an enum EDT
+                    // states it (1,512 of 1,512, equal to the parent's), so without this an
+                    // enum EDT created through the bridge had no enum at all.
+                    if (edt is not AxEdtEnum enumEdt) return false;
+                    enumEdt.EnumType = value;
+                    break;
                 case "basetype": break; // handled at construction time
                 default:
                     Console.Error.WriteLine($"[WriteService] Unknown AxEdt property: {prop}");
@@ -4326,8 +4484,14 @@ namespace D365MetadataBridge.Services
             }
             if (!string.IsNullOrEmpty(label))
             {
-                try { ctrl.Label = label; }
-                catch { unsupportedProperties.Add("label"); }
+                // The caption is not always "Label": field controls carry Label, buttons
+                // and menu buttons carry Text, groups and tab pages carry Caption. Always
+                // assigning Label left every Button without a caption (#1047).
+                var captionProperty = new[] { "Label", "Text", "Caption" }
+                    .Select(n => ctrlType.GetProperty(n))
+                    .FirstOrDefault(p => p != null && p.CanWrite && p.PropertyType == typeof(string));
+                if (captionProperty != null) captionProperty.SetValue(ctrl, label);
+                else unsupportedProperties.Add("label");
             }
             return ctrl;
         }
@@ -4835,7 +4999,10 @@ namespace D365MetadataBridge.Services
             }
 
             // Strategy 3: infer model from on-disk file path
-            //   Files live at {packagesPath}/{ModelName}/{ModelName}/Ax{Type}/{Name}.xml
+            //   Files live at {packagesPath}/{PackageName}/{ModelName}/Ax{Type}/{Name}.xml.
+            //   The package and the model are NOT always the same name (#1086: package
+            //   "Enhancements" holding model "Sales Integration"), so every model folder
+            //   of every package is probed and the model is taken from the folder name.
             //   We scan common AOT folders for the object name. A union scan, not a
             //   type mapping: every folder is tried, so AxClass already covers class
             //   extensions ([ExtensionOf(...)] AxClass files) and an AxClassExtension
@@ -4851,17 +5018,19 @@ namespace D365MetadataBridge.Services
             {
                 foreach (var packageDir in Directory.GetDirectories(_packagesPath))
                 {
-                    var packageName = Path.GetFileName(packageDir);
-                    foreach (var aotFolder in aotFolders)
+                    foreach (var modelDir in Directory.GetDirectories(packageDir))
                     {
-                        var filePath = Path.Combine(packageDir, packageName, aotFolder, objectName + ".xml");
-                        if (File.Exists(filePath))
+                        var modelName = Path.GetFileName(modelDir);
+                        foreach (var aotFolder in aotFolders)
                         {
-                            // Found the file — resolve model from this package name
-                            var msi = ResolveModelSaveInfo(packageName);
+                            var filePath = Path.Combine(modelDir, aotFolder, objectName + ".xml");
+                            if (!File.Exists(filePath)) continue;
+
+                            // Found the file — the folder it sits in names the model.
+                            var msi = ResolveModelSaveInfo(modelName);
                             if (msi != null)
                             {
-                                Console.Error.WriteLine($"[WriteService] GetModelSaveInfoForObject: resolved '{objectName}' via file path → model '{packageName}'");
+                                Console.Error.WriteLine($"[WriteService] GetModelSaveInfoForObject: resolved '{objectName}' via file path → model '{modelName}'");
                                 return msi;
                             }
                         }
@@ -4901,9 +5070,85 @@ namespace D365MetadataBridge.Services
         // HELPERS: Path + Parse
         // ========================
 
+        /// <summary>
+        /// Where the SDK's Create() put the object: {packages}/{Package}/{Model}/{AxFolder}/{Name}.xml.
+        /// This path is what the TS side verifies on disk, adds to the .rnrproj and indexes,
+        /// so it must name the package the model really lives in — not assume the two names
+        /// match (#1086).
+        /// </summary>
         private string GetExpectedPath(string aotFolder, string objectName, string modelName)
         {
-            return Path.Combine(_packagesPath, modelName, modelName, aotFolder, objectName + ".xml");
+            return Path.Combine(_packagesPath, ResolvePackageName(modelName), modelName, aotFolder, objectName + ".xml");
+        }
+
+        /// <summary>
+        /// The package a model belongs to: the folder whose Descriptor/ declares a model of
+        /// that name. Most models live in a package of the same name, so that is probed
+        /// first; otherwise every package's descriptors are read. Falls back to the model
+        /// name when nothing declares it (the historical behaviour) and does not cache the
+        /// miss, so a model deployed later still resolves.
+        /// </summary>
+        private string ResolvePackageName(string modelName)
+        {
+            if (_packageNameCache.TryGetValue(modelName, out var cached))
+                return cached;
+
+            string? found = null;
+            try
+            {
+                if (DescriptorDeclaresModel(Path.Combine(_packagesPath, modelName, "Descriptor", modelName + ".xml"), modelName))
+                {
+                    found = modelName;
+                }
+                else
+                {
+                    var packageDirs = Directory.GetDirectories(_packagesPath);
+
+                    // Cheap pass: a descriptor file named after the model, in any package.
+                    foreach (var packageDir in packageDirs)
+                    {
+                        if (DescriptorDeclaresModel(Path.Combine(packageDir, "Descriptor", modelName + ".xml"), modelName))
+                        { found = Path.GetFileName(packageDir); break; }
+                    }
+
+                    // Full pass: the descriptor's <Name>, whatever the file is called.
+                    if (found == null)
+                    {
+                        foreach (var packageDir in packageDirs)
+                        {
+                            var descDir = Path.Combine(packageDir, "Descriptor");
+                            if (!Directory.Exists(descDir)) continue;
+                            if (Directory.GetFiles(descDir, "*.xml").Any(f => DescriptorDeclaresModel(f, modelName)))
+                            { found = Path.GetFileName(packageDir); break; }
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[WriteService] Package lookup failed for model '{modelName}': {ex.Message}");
+            }
+
+            if (found == null) return modelName;
+            _packageNameCache[modelName] = found;
+            return found;
+        }
+
+        private static bool DescriptorDeclaresModel(string xmlPath, string modelName)
+        {
+            if (!File.Exists(xmlPath)) return false;
+            try
+            {
+                var root = XDocument.Load(xmlPath).Root;
+                if (root == null) return false;
+                var ns = root.GetDefaultNamespace();
+                var nameEl = root.Element(ns + "Name") ?? root.Element("Name");
+                return nameEl != null && string.Equals(nameEl.Value.Trim(), modelName, StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         private static bool ParseBool(string value)
