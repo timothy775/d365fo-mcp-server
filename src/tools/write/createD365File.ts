@@ -4,28 +4,31 @@
  */
 
 import * as fs from 'fs/promises';
+import { aotFolderFor } from '../../metadata/aotFolders.js';
 import { directXmlSetIndexValidTimeState, coerceNoYesFlag } from './directXmlWriters.js';
+import { applyCreateTags } from './tagsApply.js';
 import { writeFileAtomic } from '../../utils/atomicFileWrite.js';
-import { XmlTemplateGenerator } from '../xml/xmlTemplateGenerator.js';
-import { findIgnoredEntityProperties, stagingTableNote } from '../xml/dataEntityXml.js';
+import { XmlTemplateGenerator, XppSplitError } from '../xml/xmlTemplateGenerator.js';
+import { describesFormDesign, formSourceMethods, unappliedFormProperties, withFormDataSource } from '../xml/formXml.js';
+import { findIgnoredEntityProperties } from '../xml/dataEntityXml.js';
+import { findIgnoredTileProperties } from '../xml/tileXml.js';
+import { findIgnoredKpiProperties } from '../xml/kpiXml.js';
+import { provisionStagingTable } from './stagingTableProvisioning.js';
 import { fieldPropertiesFromSpecs, applyFieldPropertyPatches } from '../xml/tableFieldPropertyEdit.js';
 import * as path from 'path';
 import type { CallToolRequest } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
-import { getConfigManager, fallbackPackagePath } from '../../utils/configManager.js';
+import { getConfigManager } from '../../utils/configManager.js';
 import { describePackagesRootScan } from '../../utils/packagesRoot.js';
 import { upsertWrittenFileIntoIndex } from './inlineIndexUpsert.js';
 import { ProjectFileManager, ProjectFileFinder, registerFileInActiveProject } from '../../workspace/projectFile.js';
-import { verifyWrittenFile, renderWriteVerification, runInlineBpCheck, membershipOf, renderBatchEditHint } from './inlineWriteVerification.js';
+import { verifyWrittenFile, renderWriteVerification, runInlineBpCheck, membershipOf, bridgeMessageNote, renderBatchEditHint, verifyWriteIntent, createIntentFor } from './inlineWriteVerification.js';
 import { validateWrittenXpp } from './inlineXppValidation.js';
 import { createPhaseTimer } from '../../utils/phaseTimer.js';
-import { isAsGivenNamingMode, registerCustomModel } from '../../utils/modelClassifier.js';
-import {
-  COC_BASE_SYMBOL_TYPES, asGivenNameProblem, formatNameProblemAsGiven, inferExtendedBase, normalizeObjectName,
-  resolveFormattedExtensionName,
-} from '../../utils/objectNaming.js';
-import { lookupSymbolsNocase } from '../../utils/symbolLookup.js';
-import { PackageResolver } from '../../utils/packageResolver.js';
+import { registerCustomModel, resolveObjectPrefix } from '../../utils/modelClassifier.js';
+import { labelPrefixNote } from '../../utils/labelPrefix.js';
+import { renameDisclosure, resolveCreateObjectName, applyRenameToContent } from './createObjectName.js';
+import { resolvePackageNameAsModel, resolveWriteTarget } from './resolveWriteTarget.js';
 import { crossModelWriteRefusal, standDownNotice } from '../../utils/crossModelWriteGuard.js';
 import { resolveAnchorModel, resolveModelDependency } from './writeAnchorGuard.js';
 import { xppMethodSourceForXml } from '../../utils/xppFormat.js';
@@ -36,12 +39,12 @@ import { subscriberAccessLevelValue } from '../../utils/subscriberAccessLevel.js
 import {
   checkObjectIdentity,
   renderIdentityRefusal,
-  rewriteRootObjectName,
 } from './objectIdentityGate.js';
 import { enforceGrounding } from '../../utils/provenanceStore.js';
 import { gateOnFormPatternErrors, isFormPatternEnforceEnabled } from '../analysis/validateFormPattern.js';
 import { gateOnControlElementOrder } from '../../validation/formControlElementOrder.js';
 import { validateFormExtensionControlShape, buildFormExtensionShapeError } from '../../utils/formExtensionShapeValidator.js';
+import { describeBlockingDataMethods, gateFormDataMethods } from './formDataMethodGate.js';
 import { gateOnReferenceErrors } from './resolveReferences.js';
 import { normalizeD365Xml } from '../../utils/d365XmlNormalizer.js';
 import { resolveEdtBaseType, resolveEdtEnumType, heuristicEdtBaseType, isEnumName, bridgeEdtBaseType } from '../smart/generateSmartTable.js';
@@ -51,17 +54,27 @@ import { resolveOrCreateLabelRef, type AutoLabelTarget } from './createLabel.js'
 import { isRawLabelText } from '../../utils/labelReference.js';
 import { sayOncePerSession } from '../../utils/repeatedNotes.js';
 import { ensureFormMetadataNamespace, FORM_METADATA_NAMESPACE } from '../../utils/formMetadataNamespace.js';
-import { parseExtensionOfAttribute } from '../../metadata/xppDeclaration.js';
 import {
   reconcileTableCreateProperties,
   renderTableCreateHonestyReport,
 } from '../xml/createTablePropertyHonesty.js';
-import { relationOnDeleteFromSpecs, type TableBpDefaultsOptions } from '../xml/tableBpDefaults.js';
+import { relationFieldsFromSpecs, relationOnDeleteFromSpecs, type TableBpDefaultsOptions } from '../xml/tableBpDefaults.js';
 import { fieldEdtNames, resolveEdtRelations } from '../xml/edtRelationResolver.js';
 import { applyMenuItemBpDefaults, renderMenuItemBpNote } from '../xml/menuItemBpDefaults.js';
-import { menuItemFormAllLocal } from '../xml/formDataSourceDomain.js';
+import { menuItemFormAllLocal, menuItemFormRefHint } from '../xml/formDataSourceDomain.js';
 import { menuItemKindOf } from '../../utils/bpCreateDefaults.js';
 import type { XppServerContext } from '../../types/context.js';
+import { resolveProjectForModel, describeProjectMismatch } from '../../workspace/workspaceModels.js';
+
+/** Microsoft standard models custom code is never created in, lower-cased. */
+const KNOWN_MICROSOFT_MODELS = new Set([
+  'applicationsuite', 'applicationcommon', 'applicationfoundation', 'applicationplatform',
+  'applicationwebcomponents', 'applicationworkspaces', 'foundation',
+  'directory', 'dimensions', 'currency', 'calendar', 'casemanagement',
+  'contactperson', 'datasharing', 'dataupgrade', 'datamaintenance',
+  'electronicreporting', 'electronicreportingcore',
+  'banktype', 'banktypes', 'benefitsmanagement', 'creditmanagement',
+]);
 
 
 /**
@@ -219,8 +232,20 @@ export function renderEquivalentModifyCall(
     ops.push(op);
   }
 
+  // Source with an unclosed '{' cannot be split into methods. Nothing is written
+  // on this path, so nothing else reports it: say so in the hint instead of
+  // failing the reply or silently offering a call without the methods.
+  let splitError: XppSplitError | undefined;
   if (args.sourceCode?.trim()) {
-    const { methods } = XmlTemplateGenerator.splitXppClassSource(args.sourceCode);
+    let methods: Array<{ name: string }> = [];
+    try {
+      // parseSourceForBridge, not the bare split: it decodes &apos; etc. first,
+      // as the create and modify paths do, so the hint splits the same text.
+      methods = XmlTemplateGenerator.parseSourceForBridge(args.sourceCode).methods;
+    } catch (e) {
+      if (!(e instanceof XppSplitError)) throw e;
+      splitError = e;
+    }
     for (const m of methods) {
       ops.push({ operation: 'add-method', methodName: m.name, sourceCode: `<the X++ you passed for ${m.name}>` });
     }
@@ -250,8 +275,13 @@ export function renderEquivalentModifyCall(
     ops.push({ operation: 'modify-property', propertyPath: element, propertyValue: v });
   }
 
-  if (ops.length === 0) return '';
-  return `\n\nApply what you passed to the object that is already there — ONE call:\n` +
+  const splitNote = splitError
+    ? `\n\nYour sourceCode could not be split into methods` +
+      (ops.length > 0 ? ', so the call below has no add-method operations' : '') +
+      `: ${splitError.detail}`
+    : '';
+  if (ops.length === 0) return splitNote;
+  return `${splitNote}\n\nApply what you passed to the object that is already there — ONE call:\n` +
     `d365fo_file(action="modify", objectType="${objectType}", objectName="${objectName}", operations=${JSON.stringify(ops)})\n`;
 }
 
@@ -510,6 +540,55 @@ const LABELLED_COLLECTIONS: Array<{ key: string; singular: string }> = [
 ];
 
 /**
+ * True when create splits this `sourceCode` into methods and the split fails, so
+ * both writers will refuse the create with XppSplitError. Mirrors which types
+ * they split: classes, tables and table extensions (unless the source is JSON,
+ * which the table writers skip) and data entities (also `properties.sourceCode`).
+ */
+function sourceCodeSplitFails(objectType: string, sourceCode: string | undefined, properties: unknown): boolean {
+  const source = objectType === 'data-entity'
+    ? sourceCode ?? (properties as { sourceCode?: unknown } | undefined)?.sourceCode
+    : sourceCode;
+  if (typeof source !== 'string' || !source.trim()) return false;
+  const isTable = objectType === 'table' || objectType === 'table-extension';
+  if (!isTable && !['class', 'class-extension', 'data-entity'].includes(objectType)) return false;
+  if (isTable && source.trim().startsWith('{')) return false;
+  try {
+    XmlTemplateGenerator.parseSourceForBridge(source);
+    return false;
+  } catch (e) {
+    return e instanceof XppSplitError;
+  }
+}
+
+/**
+ * The text a table or enum gets as its label when the caller gave none: its name
+ * split at case changes ("ContosoRentHeader" -> "Contoso rent header"), without the
+ * model's object prefix when the name starts with it as a word ("ConRentHeader" with
+ * prefix "Con" -> "Rent header"; "ContosoRentHeader" with prefix "Con" keeps all of
+ * it, "Con" is not a word of it). Undefined for other types, or when a label was given.
+ */
+export function defaultObjectLabelText(
+  objectType: string,
+  properties: unknown,
+  objectName: string,
+  prefix?: string,
+): string | undefined {
+  if (objectType !== 'table' && objectType !== 'enum') return undefined;
+  if (properties !== undefined && (properties === null || typeof properties !== 'object')) return undefined;
+  const given = (properties as Record<string, unknown> | undefined)?.label;
+  if (typeof given === 'string' ? given.trim() !== '' : given !== undefined && given !== null) return undefined;
+  let name = objectName;
+  if (prefix && name.startsWith(prefix) && name.length > prefix.length && /[A-Z0-9_]/.test(name[prefix.length])) {
+    name = name.slice(prefix.length);
+  }
+  const words = name.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .split(/[\s_]+/).filter(Boolean);
+  if (words.length === 0) return undefined;
+  return [words[0], ...words.slice(1).map(w => (/^[A-Z]{2,}$/.test(w) ? w : w.toLowerCase()))].join(' ');
+}
+
+/**
  * Replace every raw-text `label` under `properties` with a real label reference,
  * reusing an existing label when one already carries that exact text.
  *
@@ -598,18 +677,38 @@ export function sourceAsWritten(sourceCode: string | undefined, finalObjectName:
   }
 }
 
-/** Notes for a data-entity create: `properties` keys it did not read, and the staging table it did not create. */
-function dataEntityCreateNotes(objectType: string, properties: unknown, entityName: string): string {
+/** Note for a data-entity create: the `properties` keys it did not read. The staging table has its own (provisionStagingTable). */
+function dataEntityCreateNotes(objectType: string, properties: unknown): string {
   if (objectType !== 'data-entity') return '';
+  const ignored = findIgnoredEntityProperties(properties as Record<string, any> | undefined);
+  return ignored.length
+    ? `\n⚠️ ${ignored.length} property key(s) were NOT written — the data-entity generator does not read: ` +
+      `${ignored.join(', ')}. Anything else can be set afterwards with modify (modify-property / ` +
+      `add-data-source / add-field).`
+    : '';
+}
+
+/** Notes for a tile create: the `properties` keys it did not read, and a missing label. */
+function tileCreateNotes(objectType: string, properties: unknown, tileName: string): string {
+  if (objectType === 'kpi') {
+    const bad = findIgnoredKpiProperties(properties as Record<string, any> | undefined);
+    return bad.length
+      ? `\n⚠️ ${bad.length} property key(s) were NOT written — the KPI generator does not read: ` +
+        `${bad.join(', ')}. See get_knowledge(kind="op-spec", topic="kpi").`
+      : '';
+  }
+  if (objectType !== 'tile') return '';
   const props = properties as Record<string, any> | undefined;
-  const ignored = findIgnoredEntityProperties(props);
+  const ignored = findIgnoredTileProperties(props);
   return (
     (ignored.length
-      ? `\n⚠️ ${ignored.length} property key(s) were NOT written — the data-entity generator does not read: ` +
-        `${ignored.join(', ')}. Anything else can be set afterwards with modify (modify-property / ` +
-        `add-data-source / add-field).`
+      ? `\n⚠️ ${ignored.length} property key(s) were NOT written — the tile generator does not read: ` +
+        `${ignored.join(', ')}. See get_knowledge(kind="op-spec", topic="tile").`
       : '') +
-    stagingTableNote(entityName, props)
+    (props?.label
+      ? ''
+      : `\n⚠️ ${tileName} has no <Label>. A tile is user-facing: delete it (d365fo_file action="delete") ` +
+        `and create it again with properties.label = a label id.`)
   );
 }
 
@@ -709,6 +808,7 @@ async function tableBpOptions(
   return {
     edtRelations: await resolveEdtRelations(fieldEdtNames(xml), db),
     relationOnDelete: relationOnDeleteFromSpecs(props?.relations),
+    callerRelatedFields: relationFieldsFromSpecs(props?.relations),
     dropWriterDeleteActions: writerXml,
   };
 }
@@ -734,7 +834,7 @@ async function reconcileCreatedMenuItem(filePath: string | undefined, properties
     const props = properties && typeof properties === 'object' ? (properties as Record<string, unknown>) : undefined;
     const r = applyMenuItemBpDefaults(onDisk, props, { allDataSourcesLocal: await menuItemFormAllLocal(onDisk, db) });
     if (r.xml !== onDisk) await writeFileAtomic(filePath, normalizeD365Xml(r.xml));
-    return renderMenuItemBpNote(r);
+    return renderMenuItemBpNote(r) + await menuItemFormRefHint(filePath);
   } catch (e) {
     console.error(`[create_d365fo_file] menu item BP defaults skipped: ${e}`);
     return '';
@@ -744,9 +844,28 @@ async function reconcileCreatedMenuItem(filePath: string | undefined, properties
 /** Keys the bridge cannot set on this object type and this tool writes itself after the create. */
 function writtenAfterBridgeCreate(objectType: string, key: string): boolean {
   const k = key.toLowerCase();
+  if (k === 'tags') return true; // written by tagsApply.ts for every type
   if (objectType === 'table') return k === 'operationaldomain';
   if (menuItemKindOf(objectType)) return k === 'operationaldomain' || k === 'subscriberaccesslevel';
   return false;
+}
+
+/** The X++ a form create was given, as `sourceCode` or `properties.sourceCode`. */
+function formSourceOf(sourceCode: unknown, properties: unknown): string | undefined {
+  const source = sourceCode ?? (properties as { sourceCode?: unknown } | undefined)?.sourceCode;
+  return typeof source === 'string' && source.trim() ? source : undefined;
+}
+
+/** Form properties the template does not read, so the caller is not left believing they took. */
+function formPropertiesNote(objectType: string, properties: unknown, xml: string): string {
+  if (objectType !== 'form' || !describesFormDesign(properties as Record<string, unknown>)) return '';
+  const unapplied = unappliedFormProperties(properties as Record<string, unknown>, xml);
+  return unapplied.length > 0 ? `\n⚠️ Not applied: ${unapplied.join(', ')}.` : '';
+}
+
+/** The reply line for a form whose table nobody named. */
+function tableFromNameNote(table: string | undefined): string {
+  return table ? `\n🔍 dataSource not given — "${table}" was taken from the form name.` : '';
 }
 
 /**
@@ -846,12 +965,49 @@ export async function handleCreateD365File(
       }
     }
 
+    // A modelName the caller passed is the model they want, and the project only
+    // decides it when they passed none. The project's model used to replace it
+    // outright: create(modelName="ModelB") in a workspace whose project builds
+    // ModelA wrote into ModelA, and the guard then compared ModelA with itself
+    // and said nothing (#1332). Now the named model stands, the cross-model
+    // guard below decides whether this workspace may write into it, and the
+    // object is registered in that model's project, never in ModelA's.
+    const explicitModel = args.modelName?.trim() || undefined;
+    const namesAnotherModel = async (projectModel: string): Promise<boolean> => {
+      if (!explicitModel || projectModel.toLowerCase() === explicitModel.toLowerCase()) return false;
+      // A package name for the project's model is the same model, not another one.
+      if (args.packageName) return true;
+      const alias = await resolvePackageNameAsModel(explicitModel);
+      return alias.modelName.toLowerCase() !== projectModel.toLowerCase();
+    };
+    let ignoredProject: { projectPath: string; modelName: string } | undefined;
+
     // If projectPath is available, extract model name from it
     if (projectPathToUse) {
       const projectManager = new ProjectFileManager({ withinSolutionRoots: true });
       const extractedModelName = await timer.time('model name from .rnrproj', () =>
         projectManager.extractModelName(projectPathToUse!));
-      if (extractedModelName) {
+      if (extractedModelName && await namesAnotherModel(extractedModelName)) {
+        if (args.projectPath) {
+          return {
+            content: [{
+              type: 'text',
+              text: `❌ modelName "${explicitModel}" and projectPath disagree: ${args.projectPath} builds model ` +
+                `"${extractedModelName}". An object is created in one model and registered in a project of that ` +
+                `model. Pass the project of "${explicitModel}", or omit one of the two. Nothing was created.`,
+            }],
+            isError: true,
+          };
+        }
+        // The workspace's project builds another model: keep the named one, and
+        // find its own project once the model is final (see below).
+        ignoredProject = { projectPath: projectPathToUse, modelName: extractedModelName };
+        projectPathToUse = undefined;
+        console.error(
+          `[create_d365fo_file] modelName "${explicitModel}" differs from the active project's model ` +
+          `"${extractedModelName}" — creating in "${explicitModel}"`,
+        );
+      } else if (extractedModelName) {
         actualModelName = extractedModelName;
         wasAutoExtracted = true;
         console.error(
@@ -900,8 +1056,39 @@ export async function handleCreateD365File(
       return { content: [{ type: 'text', text: errorMsg }], isError: true };
     }
 
+    // A package name passed as modelName means the package's one model. Resolved
+    // here, before the Microsoft-model check, the cross-model guard and the naming
+    // compare or use it: resolving it only with the write target (last) let the
+    // guard refuse "ContosoCore" against the workspace's "Contoso Core".
+    let packageAliasNote = '';
+    let aliasedPackage: string | undefined;
+    if (!args.packageName) {
+      const alias = await timer.time('package-name check', () => resolvePackageNameAsModel(actualModelName!));
+      if (alias.note) {
+        console.error(`[create_d365fo_file] modelName "${actualModelName}" is a package; using its model "${alias.modelName}"`);
+        aliasedPackage = actualModelName;
+        actualModelName = alias.modelName;
+        packageAliasNote = `\n${alias.note}`;
+      }
+    }
+
+    // A modelName that overrode the workspace's project (see explicitModel above)
+    // must still not name a Microsoft model. The project used to correct such a
+    // value silently; now that it is honoured, it is refused here instead.
+    if (ignoredProject && KNOWN_MICROSOFT_MODELS.has(actualModelName.toLowerCase())) {
+      return {
+        content: [{
+          type: 'text',
+          text: `❌ "${actualModelName}" is a Microsoft standard model — custom code is never created there. ` +
+            `This workspace's project builds "${ignoredProject.modelName}": omit modelName to create the object ` +
+            `there, or pass another model of this workspace. Nothing was created.`,
+        }],
+        isError: true,
+      };
+    }
+
     // ⚠️ CRITICAL WARNING: If no project/solution path available anywhere
-    if (!projectPathToUse && !solutionPathToUse) {
+    if (!projectPathToUse && !solutionPathToUse && !ignoredProject) {
       console.error(
         `[create_d365fo_file] ⚠️ WARNING: No projectPath or solutionPath available (not in args, not in .mcp.json)!`
       );
@@ -917,18 +1104,9 @@ export async function handleCreateD365File(
       
       // Extra validation: Check for suspicious/placeholder model names
       const suspiciousNames = ['auto', 'test', 'example', 'temp', 'undefined', 'null'];
-      // Known Microsoft standard D365FO models — NEVER use for custom code
-      const knownMicrosoftModels = [
-        'applicationsuite', 'applicationcommon', 'applicationfoundation', 'applicationplatform',
-        'applicationwebcomponents', 'applicationworkspaces', 'foundation',
-        'directory', 'dimensions', 'currency', 'calendar', 'casemanagement',
-        'contactperson', 'datasharing', 'dataupgrade', 'datamaintenance',
-        'electronicreporting', 'electronicreportingcore',
-        'banktype', 'banktypes', 'benefitsmanagement', 'creditmanagement',
-      ];
       const modelLower = actualModelName.toLowerCase();
       const isPlaceholder = suspiciousNames.includes(modelLower);
-      const isMicrosoftModel = knownMicrosoftModels.includes(modelLower);
+      const isMicrosoftModel = KNOWN_MICROSOFT_MODELS.has(modelLower);
 
       if (isPlaceholder || isMicrosoftModel) {
         const reason = isPlaceholder
@@ -1026,6 +1204,8 @@ export async function handleCreateD365File(
       objectName: args.objectName,
       objectType: args.objectType,
       owningModel: actualModelName,
+      // A workspace anchored by package (workspacePath) still owns the package's model.
+      owningPackage: aliasedPackage,
       activeModel: anchorModel,
       toolSwitchedModel: getConfigManager().getToolProjectSwitch()?.forcedModel ?? null,
       action: 'create' as const,
@@ -1041,63 +1221,56 @@ export async function handleCreateD365File(
     // Allowed, but possibly not into this model — see standDownNotice.
     const crossModelNotice = standDownNotice(crossModelCheck);
 
-    // Name normalisation lives in utils/objectNaming so that modify resolves the
-    // very same name from the very same arguments — the ninety lines that used to
-    // sit here inline were the reason it did not. See normalizeObjectName.
-    // The base an extension class names in [ExtensionOf] (or properties.baseClass)
-    // tells "SalesTable + Mcp + CreditHold" — a name that already carries the token —
-    // apart from a base that merely contains it. See ApplyObjectPrefixOptions.extendedBase.
-    const statedBaseClass = (args.properties as Record<string, unknown> | undefined)?.baseClass;
-    const extensionOf = parseExtensionOfAttribute(args.sourceCode ?? args.xmlContent ?? '');
-    // The extended object's TYPE selects the class name format (EXTENSION_CLASS_NAME_FORMAT_*):
-    // from the [ExtensionOf(<kind>Str(…))] the caller wrote, else as stated. Never from the name.
-    const statedBaseType = (args.properties as Record<string, unknown> | undefined)?.baseObjectType;
-    const extendedBaseType =
-      extensionOf?.baseKind ?? (typeof statedBaseType === 'string' && statedBaseType ? statedBaseType : undefined);
-    // With neither, the index stands in — the same inference prepare and
-    // validate_object_naming use, so the name they predict is the name written.
-    const extendedBase =
-      extensionOf?.baseObjectName ??
-      (typeof statedBaseClass === 'string' && statedBaseClass ? statedBaseClass : undefined) ??
-      inferExtendedBase(args.objectName, actualModelName, n => {
-        try {
-          const db = context?.symbolIndex?.getReadDb?.();
-          return !!db && lookupSymbolsNocase(db, n, { types: COC_BASE_SYMBOL_TYPES, limit: 1 }).length > 0;
-        } catch {
-          return false;
-        }
-      });
-    // naming.prefixSource=as-given: the name is final, so one that cannot be a
-    // valid AOT name is refused with the reason instead of repaired (#1134).
-    const formatOptions = { extendedBase, baseType: extendedBaseType };
-    const asGivenProblem = isAsGivenNamingMode()
-      ? asGivenNameProblem(args.objectName, args.objectType) ??
-        formatNameProblemAsGiven(args.objectName, args.objectType, formatOptions)
-      : null;
-    if (asGivenProblem) {
-      return {
-        content: [{ type: 'text', text: `❌ Not created: ${asGivenProblem}` }],
-        isError: true,
-      };
+    // The workspace's project builds another model than the one named: register
+    // into that model's own project — one in the solution, or one the solutions
+    // scan found — and never into the active one, whose build would fail on it.
+    let otherModelProjectNote = '';
+    if (ignoredProject) {
+      const routed = await resolveProjectForModel(actualModelName, ignoredProject.projectPath, getConfigManager());
+      projectPathToUse = routed.projectPath;
+      // The solution folder search below would look for this model's project by
+      // file name in the ACTIVE solution; resolveProjectForModel already did
+      // better, so its answer stands.
+      solutionPathToUse = undefined;
+      if (!routed.projectPath) otherModelProjectNote = `\n⚠️ ${describeProjectMismatch(actualModelName, routed)}.\n`;
     }
-    // A configured name format that cannot name this extension stops the write:
-    // no format for the case (the user is asked), or a format that is wrong.
-    const formatted = resolveFormattedExtensionName(args.objectName, args.objectType, formatOptions);
-    if (formatted.kind === 'ask' || formatted.kind === 'invalid') {
-      return {
-        content: [{ type: 'text', text: `❌ Not created: ${formatted.message}` }],
-        isError: true,
-      };
-    }
-    const finalObjectName = normalizeObjectName(
-      args.objectName,
-      args.objectType,
+
+    const naming = resolveCreateObjectName(
+      args,
       actualModelName,
+      context?.symbolIndex,
       (note: string) => console.error(`[create_d365fo_file] ${note}`),
-      formatOptions,
     );
+    if (naming.kind === 'refused') {
+      return {
+        content: [{ type: 'text', text: `❌ Not created: ${naming.message}` }],
+        isError: true,
+      };
+    }
+    const finalObjectName = naming.finalObjectName;
     if (finalObjectName !== args.objectName) {
       console.error(`[create_d365fo_file] Applied naming: ${args.objectName} → ${finalObjectName}`);
+    }
+    // A form's table is settled here: ahead of the label writes below, and for both writers
+    // (the bridge would otherwise write a form with no data source). The name as given is
+    // searched too, since the model prefix would hide a table the form is named after.
+    let tableFromName: string | undefined;
+    if (args.objectType === 'form' && !args.xmlContent) {
+      try {
+        const source = withFormDataSource(
+          [finalObjectName, args.objectName],
+          args.properties as Record<string, unknown> | undefined,
+        );
+        args.properties = source.properties;
+        tableFromName = source.tableFromName;
+        const code = formSourceOf(args.sourceCode, args.properties);
+        if (code) formSourceMethods(finalObjectName, code);
+      } catch (refusal) {
+        return {
+          content: [{ type: 'text', text: `❌ ${(refusal as Error).message} Nothing was written.` }],
+          isError: true,
+        };
+      }
     }
     // Published here, before any of the return paths below, so a caller chaining
     // work onto this create targets the name that was WRITTEN rather than the one
@@ -1107,10 +1280,7 @@ export async function handleCreateD365File(
     // path says "prefixed from …"; the bridge path — every extension, class and
     // table — said nothing, so the object came back under a name the caller never
     // chose and could only infer from the file path.
-    const renameNote = finalObjectName !== args.objectName
-      ? `\n🔖 Named \`${finalObjectName}\`, not \`${args.objectName}\` as passed — the model's naming ` +
-        `style decides this. The declaration inside the file matches; use this name in later calls.`
-      : '';
+    const renameNote = renameDisclosure(finalObjectName, args.objectName);
 
     // ── Raw label text → a label reference, before anything is written ───────
     // Measured over 1,515 real MCP calls: `labels` was called 268 times against
@@ -1123,7 +1293,26 @@ export async function handleCreateD365File(
     // An `@Ref` the caller passed is never touched, and autoCorrect=false keeps
     // the old behaviour (raw text written as passed + the BP advisory), the same
     // opt-out the modify path publishes.
-    const autoLabelNotes = args.autoCorrect !== false && actualModelName
+    //
+    // Source the writers will refuse (XppSplitError) skips it: this would create
+    // the labels, and the create then fails with "Nothing was written".
+    // A table or enum created with no label used to be written with its own NAME as
+    // the label: BPErrorLabelIsText on the object and on every enum-typed field and
+    // control that inherits it. Omitting it only trades that for BPErrorLabelNotDefined,
+    // so the label is derived from the name and resolved like any other raw text.
+    // Judged on the text the caller passed, before it becomes a label id.
+    const labelPrefixAdvice = labelPrefixNote(
+      args.objectType, finalObjectName, (args.properties as Record<string, unknown> | undefined)?.label);
+    const defaultedLabel = args.autoCorrect !== false && actualModelName &&
+      !sourceCodeSplitFails(args.objectType, args.sourceCode, args.properties)
+      ? defaultObjectLabelText(
+          args.objectType, args.properties, finalObjectName, resolveObjectPrefix(actualModelName as string))
+      : undefined;
+    if (defaultedLabel) {
+      args.properties = { ...(args.properties as Record<string, unknown> | undefined), label: defaultedLabel };
+    }
+    const autoLabelNotes = args.autoCorrect !== false && actualModelName &&
+      !sourceCodeSplitFails(args.objectType, args.sourceCode, args.properties)
       ? await timer.time('label auto-resolve', () => autoResolveRawLabels(
           args.properties as Record<string, unknown> | undefined,
           {
@@ -1136,153 +1325,62 @@ export async function handleCreateD365File(
           context?.symbolIndex,
         ))
       : [];
-    const labelAutoNote = autoLabelNotes.length > 0
+    // No label file to hold it: write no label at all rather than the derived text
+    // (a literal where a label id belongs). xppbp then says LabelNotDefined, honestly.
+    let defaultedLabelNote = '';
+    if (defaultedLabel) {
+      const props = args.properties as Record<string, unknown>;
+      if (props.label === defaultedLabel) {
+        delete props.label;
+        defaultedLabelNote = `
+
+⚠️ ${finalObjectName} has no label: none was given and no label file could hold one, ` +
+          `so no <Label> was written (xppbp: BPErrorLabelNotDefined). Pass properties.label = a label id.`;
+      } else {
+        defaultedLabelNote = `
+
+📝 Note: no label was given for ${finalObjectName}; the label above was derived from its ` +
+          `name ("${defaultedLabel}"). Replace it with a real one: modify-property Label = @File:Id.`;
+      }
+    }
+    const labelAutoNote = defaultedLabelNote + labelPrefixAdvice + (autoLabelNotes.length > 0
       ? `\n\n${autoLabelNotes.map(n => `📝 Note: ${n}`).join('\n')}\n` +
         `(Pass autoCorrect=false to have raw label text written as-is and reported as a BP risk instead.)`
-      : '';
+      : '');
 
     // Determine object folder based on type
-    const objectFolderMap: Record<string, string> = {
-      class: 'AxClass',
-      'class-extension': 'AxClass',
-      table: 'AxTable',
-      enum: 'AxEnum',
-      form: 'AxForm',
-      query: 'AxQuery',
-      view: 'AxView',
-      'data-entity': 'AxDataEntityView',
-      report: 'AxReport',
-      edt: 'AxEdt',
-      'edt-extension': 'AxEdtExtension',
-      'table-extension': 'AxTableExtension',
-      'form-extension': 'AxFormExtension',
-      'data-entity-extension': 'AxDataEntityViewExtension',
-      'enum-extension': 'AxEnumExtension',
-      'menu-item-display': 'AxMenuItemDisplay',
-      'menu-item-action': 'AxMenuItemAction',
-      'menu-item-output': 'AxMenuItemOutput',
-      'menu-item-display-extension': 'AxMenuItemDisplayExtension',
-      'menu-item-action-extension': 'AxMenuItemActionExtension',
-      'menu-item-output-extension': 'AxMenuItemOutputExtension',
-      menu: 'AxMenu',
-      'menu-extension': 'AxMenuExtension',
-      'security-privilege': 'AxSecurityPrivilege',
-      'security-duty': 'AxSecurityDuty',
-      'security-role': 'AxSecurityRole',
-      'security-duty-extension': 'AxSecurityDutyExtension',
-      'security-role-extension': 'AxSecurityRoleExtension',
-      'business-event': 'AxClass',
-      tile: 'AxTile',
-      kpi: 'AxKPI',
-      map: 'AxMap',
-      service: 'AxService',
-      'service-group': 'AxServiceGroup',
-      macro: 'AxMacroDictionary',
-      'configuration-key': 'AxConfigurationKey',
-      'security-policy': 'AxSecurityPolicy',
-      'aggregate-measurement': 'AxAggregateMeasurement',
-      'license-code': 'AxLicenseCode',
-    };
+    // Same map the project registration and the disk lookup use (metadata/aotFolders.ts).
 
-    const objectFolder = objectFolderMap[args.objectType];
+    const objectFolder = aotFolderFor(args.objectType);
     if (!objectFolder) {
       throw new Error(`Unsupported object type: ${args.objectType}`);
     }
 
-    // Construct full path - resolve package name
-    // Package name can differ from model name in any environment (not just UDE).
-    const configManager = getConfigManager();
-    const configPackagePath = configManager.getPackagePath();
-    const envType = await configManager.getDevEnvironmentType();
-
-    let basePath: string;
-    let resolvedPackageName: string;
-
-    // Resolve the custom write root (D365FO_CUSTOM_PACKAGES_PATH).
-    // Applies in both UDE and traditional mode — it always points to the repo
-    // working tree where custom model XML lives, regardless of dev env type.
-    const customWritePath = await configManager.getCustomPackagesPath();
-
-    if (args.packageName) {
-      // Explicit packageName always wins, regardless of environment type
-      resolvedPackageName = args.packageName;
-      // Custom write root beats the MS PLD for explicit packageName calls too.
-      basePath = args.packagePath || customWritePath || configPackagePath || fallbackPackagePath();
-    } else if (envType === 'ude') {
-      // UDE mode: auto-resolve package name via descriptor scan across both roots
-      const msPath = await configManager.getMicrosoftPackagesPath();
-      const roots = [customWritePath, msPath].filter(Boolean) as string[];
-
-      const resolver = new PackageResolver(roots);
-      const resolved = await timer.time('package resolution', () => resolver.resolve(actualModelName));
-
-      if (resolved) {
-        resolvedPackageName = resolved.packageName;
-        basePath = resolved.rootPath;
-      } else {
-        // Fallback: assume package == model (common case)
-        resolvedPackageName = actualModelName;
-        basePath = customWritePath || args.packagePath || configPackagePath || fallbackPackagePath();
-      }
-    } else {
-      // Traditional mode: try descriptor-based resolution first so a package
-      // whose name differs from the model name (e.g. package "ISVPackage",
-      // model "ISV Package") resolves correctly without an explicit packageName
-      // arg. Scan both the custom write root and D365FO_PACKAGE_PATH for the
-      // matching descriptor; fall back to assuming package == model otherwise.
-      const roots = [customWritePath, configPackagePath].filter(Boolean) as string[];
-      const resolver = new PackageResolver(roots);
-      const resolved = roots.length
-        ? await timer.time('package resolution', () => resolver.resolve(actualModelName))
-        : null;
-
-      if (resolved) {
-        resolvedPackageName = resolved.packageName;
-        basePath = resolved.rootPath;
-      } else {
-        // Fallback: assume package == model.
-        // Prefer the custom write root over D365FO_PACKAGE_PATH so custom model
-        // XML lands in the repo working tree rather than the MS PackagesLocalDirectory.
-        resolvedPackageName = actualModelName;
-        basePath =
-          args.packagePath ||
-          customWritePath ||
-          configPackagePath ||
-          fallbackPackagePath();
-      }
-    }
-
-    console.error(
-      `[create_d365fo_file] Environment: ${envType}, Package: ${resolvedPackageName}, Model: ${actualModelName}, BasePath: ${basePath}`,
-    );
-
-    const modelPath = path.join(
-      basePath,
-      resolvedPackageName,
-      actualModelName,
+    const target = await resolveWriteTarget({
+      modelName: actualModelName,
       objectFolder,
-    );
-    const fileName = `${finalObjectName}.xml`;
-    const fullPath = path.join(modelPath, fileName);
-
-    // Security: prevent path traversal. path.join() resolves ".." segments,
-    // so a crafted modelName/objectName could escape basePath entirely.
-    // Resolve both paths and assert the target stays within basePath.
-    const resolvedBase = path.resolve(basePath);
-    const resolvedTarget = path.resolve(fullPath);
-    if (!resolvedTarget.startsWith(resolvedBase + path.sep) && resolvedTarget !== resolvedBase) {
-      throw new Error(
-        `❌ Security error: resolved path "${resolvedTarget}" is outside base directory "${resolvedBase}".\n` +
-        `Check modelName, packageName, objectName, and packagePath for path traversal sequences.`
-      );
-    }
-
-    // Normalize path to Windows format (backslashes) for consistency
-    const normalizedFullPath = fullPath.replace(/\//g, '\\');
+      objectName: finalObjectName,
+      packageName: args.packageName,
+      packagePath: args.packagePath,
+      time: (name, fn) => timer.time(name, fn),
+      logPrefix: '[create_d365fo_file]',
+    });
+    const { basePath, modelPath, normalizedFullPath } = target;
+    // normalizedFullPath is what the user and the .rnrproj see: backslashes, as
+    // on the VM. The disk is reached through the native path. On Windows the two
+    // are the same string (path.join already uses backslashes there). On any
+    // other OS a backslash is an ordinary file-name character, so writing to
+    // normalizedFullPath made one file in the current directory, named after the
+    // whole path, instead of the file under the metadata root.
+    const diskPath = target.fullPath;
+    // A package name passed as modelName resolves to the package's one model:
+    // every step from here (bridge, project, index) works on that model.
+    actualModelName = target.modelName;
+    const targetNote = packageAliasNote + target.notes.map(n => `\n${n}`).join('');
     if (outcome) outcome.filePath = normalizedFullPath;
 
     // Ensure directory exists (create if needed)
-    const directory = path.dirname(normalizedFullPath);
+    const directory = path.dirname(diskPath);
 
     // Verify drive/root exists before attempting recursive mkdir.
     // path.parse().root works on Windows but returns '' for Windows-style paths on POSIX,
@@ -1331,7 +1429,7 @@ export async function handleCreateD365File(
     // Check if file already exists
     let fileExisted = false;
     try {
-      await fs.access(normalizedFullPath);
+      await fs.access(diskPath);
       fileExisted = true;
     } catch {
       // File does not exist — normal creation path
@@ -1345,7 +1443,7 @@ export async function handleCreateD365File(
         // returned only "already exists", forcing repeated read_file calls.
         let existingContent = '';
         try {
-          existingContent = await fs.readFile(normalizedFullPath, 'utf-8');
+          existingContent = await fs.readFile(diskPath, 'utf-8');
         } catch { /* unreadable — fall through with no summary */ }
 
         let existingSummary = '';
@@ -1462,7 +1560,12 @@ export async function handleCreateD365File(
       args.properties = await withEdtTypeFromExtends(args.properties, context?.bridge, context?.symbolIndex?.getReadDb?.());
     }
 
-    if (!args.xmlContent && !skipBridgeForEnum && context?.bridge && actualModelName && canBridgeCreate(args.objectType)) {
+    // The bridge writes a form with no design and no source, dropping what it was asked for.
+    const skipBridgeForForm = args.objectType === 'form' &&
+      (describesFormDesign(args.properties) || !!formSourceOf(args.sourceCode, args.properties));
+
+    if (!args.xmlContent && !skipBridgeForEnum && !skipBridgeForForm && context?.bridge && actualModelName &&
+      canBridgeCreate(args.objectType)) {
       try {
         // Settle any rebuild an earlier write in this session scheduled but did not
         // wait for. Everything below reads the provider — the base object of an
@@ -1668,7 +1771,7 @@ export async function handleCreateD365File(
               modelName: actualModelName,
               tableGroup: smartTableGroup,
               tableType: smartTableType,
-              label: smartLabel ?? finalObjectName,
+              label: smartLabel,
               fields: bridgeParams.fields,
               extraFieldGroups: bridgeParams.fieldGroups,
               indexes: bridgeParams.indexes,
@@ -1688,6 +1791,7 @@ export async function handleCreateD365File(
             if (smartResult?.success && smartResult.filePath) {
               console.error(`[create_d365fo_file] ✅ Created via C# bridge (BP-smart): ${smartResult.filePath}`);
               await normalizeCreatedArtifactEol(smartResult.filePath);
+              const createTagsNote = await applyCreateTags(smartResult.filePath, args.properties);
 
               let projectMsg = '';
               if (args.addToProject !== false) {
@@ -1726,7 +1830,7 @@ export async function handleCreateD365File(
                     projectMsg = `\n⚠️ Could not add to project: ${projErr}`;
                   }
                 } else {
-                  projectMsg = buildNoProjectPathWarning();
+                  projectMsg = otherModelProjectNote || buildNoProjectPathWarning();
                 }
               }
 
@@ -1794,9 +1898,11 @@ export async function handleCreateD365File(
                 content: [
                   {
                     type: 'text',
-                    text: `✅ Created ${args.objectType} '${finalObjectName}' via IMetadataProvider.Create() (Smart)${crossModelNotice}${renameNote}\n` +
-                      `📁 ${smartResult.filePath}${projectMsg}\n` +
-                      `🔧 API: ${smartResult.api ?? 'IMetaTableProvider.Create (Smart)'}${bpSummary}${honestyReport}${rawLabelWarning}${labelAutoNote}${verifyNote}${indexNote}${bpNote}` +
+                    // No `🔧 API:` line and no "via IMetadataProvider.Create()": the
+                    // same text on every table create, nothing the agent acts on.
+                    text: `✅ Created ${args.objectType} '${finalObjectName}'${crossModelNotice}${renameNote}${targetNote}\n` +
+                      `📁 ${smartResult.filePath}${projectMsg}` +
+                      `${bpSummary}${honestyReport}${createTagsNote}${rawLabelWarning}${labelAutoNote}${verifyNote}${indexNote}${bpNote}` +
                       validateWrittenXpp(sourceAsWritten(args.sourceCode, finalObjectName)),
                   },
                 ],
@@ -1819,6 +1925,7 @@ export async function handleCreateD365File(
         if (bridgeResult?.success && bridgeResult.filePath) {
           console.error(`[create_d365fo_file] ✅ Created via C# bridge: ${bridgeResult.filePath}`);
           await normalizeCreatedArtifactEol(bridgeResult.filePath);
+          const createTagsNote = await applyCreateTags(bridgeResult.filePath, args.properties);
 
           // Add to .rnrproj if requested
           let projectMsg = '';
@@ -1859,7 +1966,7 @@ export async function handleCreateD365File(
                 projectMsg = `\n⚠️ Could not add to project: ${projErr}`;
               }
             } else {
-              projectMsg = buildNoProjectPathWarning();
+              projectMsg = otherModelProjectNote || buildNoProjectPathWarning();
             }
           }
 
@@ -1902,14 +2009,21 @@ export async function handleCreateD365File(
           const bpNote = await timer.time('inline BP check',
             () => runInlineBpCheck((args as any).bpCheck, args.objectType, finalObjectName, context));
           const xppRuleNote = validateWrittenXpp(sourceAsWritten(args.sourceCode, finalObjectName));
+          // The scalar properties the caller passed, against the file. A table has
+          // its own reconcile above, so createIntentFor returns nothing for one.
+          const readBackNote = await timer.time('read-back comparison',
+            () => verifyWriteIntent(bridgeResult.filePath, createIntentFor(args.objectType, args.properties)));
 
           return {
             content: [
               {
                 type: 'text',
-                text: `✅ Created ${args.objectType} '${finalObjectName}' via IMetadataProvider.Create()${crossModelNotice}${renameNote}\n` +
-                  `📁 ${bridgeResult.filePath}${projectMsg}\n` +
-                  `🔧 API: ${bridgeResult.message}${honestyReport}${rawLabelWarning}${labelAutoNote}${verifyNote}${indexNote}${bpNote}${xppRuleNote}${timer.render()}`,
+                // bridgeMessageNote keeps only what the bridge message adds (a
+                // `⚠️ NOT applied` suffix); its `✅ Created via … — file:` line
+                // restated this headline and the path below it.
+                text: `✅ Created ${args.objectType} '${finalObjectName}'${crossModelNotice}${renameNote}${targetNote}\n` +
+                  `📁 ${bridgeResult.filePath}${projectMsg}` +
+                  `${tableFromNameNote(tableFromName)}${bridgeMessageNote(bridgeResult.message, bridgeResult.filePath)}${honestyReport}${createTagsNote}${rawLabelWarning}${labelAutoNote}${verifyNote}${indexNote}${bpNote}${xppRuleNote}${readBackNote}${timer.render()}`,
               },
             ],
           };
@@ -1917,6 +2031,10 @@ export async function handleCreateD365File(
         // If bridge returned null or success=false, fall through to XML generation
         console.error(`[create_d365fo_file] Bridge returned ${JSON.stringify(bridgeResult)} — falling back to XML generation`);
       } catch (bridgeErr) {
+        // Source that cannot be split is the caller's error, not the bridge's: the
+        // XML fallback cannot split it either, and for a table extension it ignores
+        // sourceCode and would write the object without its methods.
+        if (bridgeErr instanceof XppSplitError) throw bridgeErr;
         console.error(`[create_d365fo_file] Bridge create failed, falling back to XML: ${bridgeErr}`);
       }
     }
@@ -1996,40 +2114,7 @@ export async function handleCreateD365File(
     // When xmlContent or sourceCode contains `class MyClass` but finalObjectName is `MyPrefixMyClass`,
     // the file would be named MyPrefixMyClass.xml but contain `class MyClass` — inconsistency!
     if (finalObjectName !== args.objectName && (args.xmlContent || args.sourceCode)) {
-      const orig = args.objectName;
-      const final = finalObjectName;
-      // Escape for use in RegExp (handles dots in extension names like "Foo.Extension")
-      const escapedOrig = orig.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
-      // 1. `class OriginalName` / `public class OriginalName` etc.
-      const classPattern = new RegExp(
-        `\\b(public\\s+|private\\s+|protected\\s+|internal\\s+|final\\s+)?class\\s+${escapedOrig}\\b`,
-        'g',
-      );
-      let replaced = xmlContent.replace(classPattern, (match) => match.replace(orig, final));
-
-      // 2. classnum(OriginalName) — X++ intrinsic that refers to the class by name.
-      //    Callers often write classnum(OriginalName) in the source code before prefixing.
-      const classnumPattern = new RegExp(`\\bclassnum\\(\\s*${escapedOrig}\\s*\\)`, 'gi');
-      replaced = replaced.replace(classnumPattern, (m) => m.replace(new RegExp(escapedOrig, 'i'), final));
-
-      // 3. classStr(OriginalName) — used in [ExtensionOf(classStr(...))] and SysOperation attributes.
-      const classStrPattern = new RegExp(`\\bclassStr\\(\\s*${escapedOrig}\\s*\\)`, 'gi');
-      replaced = replaced.replace(classStrPattern, (m) => m.replace(new RegExp(escapedOrig, 'i'), final));
-
-      // 4. the metadata <Name> — the identity this block used to leave behind.
-      //    Rewriting the declaration alone produced a file whose name, whose X++
-      //    and whose <Name> disagreed, reported ✅, and killed the next build
-      //    ("must be named X instead of Y to be consistent with its file name").
-      replaced = rewriteRootObjectName(replaced, orig, final);
-
-      if (replaced !== xmlContent) {
-        console.error(
-          `[create_d365fo_file] ✅ Fixed name inconsistency: ` +
-          `replaced \`${orig}\` with \`${final}\` in XML content (<Name>, class decl, classnum, classStr)`,
-        );
-        xmlContent = replaced;
-      }
+      xmlContent = applyRenameToContent(xmlContent, args.objectName, finalObjectName);
     }
 
     // Sanitize AxReport XML structure — ensures required D365FO VS Designer elements
@@ -2187,6 +2272,23 @@ export async function handleCreateD365File(
       }
     }
 
+    // A control DataMethod naming a display/edit method that only a table extension class
+    // declares is written <ExtensionClass>.<method>; one declared nowhere, or by several such
+    // classes, is refused. A bare name passes an incremental build and fails the pipeline's full
+    // one (formDataMethodGate.ts).
+    if (args.objectType === 'form' || args.objectType === 'form-extension') {
+      const existing = args.overwrite ? await fs.readFile(diskPath, 'utf-8').catch(() => null) : null;
+      const dm = await gateFormDataMethods(xmlContent, args.objectType, finalObjectName, context?.symbolIndex, existing);
+      if (dm.blocking.length > 0) {
+        return {
+          content: [{ type: 'text', text: describeBlockingDataMethods(dm.blocking, `d365fo_file(action="create", ${args.objectType} ${finalObjectName})`) }],
+          isError: true,
+        };
+      }
+      xmlContent = dm.xml;
+      formPatternWarnings += dm.note;
+    }
+
     // Debug: Log XML content length
     const xmlSource = args.xmlContent ? 'provided by caller' : 'generated from template';
     console.error(
@@ -2218,7 +2320,7 @@ export async function handleCreateD365File(
 
     // Write file matching D365FO convention: no BOM, CRLF, no trailing newline
     try {
-      await timer.time('xml write', () => writeFileAtomic(normalizedFullPath, normalizeD365Xml(xmlContent)));
+      await timer.time('xml write', () => writeFileAtomic(diskPath, normalizeD365Xml(xmlContent)));
     } catch (writeError) {
       console.error(`[create_d365fo_file] Failed to write file:`, writeError);
       
@@ -2229,7 +2331,7 @@ export async function handleCreateD365File(
           `Failed to write file to ${normalizedFullPath}.\n\n` +
           `Possible causes:\n` +
           `1. Drive K:\\ does not exist (running on Linux/Mac? Use packagePath parameter to override)\n` +
-          `2. Directory ${path.dirname(normalizedFullPath)} is not accessible\n` +
+          `2. Directory ${directory} is not accessible\n` +
           `3. Insufficient permissions\n\n` +
           `Original error: ${errorMessage}`
         );
@@ -2238,11 +2340,13 @@ export async function handleCreateD365File(
     }
 
     // Verify file was written
-    const stats = await fs.stat(normalizedFullPath);
+    const stats = await fs.stat(diskPath);
     const fileSizeKb = (stats.size / 1024).toFixed(1);
     console.error(
       `[create_d365fo_file] ✅ Written: ${normalizedFullPath}  (${fileSizeKb} KB)`
     );
+
+    const createTagsNote = await applyCreateTags(diskPath, args.properties);
 
     // This path paid for the rebuild TWICE: once here on the response path, and
     // again inside the fire-and-forget bridgeValidateAfterWrite() below, which
@@ -2300,6 +2404,8 @@ export async function handleCreateD365File(
           );
           projectPath = detectedPath;
         }
+      } else if (!projectPath && otherModelProjectNote) {
+        projectMessage = otherModelProjectNote;
       } else if (!projectPath) {
         projectMessage = `\n⚠️ Cannot add to project: projectPath could not be resolved.\n` +
           `Add projectPath to .mcp.json config, or pass it as a tool argument.\n` +
@@ -2355,18 +2461,22 @@ export async function handleCreateD365File(
       }
     }
 
-    // Only the step the AGENT can take, and only ONE of them.
+    // Only the step the AGENT can take, and only ONE of them. Kept although it is
+    // the same text on every create: unlike the confirmations trimmed above, each
+    // line was added against a measured round-trip pattern, and the tool
+    // descriptions it seems to restate were already there when that was measured.
     //
     // `bpCheck:true` makes the build run the best-practice checker too, so this
     // is one follow-up call rather than the build → run_bp_check →
     // verify_d365fo_project chain the logs actually show (39 run_bp_check and 35
     // verify_d365fo_project calls in 1,400, largely right after writes that had
-    // already verified themselves inline — see verifyNote/indexNote above).
+    // already verified themselves inline).
     //
-    // The old tail also carried a `⛔ TASK COMPLETE — do NOT call generate,
-    // generate, or d365fo_file(action="create") again` banner: 133 chars that
-    // named the same tool twice (a copy/paste defect) to say what the one clause
-    // appended to the batch-edit hint below says in 47.
+    // The batch-edit hint answers the dominant waste pattern (40 of 49 modifies
+    // were single-op although operations[] existed: a discovery gap, not a
+    // capability gap — see renderBatchEditHint). The old tail also carried a
+    // `⛔ TASK COMPLETE — do NOT call … again` banner; the last clause says the
+    // same in 47 chars.
     const nextSteps = (args.addToProject
       ? `Next: build_d365fo_project(bpCheck:true) — builds AND best-practice-checks in one call.\n`
       : `Next: add the file to your .rnrproj, then build_d365fo_project(bpCheck:true) — builds AND best-practice-checks in one call.\n`) +
@@ -2387,11 +2497,11 @@ export async function handleCreateD365File(
     // Index the new object in-process — see the bridge paths above. Timed like
     // the bridge path's, which has named its phases since the same audit.
     const indexNote = await timer.time('symbol index upsert', () =>
-      upsertWrittenFileIntoIndex(normalizedFullPath, context));
+      upsertWrittenFileIntoIndex(diskPath, context));
     // Verify the write — see the bridge paths above.
     const verifyNote = renderWriteVerification(
       await timer.time('write verification', () => verifyWrittenFile(
-        normalizedFullPath,
+        diskPath,
         args.addToProject ? projectPathToUse : undefined,
         membershipOf(args.objectType, finalObjectName, actualModelName),
       )),
@@ -2402,6 +2512,25 @@ export async function handleCreateD365File(
     // class, so the class-scoped rules (COC004, COC005) apply here — the cheap
     // moment to catch what xppbp does not and only a build would.
     const xppRuleNote = validateWrittenXpp(sourceAsWritten(args.sourceCode, finalObjectName));
+    // The scalar properties the caller passed, against the file (see the bridge
+    // path). Keys the data-entity note below already names are left to that note.
+    const readBackNote = await timer.time('read-back comparison', () =>
+      verifyWriteIntent(diskPath, createIntentFor(
+        args.objectType,
+        args.properties,
+        args.objectType === 'data-entity'
+          ? findIgnoredEntityProperties(args.properties as Record<string, any> | undefined)
+          : [],
+      )));
+    // An entity with data management enabled names a staging table: create it now,
+    // through this same handler, so the next build finds it (stagingTableProvisioning.ts).
+    const stagingNote = args.objectType === 'data-entity'
+      ? await timer.time('staging table', () => provisionStagingTable(
+          { entityName: finalObjectName, entityPath: diskPath, modelName: actualModelName!, args },
+          context,
+          handleCreateD365File,
+        ))
+      : '';
 
     // Return success message with file path
     return {
@@ -2415,23 +2544,33 @@ export async function handleCreateD365File(
           // the part kept — see createRenameDisclosure.test.ts for why it must be.
           text: `✅ Created ${args.objectType} ${finalObjectName}` +
             `${finalObjectName !== args.objectName ? ` (prefixed from "${args.objectName}")` : ''}` +
-            `${crossModelNotice}\n📁 ${normalizedFullPath}\n` +
+            `${crossModelNotice}${targetNote}\n📁 ${normalizedFullPath}\n` +
             bridgeValidation +
             namespaceNote +
             formPatternWarnings +
+            tableFromNameNote(tableFromName) +
+            (args.xmlContent ? '' : formPropertiesNote(args.objectType, args.properties, xmlContent)) +
+            (args.objectType === 'form' && args.xmlContent && formSourceOf(args.sourceCode, args.properties)
+              ? '\n⚠️ sourceCode was not applied: xmlContent is written as given.'
+              : '') +
             bridgeFallbackNote +
             tableHonestyReport +
+            createTagsNote +
             rawLabelBpWarning(args.properties, finalObjectName) +
             labelAutoNote +
             extensibleEnumOrderingWarning(args.objectType, args.properties, finalObjectName) +
-            dataEntityCreateNotes(args.objectType, args.properties, finalObjectName) +
+            dataEntityCreateNotes(args.objectType, args.properties) +
+            (args.xmlContent ? '' : tileCreateNotes(args.objectType, args.properties, finalObjectName)) +
+            stagingNote +
+            (menuItemKindOf(args.objectType) ? await menuItemFormRefHint(diskPath) : '') +
             projectMessage +
             verifyNote +
             indexNote +
             bpNote +
             xppRuleNote +
+            readBackNote +
             timer.render() +
-            `\n${nextSteps}`,
+            `\n\n${nextSteps}`,
         },
       ],
     };

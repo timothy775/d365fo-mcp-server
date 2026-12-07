@@ -33,6 +33,7 @@
 
 import * as fs from 'fs/promises';
 import { Parser } from '../utils/xml.js';
+import { AOT_FOLDER_BY_OBJECT_TYPE, aotFolderFor } from '../metadata/aotFolders.js';
 
 export type MembershipStatus =
   /** Referenced by the project we are writing into. */
@@ -56,53 +57,11 @@ export interface Membership {
  * One copy, because the writer and the membership check disagreeing is a bug
  * that looks exactly like a missing registration. ProjectFileManager builds the
  * Include from this; verify_d365fo_project and the inline check look it up with
- * the same function.
+ * the same function. The map itself is metadata/aotFolders.ts, which the create
+ * tool and the on-disk lookup use too.
  */
-const AX_FOLDER_BY_OBJECT_TYPE: Record<string, string> = {
-  class: 'AxClass',
-  'class-extension': 'AxClass',
-  table: 'AxTable',
-  enum: 'AxEnum',
-  form: 'AxForm',
-  query: 'AxQuery',
-  view: 'AxView',
-  'data-entity': 'AxDataEntityView',
-  'table-extension': 'AxTableExtension',
-  'form-extension': 'AxFormExtension',
-  'data-entity-extension': 'AxDataEntityViewExtension',
-  report: 'AxReport',
-  'menu-item-display': 'AxMenuItemDisplay',
-  'menu-item-action': 'AxMenuItemAction',
-  'menu-item-output': 'AxMenuItemOutput',
-  'menu-item-display-extension': 'AxMenuItemDisplayExtension',
-  'menu-item-action-extension': 'AxMenuItemActionExtension',
-  'menu-item-output-extension': 'AxMenuItemOutputExtension',
-  edt: 'AxEdt',
-  'edt-extension': 'AxEdtExtension',
-  'enum-extension': 'AxEnumExtension',
-  menu: 'AxMenu',
-  'menu-extension': 'AxMenuExtension',
-  'security-privilege': 'AxSecurityPrivilege',
-  'security-duty': 'AxSecurityDuty',
-  'security-role': 'AxSecurityRole',
-  'security-duty-extension': 'AxSecurityDutyExtension',
-  'security-role-extension': 'AxSecurityRoleExtension',
-  'business-event': 'AxClass',
-  tile: 'AxTile',
-  kpi: 'AxKPI',
-  map: 'AxMap',
-  service: 'AxService',
-  'service-group': 'AxServiceGroup',
-  macro: 'AxMacroDictionary',
-  'configuration-key': 'AxConfigurationKey',
-  'security-policy': 'AxSecurityPolicy',
-  'aggregate-measurement': 'AxAggregateMeasurement',
-  'license-code': 'AxLicenseCode',
-  'ignore-diagnostic-list': 'AxIgnoreDiagnosticList',
-};
-
 export function axFolderForObjectType(objectType: string): string {
-  return AX_FOLDER_BY_OBJECT_TYPE[objectType] || 'AxClass';
+  return aotFolderFor(objectType) || 'AxClass';
 }
 
 /**
@@ -120,13 +79,13 @@ export function axFolderForObjectType(objectType: string): string {
  * that already know the type has a folder keep using axFolderForObjectType.
  */
 export function hasAxFolder(objectType: string): boolean {
-  return Object.hasOwn(AX_FOLDER_BY_OBJECT_TYPE, objectType);
+  return Object.hasOwn(AOT_FOLDER_BY_OBJECT_TYPE, objectType);
 }
 
 /** AOT folder name (any case) → object type. Used to read objects back out of a project. */
 export function objectTypeForAxFolder(axFolder: string): string | undefined {
   const needle = axFolder.toLowerCase();
-  for (const [type, folder] of Object.entries(AX_FOLDER_BY_OBJECT_TYPE)) {
+  for (const [type, folder] of Object.entries(AOT_FOLDER_BY_OBJECT_TYPE)) {
     // First wins, so 'class' is returned for AxClass rather than 'class-extension'.
     if (folder.toLowerCase() === needle) return type;
   }
@@ -158,6 +117,24 @@ export function normalizeInclude(include: string): string {
  */
 export function includeKey(axFolder: string, objectName: string): string {
   return normalizeInclude(`${axFolder}\\${objectName}`);
+}
+
+/**
+ * The languages a set of includes lists for one label file: every
+ * `AxLabelFile\<labelFileId>_<lang>` descriptor entry, as the `<lang>` part of
+ * the include passed in. Includes in normalizeInclude form give lowercased
+ * languages; raw includes give them as spelled. A language tag has no `_`, so
+ * the descriptors of a label file `Foo_Bar` never count as languages of `Foo`.
+ */
+export function labelLanguagesInIncludes(includes: Iterable<string>, labelFileId: string): string[] {
+  const prefix = normalizeInclude(`AxLabelFile\\${labelFileId}_`);
+  const langs: string[] = [];
+  for (const inc of includes) {
+    if (!normalizeInclude(inc).startsWith(prefix)) continue;
+    const lang = inc.replace(/\.xml$/i, '').slice(prefix.length);
+    if (lang && !/[_\\/]/.test(lang)) langs.push(lang);
+  }
+  return langs;
 }
 
 /**
@@ -243,6 +220,25 @@ export async function resolveMembership(
 }
 
 /**
+ * Which project a write registers an existing object in (`D365FO_PROJECT_MEMBERSHIP`).
+ *
+ * `active` (default): the active project gets a reference too, even when a sibling
+ * already has one. `owner`: an object referenced by exactly ONE project of the model
+ * stays there — for solutions split into many feature projects where every object has
+ * one home and a second reference is noise in every pull request. New objects (no
+ * project references them) and objects referenced by several projects behave as in
+ * `active` mode either way.
+ */
+export function projectMembershipMode(): 'owner' | 'active' {
+  return process.env.D365FO_PROJECT_MEMBERSHIP?.trim().toLowerCase() === 'owner' ? 'owner' : 'active';
+}
+
+/** True when owner mode applies: referenced by exactly one project, and it is not the active one. */
+export function keepsInOwnerProject(m: Membership): boolean {
+  return projectMembershipMode() === 'owner' && m.status === 'other' && m.owners.length === 1;
+}
+
+/**
  * The one line a write response spends on project membership, or '' when there
  * is nothing worth saying. Silence is the common case: the file is registered
  * where it should be and the caller does not need to be told so again.
@@ -261,6 +257,10 @@ export function renderMembership(m: Membership, axFolder: string, objectName: st
     case 'unknown':
       return '';
     case 'other': {
+      if (keepsInOwnerProject(m)) {
+        return `\nℹ️ Left in ${projectDisplayName(m.owners[0])}, the one project that references it ` +
+          `(D365FO_PROJECT_MEMBERSHIP=owner) — the active project was not changed.`;
+      }
       const where = m.owners.map(projectDisplayName).join(', ');
       return `\nℹ️ Referenced by ${where} but NOT by the active project — it compiles, but the active ` +
         `project does not contain what you just changed. Re-send with addToProject=true to add it here too.`;

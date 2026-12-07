@@ -18,6 +18,7 @@
 import type { XppClassInfo, XppMethodInfo, XppTableInfo, XppFieldInfo } from './types.js';
 import { buildClassExtensionRecord, type XppClassExtensionRecord } from './xmlParser.js';
 import { parseExtensionOfAttribute, parseXppClassHeader, type XppVisibility } from './xppDeclaration.js';
+import { integerText } from '../utils/integerText.js';
 
 export const BINARY_ISV_NOTE = 'binary ISV, signatures only';
 
@@ -236,8 +237,15 @@ function vis(v?: string): XppVisibility {
 }
 
 /** `[Hookable(False)]`-style rendering of the attributes an extension author must know about. */
-export function renderAttr(a: DumpAttr): string {
-  const args = (a.Args ?? []).filter(x => x !== undefined && x !== '');
+export function renderAttr(a: DumpAttr, extensionTarget?: { baseObjectName: string; baseKind: string; memberName?: string }): string {
+  let args = (a.Args ?? []).filter(x => x !== undefined && x !== '');
+  // Dumps written before the extractor kept intrinsic arguments hold only the function name
+  // ("tableStr"). The declaration still names the target, so restore it for [ExtensionOf].
+  if (extensionTarget && a.Name.replace(/Attribute$/, '') === 'ExtensionOf') {
+    const t = extensionTarget;
+    const member = t.memberName ? `, ${t.memberName}` : '';
+    args = args.map(x => (x.toLowerCase() === `${t.baseKind}str` ? `${x}(${t.baseObjectName}${member})` : x));
+  }
   const name = a.Name.replace(/Attribute$/, '');
   return args.length ? `[${name}(${args.join(', ')})]` : `[${name}]`;
 }
@@ -260,7 +268,7 @@ export function methodFacts(m: DumpMethod): string[] {
 }
 
 export function toMethodInfo(m: DumpMethod): XppMethodInfo & Record<string, unknown> {
-  const attrs = (m.Attributes ?? []).map(renderAttr);
+  const attrs = (m.Attributes ?? []).map(a => renderAttr(a));
   const mods = [
     vis(m.Visibility),
     m.IsStatic ? 'static' : '',
@@ -318,11 +326,32 @@ export function sourcePathFor(info: BinaryIsvInfo, folder: string, name: string)
   return `binary-isv://${info.moduleName}/${folder}/${name}`;
 }
 
+/**
+ * True for the file path a binary ISV object is indexed under ({@link sourcePathFor}). Such a
+ * path is a marker, not a file: the model ships compiled only, so no XML or X++ source exists.
+ */
+export function isBinaryIsvPath(filePath: unknown): filePath is string {
+  return typeof filePath === 'string' && filePath.startsWith('binary-isv://');
+}
+
+/**
+ * The line a reader prints above an object of a binary ISV model, so that a signatures-only
+ * answer is never mistaken for an object whose source was simply not read.
+ */
+export function binaryIsvNotice(what: string): string {
+  return `> 🔒 **Binary ISV, signatures only** — compiled model, ${what}.\n\n`;
+}
+
+/** Said once under a list in which some entries carry `(…, binary ISV, signatures only)`. */
+export const BINARY_ISV_LIST_FOOTNOTE =
+  `> 🔒 Classes marked "${BINARY_ISV_NOTE}" belong to a compiled model: no X++ source exists ` +
+  'to read. get_object_info gives their method signatures.';
+
 export function toClassInfo(c: DumpClass, model: string, info: BinaryIsvInfo): XppClassInfo & Record<string, unknown> {
   const decl = c.Declaration ?? '';
   const header = parseXppClassHeader(decl);
   const extensionOf = parseExtensionOfAttribute(decl) ?? undefined;
-  const attrs = (c.Attributes ?? []).map(renderAttr);
+  const attrs = (c.Attributes ?? []).map(a => renderAttr(a, extensionOf));
   const summary = summaryFromDeclaration(decl);
   const ext = c.Extends || header?.extends || undefined;
   const base: XppClassInfo = {
@@ -404,13 +433,38 @@ export function toEdtInfo(e: DumpEdt, model: string, info: BinaryIsvInfo): Recor
     label: e.Label,
     baseType: e.BaseType,
     referenceTable: e.ReferenceTable,
-    stringSize: e.StringSize,
+    // Text, as extract-metadata writes it from AxEdt XML. A JS number reaches the TEXT column
+    // edt_metadata.string_size through node:sqlite as a REAL, which SQLite stores as '15.0'.
+    stringSize: integerText(e.StringSize) ?? undefined,
     binaryIsv: info,
   };
 }
 
+const xmlText = (v: string): string =>
+  v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+/**
+ * A rendering of a binary enum as AxEnum XML. The binary model has no XML, but the enum
+ * readers and the index's stored copy (object_source) both carry XML, so a rendering lets a
+ * deployment that serves from the database alone answer too. It holds only what the dump
+ * knows: UseEnumValue is not part of it.
+ */
+export function renderEnumXml(e: DumpEnum): string {
+  const lines = ['<?xml version="1.0" encoding="utf-8"?>', '<AxEnum xmlns:i="http://www.w3.org/2001/XMLSchema-instance">', `	<Name>${xmlText(e.Name)}</Name>`];
+  if (e.Label) lines.push(`	<Label>${xmlText(e.Label)}</Label>`);
+  lines.push(`	<IsExtensible>${e.IsExtensible ? 'Yes' : 'No'}</IsExtensible>`, '	<EnumValues>');
+  for (const v of e.Values ?? []) {
+    lines.push('		<AxEnumValue>', `			<Name>${xmlText(v.Name)}</Name>`);
+    if (v.Label) lines.push(`			<Label>${xmlText(v.Label)}</Label>`);
+    lines.push(`			<Value>${v.Value}</Value>`, '		</AxEnumValue>');
+  }
+  lines.push('	</EnumValues>', '</AxEnum>');
+  return lines.join('\n');
+}
+
 export function toEnumInfo(e: DumpEnum, model: string, info: BinaryIsvInfo): Record<string, unknown> {
   return {
+    raw: renderEnumXml(e),
     name: e.Name,
     model,
     sourcePath: sourcePathFor(info, 'AxEnum', e.Name),

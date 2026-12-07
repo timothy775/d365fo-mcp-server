@@ -14,7 +14,11 @@ import { generateRuntimeMetadata } from '../xml/generateMetadata.js';
 import { compileModelLabels, type CompileLabelsResult } from '../write/compileLabels.js';
 import { pruneStaleCompilerMetadata } from './compilerMetadataPrune.js';
 import { describeMissingODataActions, scanODataActions, type MissingODataActions } from './odataActionGuard.js';
+import { describeSchemaChanges, scanSchemaChanges } from './schemaChangeGuard.js';
+import { describeFormPatternErrors, scanFormPatternErrors, type FormPatternBuildError } from './formPatternGuard.js';
+import { isFormPatternEnforceEnabled } from '../analysis/validateFormPattern.js';
 import { recordBuild } from '../../utils/buildMarker.js';
+import { updateWarningBaseline, describeWarningDelta, warningKey, type WarningDelta } from '../../utils/warningBaseline.js';
 import { monotonicProgress, type ProgressReporter, startProgressHeartbeat } from '../../utils/progressReporter.js';
 import { restartAosRuntime, type RuntimeRestartResult } from './aosRuntime.js';
 import { localAosUrl } from './aosWebConfig.js';
@@ -281,10 +285,35 @@ interface BuildJobState {
   // and dbSync asked for at the start were dropped without a word.
   postBuildRequest?: PostBuildRequest;
   // Why a build asked for as incremental ran as a full one: an incremental compile drops
-  // OData actions (see odataActionGuard.ts). Absent when fullBuild was requested.
+  // OData actions (see odataActionGuard.ts) and does not recompile the users of a changed
+  // table, EDT or enum (see schemaChangeGuard.ts). Absent when fullBuild was requested.
   autoFullBuild?: AutoFullBuildReason;
   // Declared OData actions that ODataExtends.runtime still lacks after this build.
   odataActionsMissing?: MissingODataActions[];
+  // Forms of the package that break their pattern: a pipeline build rejects them (formPatternGuard.ts).
+  formPatternErrors?: FormPatternBuildError[];
+  // xref: true — refresh the cross-reference database after a successful compile. Fixed at the
+  // start, with the server and database read from the configuration then; `result` is set by the
+  // close handler once the -xrefonly pass has run. Absent: the build was started without it.
+  xref?: XrefDatabase & { result?: XrefPassResult };
+  // PID of the -xrefonly pass while it runs (phase 'finalizing'). It can outlast
+  // FINALIZING_GRACE_MS on a large model, so a waiter treats the build as live while it is.
+  xrefPid?: number;
+}
+
+/** Where xppc writes cross-references. Unset fields fall back to xppc's own defaults (local server, DYNAMICSXREFDB). */
+export interface XrefDatabase {
+  server?: string;
+  database?: string;
+}
+
+export interface XrefPassResult {
+  status: 'updated' | 'failed';
+  seconds: number;
+  /** The last lines of xppc's output when the pass failed. */
+  detail?: string;
+  /** xppc's complete output for the pass. */
+  outputFile: string;
 }
 
 interface AutoFullBuildReason {
@@ -292,6 +321,8 @@ interface AutoFullBuildReason {
   recompiled: string[];
   /** Entities whose ODataExtends.runtime entry had already lost actions. */
   missing: MissingODataActions[];
+  /** `<AxType>/<Name>` of the tables, EDTs, enums and their extensions changed since the last build. */
+  schemaChanged?: string[];
 }
 
 const asksFor = (v: unknown): boolean => v === true || v === 'true';
@@ -703,6 +734,19 @@ export function trimSucceededLog(logTail: string, keepTail = 12): string {
  * dropped warning is the thing this function must not do. So anything that
  * MENTIONS an error or a warning is kept too, whatever its shape.
  */
+/**
+ * Drop the excerpt's warning lines that the model's baseline already knows; they are
+ * reported as a count by describeWarningDelta. Without a baseline nothing is dropped.
+ */
+export function dropKnownWarnings(log: string, delta: WarningDelta | undefined): string {
+  if (!delta?.hadBaseline) return log;
+  const fresh = new Set(delta.newWarnings.map(warningKey));
+  return log.split(/\r?\n/).filter(line => {
+    const d = parseXppcDiagnostics(line)[0];
+    return !(d && d.severity === 'warning' && !fresh.has(warningKey(d)));
+  }).join('\n');
+}
+
 function isWorthKeeping(line: string): boolean {
   return DIAG_LINE_TEST.test(line.trim()) || /\b(error|warning)s?\b/i.test(line);
 }
@@ -1023,20 +1067,56 @@ async function pruneModelCompilerMetadata(
  * that fails leaves the build incremental, and the check after it still reports lost actions.
  */
 async function odataActionsNeedFullBuild(ctx: XppcBuildContext, modelName: string): Promise<AutoFullBuildReason | null> {
-  const started = Date.now();
   try {
     const r = await scanODataActions(ctx.compilerMetadataPath, ctx.customPackagesPath, modelName);
     if (r.errors.length > 0) {
       await buildLog('WARN', `OData action check of ${modelName} could not read ${r.errors.length} file(s): ${r.errors.slice(0, 5).join('; ')}`);
     }
     if (r.recompiled.length === 0 && r.missing.length === 0) return null;
-    const reason = { recompiled: r.recompiled, missing: r.missing };
-    await buildLog('INFO', `Incremental build of ${modelName} switched to a full build (${Date.now() - started}ms): ${describeAutoFullBuild(reason)}`);
-    return reason;
+    return { recompiled: r.recompiled, missing: r.missing };
   } catch (err: any) {
     await buildLog('WARN', `OData action check of ${modelName} failed (${err?.message ?? err}) — building incrementally`);
     return null;
   }
+}
+
+/**
+ * The tables, EDTs, enums and their extensions of the target model changed since its last build —
+ * see schemaChangeGuard.ts for why they make the build a full one. [] when none, when the model
+ * was never built, or when the scan fails: like the OData check, it never fails the build.
+ */
+async function schemaChangesNeedingFullBuild(ctx: XppcBuildContext, modelName: string): Promise<string[]> {
+  try {
+    const r = await scanSchemaChanges(ctx.compilerMetadataPath, ctx.customPackagesPath, modelName);
+    if (r.errors.length > 0) {
+      await buildLog('WARN', `Table, EDT and enum change check of ${modelName} could not read ${r.errors.length} file(s): ${r.errors.slice(0, 5).join('; ')}`);
+    }
+    return r.changed;
+  } catch (err: any) {
+    await buildLog('WARN', `Table, EDT and enum change check of ${modelName} failed (${err?.message ?? err}) — building incrementally`);
+    return [];
+  }
+}
+
+/**
+ * Every reason a requested incremental build of the target model has to run as a full one: its
+ * OData actions (odataActionsNeedFullBuild) and its changed tables, EDTs and enums
+ * (schemaChangesNeedingFullBuild). Null when incremental is safe.
+ */
+async function incrementalNeedsFullBuild(ctx: XppcBuildContext, modelName: string): Promise<AutoFullBuildReason | null> {
+  const started = Date.now();
+  const [odata, schemaChanged] = await Promise.all([
+    odataActionsNeedFullBuild(ctx, modelName),
+    schemaChangesNeedingFullBuild(ctx, modelName),
+  ]);
+  if (!odata && schemaChanged.length === 0) return null;
+  const reason: AutoFullBuildReason = {
+    recompiled: odata?.recompiled ?? [],
+    missing: odata?.missing ?? [],
+    ...(schemaChanged.length > 0 ? { schemaChanged } : {}),
+  };
+  await buildLog('INFO', `Incremental build of ${modelName} switched to a full build (${Date.now() - started}ms): ${describeAutoFullBuild(reason)}`);
+  return reason;
 }
 
 /** Declared actions ODataExtends.runtime lacks after a successful build; [] when none or unknown. */
@@ -1051,6 +1131,36 @@ async function odataActionsMissingAfterBuild(ctx: XppcBuildContext, modelName: s
     await buildLog('WARN', `OData action check of ${modelName} after the build failed: ${err?.message ?? err}`);
     return [];
   }
+}
+
+/** Error-severity pattern findings in the package's forms after a successful build; [] when none or unknown. */
+async function formPatternErrorsAfterBuild(ctx: XppcBuildContext, modelName: string): Promise<FormPatternBuildError[]> {
+  const started = Date.now();
+  try {
+    const r = await scanFormPatternErrors(ctx.customPackagesPath, modelName, ctx.toolContext?.symbolIndex);
+    if (r.unreadable.length > 0) {
+      await buildLog('WARN', `Form pattern check of ${modelName} could not read ${r.unreadable.length} item(s): ${r.unreadable.slice(0, 5).join('; ')}`);
+    }
+    await buildLog(r.errors.length > 0 ? 'WARN' : 'INFO',
+      `Form pattern check of ${modelName}: ${r.formsChecked} form(s), ${r.errors.length} error(s) (${Date.now() - started}ms)`);
+    return r.errors;
+  } catch (err: any) {
+    await buildLog('WARN', `Form pattern check of ${modelName} after the build failed: ${err?.message ?? err}`);
+    return [];
+  }
+}
+
+function describeFormPatternSection(errors: FormPatternBuildError[], blocking: boolean): string {
+  return `\n${blocking ? '❌' : '⚠️'} ${errors.length} form pattern error(s). xppc compiled these forms, but a build in ` +
+    'Visual Studio or in a pipeline (MSBuild BuildTask) checks every form against its pattern and rejects them:\n' +
+    `${describeFormPatternErrors(errors)}\n` +
+    'Fix each property or control on the form (object_patterns(domain="form", action="validate") shows the full report ' +
+    'and the fix), then build again.' +
+    (errors.some(e => e.rule === 'FDM001')
+      ? ' FDM001 is a control DataMethod the full build cannot resolve: a display/edit method a table extension class ' +
+        'declares is bound as <ExtensionClass>.<method> (an incremental build does not recompile the form and misses it).'
+      : '') +
+    (blocking ? '' : ' FORM_PATTERN_ENFORCE is off, so this result is not an error.') + '\n';
 }
 
 function describeOdataActionsMissing(missing: MissingODataActions[], fullBuild: boolean): string {
@@ -1070,9 +1180,18 @@ function describeAutoFullBuild(reason: AutoFullBuildReason): string {
   if (reason.missing.length > 0) {
     parts.push(`actions already missing from ODataExtends.runtime: ${describeMissingODataActions(reason.missing)}`);
   }
-  return `ℹ️ Full build instead of incremental — ${parts.join('; ')}. ` +
-    'An incremental xppc build rewrites a recompiled entity\'s ODataExtends.runtime entry without its OData actions, ' +
-    'so they would disappear from OData at the next AOS restart.';
+  const odata = parts.length > 0;
+  const schemaChanged = reason.schemaChanged ?? [];
+  if (schemaChanged.length > 0) parts.push(describeSchemaChanges(schemaChanged));
+  return `ℹ️ Full build instead of incremental — ${parts.join('; ')}.` +
+    (odata
+      ? ' An incremental xppc build rewrites a recompiled entity\'s ODataExtends.runtime entry without its OData actions, ' +
+        'so they would disappear from OData at the next AOS restart.'
+      : '') +
+    (schemaChanged.length > 0
+      ? ' An incremental xppc build does not recompile the code that uses a changed table, EDT or enum, ' +
+        'so it can report 0 errors where a full build fails.'
+      : '');
 }
 
 /**
@@ -1129,13 +1248,164 @@ async function removeStaleFrameworkCompilerMetadata(
 }
 
 /**
+ * The arguments that say WHAT xppc compiles and against which references: shared by the compile
+ * and by the cross-reference pass, so the two can never disagree about the model they describe.
+ */
+function xppcModelArgs(ctx: XppcBuildContext, modelName: string): string[] {
+  const { customPackagesPath, microsoftPackagesPath, compilerMetadataPath, extraReferenceFolders } = ctx;
+  // Deduplicate reference folders
+  const seenRefFolders = new Set<string>();
+  const referenceFolderArgs: string[] = [];
+  for (const folder of [microsoftPackagesPath, customPackagesPath, ...extraReferenceFolders]) {
+    const norm = folder.toLowerCase();
+    if (!seenRefFolders.has(norm)) {
+      seenRefFolders.add(norm);
+      referenceFolderArgs.push(`-referenceFolder=${folder}`);
+    }
+  }
+  return [
+    `-metadata=${customPackagesPath}`,
+    // Not microsoftPackagesPath — see XppcBuildContext.compilerMetadataPath.
+    `-compilermetadata=${compilerMetadataPath}`,
+    `-modelmodule=${modelName}`,
+    ...referenceFolderArgs,
+    `-output=${path.join(customPackagesPath, modelName, 'bin')}`,
+  ];
+}
+
+/**
+ * xppc arguments for the cross-reference pass of `xref: true`.
+ *
+ * A separate `-xrefonly` run rather than `-xref` on the compile, so that a cross-reference
+ * problem (LocalDB not running, a database that was never restored) can never fail a build:
+ * the pass only runs once the compile has succeeded, and its failure is reported as a warning.
+ * Never `-incremental`: the compiler replaces a module's references as a whole, so the pass
+ * re-reads the whole model — which is what refills a database left empty by a platform update.
+ */
+export function xrefOnlyArgs(modelArgs: string[], db: XrefDatabase, logFile: string): string[] {
+  return [
+    ...modelArgs,
+    '-xrefonly',
+    ...(db.server ? [`-xrefSqlServer=${db.server}`] : []),
+    ...(db.database ? [`-xrefDbName=${db.database}`] : []),
+    `-log=${logFile}`,
+  ];
+}
+
+/** Generous: the pass reads the whole model, and a large one takes minutes. */
+const XREF_PASS_TIMEOUT_MS = 30 * 60_000;
+
+/**
+ * The cross-reference database `xref: true` writes to: the one find_references reads
+ * (D365FO_XREF_DB_SERVER / D365FO_XREF_DB_NAME, else the UDE XPP config). Unset values are left
+ * to xppc, whose defaults — the local server, DYNAMICSXREFDB — are a traditional VM's database.
+ */
+async function resolveXrefDatabase(): Promise<XrefDatabase> {
+  const cfg: any = getConfigManager();
+  const read = async (getter: string): Promise<string | undefined> => {
+    try {
+      const value = await cfg[getter]?.();
+      return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const [server, database] = [await read('getXrefDbServer'), await read('getXrefDbName')];
+  return { ...(server ? { server } : {}), ...(database ? { database } : {}) };
+}
+
+/**
+ * Runs `xppc -xrefonly` for the model and waits for it. Never throws: whatever goes wrong is a
+ * 'failed' result, because the compile it follows has already succeeded and that verdict stands.
+ */
+async function runXrefPass(
+  ctx: XppcBuildContext,
+  modelName: string,
+  db: XrefDatabase,
+  buildLogFile: string,
+  /** Told the pass's PID once it is spawned, so the build state can show it is alive. */
+  onSpawn?: (pid: number) => Promise<void>,
+): Promise<XrefPassResult> {
+  const outputFile = buildLogFile.replace('.log', '.xref.log');
+  const errLog = buildLogFile.replace('.log', '.xref.err');
+  const started = Date.now();
+  const seconds = () => Math.round((Date.now() - started) / 1000);
+  let fd: number | undefined;
+  try {
+    assertSafePath(db.server ?? '', 'Cross-reference server');
+    assertSafePath(db.database ?? '', 'Cross-reference database');
+    await unlink(errLog).catch(() => {});
+    const args = xrefOnlyArgs(xppcModelArgs(ctx, modelName), db, errLog);
+    await buildLog('INFO', `xppc.exe cross-reference pass args: ${args.join(' ')}`);
+    await writeFile(outputFile, [INVOCATION_HEADER_START, ctx.xppcExe, ...args.map(a => `  ${a}`), INVOCATION_HEADER_END, '', ''].join('\n'), 'utf-8');
+    fd = openSyncFs(outputFile, 'a');
+    const outFd = fd;
+    let timedOut = false;
+    // Awaited before returning, so this "running" write can never land after the caller's final state.
+    let spawnNoted: Promise<void> = Promise.resolve();
+    const exitCode = await new Promise<number>((resolve) => {
+      const child = spawn(ctx.xppcExe, args, { detached: false, windowsHide: true, stdio: ['ignore', outFd, outFd] });
+      if (child.pid && onSpawn) spawnNoted = onSpawn(child.pid).catch(() => { /* the pass runs regardless */ });
+      const timer = setTimeout(() => { timedOut = true; try { child.kill(); } catch { /* already gone */ } }, XREF_PASS_TIMEOUT_MS);
+      timer.unref?.();
+      child.on('error', () => { clearTimeout(timer); resolve(-1); });
+      child.on('close', (code: number | null) => { clearTimeout(timer); resolve(code ?? -1); });
+    });
+    closeSyncFs(fd);
+    fd = undefined;
+    await spawnNoted;
+
+    const errContent = await readFile(errLog, 'utf-8').catch(() => '');
+    const outContent = await readFile(outputFile, 'utf-8').catch(() => '');
+    const reportedErrors = parseXppcDiagnostics(errContent).some(d => d.severity === 'error') ||
+      (xppcReportedErrorCount(errContent) ?? 0) > 0 || (xppcReportedErrorCount(outContent) ?? 0) > 0;
+    if (exitCode === 0 && !reportedErrors && !timedOut) return { status: 'updated', seconds: seconds(), outputFile };
+
+    const tail = `${outContent}\n${errContent}`.split(/\r?\n/).map(l => l.trimEnd()).filter(l => l.trim()).slice(-15).join('\n');
+    const why = timedOut ? `timed out after ${XREF_PASS_TIMEOUT_MS / 60_000} min` : `exit code ${exitCode}${reportedErrors ? ', errors reported' : ''}`;
+    return { status: 'failed', seconds: seconds(), detail: `${why}\n${tail}`.trim(), outputFile };
+  } catch (e: any) {
+    if (fd !== undefined) { try { closeSyncFs(fd); } catch { /* already closed */ } }
+    return { status: 'failed', seconds: seconds(), detail: e?.message ?? String(e), outputFile };
+  }
+}
+
+/** The build result's section on the `xref: true` pass; '' when there is nothing to say. */
+export function describeXrefPass(
+  xref: BuildJobState['xref'],
+  /** The collecting call asked for xref: true. */
+  asked: boolean,
+  succeeded: boolean,
+  modelName: string,
+): string {
+  if (!xref) {
+    return asked
+      ? '\n\nℹ️ Cross-references NOT refreshed: this result belongs to a build that was started without xref: true. ' +
+        'Build again with xref: true (force: true if no source changed since) to refresh them.'
+      : '';
+  }
+  if (!succeeded) return '\n\nℹ️ Cross-references not refreshed: the build failed, so the xref pass did not run.';
+  const r = xref.result;
+  if (!r) return '';
+  const where = `${xref.database ?? 'DYNAMICSXREFDB (xppc default)'} on ${xref.server ?? 'the local SQL Server (xppc default)'}`;
+  if (r.status === 'updated') {
+    return `\n\n--- Cross-references (xref=true) ---\n✅ ${where} refreshed for ${modelName} (xppc -xrefonly, ${r.seconds}s). ` +
+      'find_references now reflects this build.';
+  }
+  return `\n\n--- Cross-references (xref=true) ---\n⚠️ Cross-reference refresh FAILED for ${modelName} (${r.seconds}s); the build itself succeeded. ` +
+    `Target: ${where}. find_references may still answer from older data.\n` +
+    'If the target is wrong, set D365FO_XREF_DB_SERVER / D365FO_XREF_DB_NAME.\n' +
+    `${r.detail ?? ''}\nFull output: ${r.outputFile}`;
+}
+
+/**
  * Spawns xppc.exe for state.modelName, writes the updated state (with real
  * PID) to disk, and wires up close/error handlers. The close handler
  * automatically advances the queue when a dependency finishes successfully.
  * Returns the PID of the spawned process.
  */
 async function spawnXppcForState(ctx: XppcBuildContext, state: BuildJobState): Promise<number> {
-  const { xppcExe, customPackagesPath, microsoftPackagesPath, compilerMetadataPath, extraReferenceFolders } = ctx;
+  const { xppcExe, customPackagesPath, microsoftPackagesPath, compilerMetadataPath } = ctx;
   const { modelName, fullBuild, targetModel } = state;
 
   // fullBuild only applies to the TARGET model — dependencies always run
@@ -1155,7 +1425,7 @@ async function spawnXppcForState(ctx: XppcBuildContext, state: BuildJobState): P
   // Before the prune below, which deletes the metadata this compares against. Recorded on the
   // state itself — the caller's initState too — so everything that reads it reports a full build.
   if (!useFullBuild && modelName === targetModel) {
-    const reason = await odataActionsNeedFullBuild(ctx, modelName);
+    const reason = await incrementalNeedsFullBuild(ctx, modelName);
     if (reason) {
       useFullBuild = true;
       state.fullBuild = true;
@@ -1173,29 +1443,12 @@ async function spawnXppcForState(ctx: XppcBuildContext, state: BuildJobState): P
     await pruneModelCompilerMetadata(ctx, modelName);
   }
 
-  const outputPath = path.join(customPackagesPath, modelName, 'bin');
   const xppcErrLog = state.logFile.replace('.log', '.xppc.err');
 
   await unlink(xppcErrLog).catch(() => {});
 
-  // Deduplicate reference folders
-  const seenRefFolders = new Set<string>();
-  const referenceFolderArgs: string[] = [];
-  for (const folder of [microsoftPackagesPath, customPackagesPath, ...extraReferenceFolders]) {
-    const norm = folder.toLowerCase();
-    if (!seenRefFolders.has(norm)) {
-      seenRefFolders.add(norm);
-      referenceFolderArgs.push(`-referenceFolder=${folder}`);
-    }
-  }
-
   const xppcArgs = [
-    `-metadata=${customPackagesPath}`,
-    // Not microsoftPackagesPath — see XppcBuildContext.compilerMetadataPath.
-    `-compilermetadata=${compilerMetadataPath}`,
-    `-modelmodule=${modelName}`,
-    ...referenceFolderArgs,
-    `-output=${outputPath}`,
+    ...xppcModelArgs(ctx, modelName),
     // Full build = omit -incremental (xppc recompiles all elements).
     // Only applied to the target model — deps always run incremental.
     ...(useFullBuild ? [] : ['-incremental']),
@@ -1356,12 +1609,39 @@ async function spawnXppcForState(ctx: XppcBuildContext, state: BuildJobState): P
         await appendFile(state.logFile, `\n⚠️ OData actions missing from ODataExtends.runtime: ${describeMissingODataActions(odataActionsMissing)}\n`, 'utf-8').catch(() => {});
       }
 
+      // The pattern check a pipeline build makes of every form of the package.
+      const formPatternErrors = modelName === liveState.targetModel ? await formPatternErrorsAfterBuild(ctx, modelName) : [];
+      if (!(await ownsBuild(liveState, customPackagesPath))) return;
+      if (formPatternErrors.length > 0) {
+        await appendFile(state.logFile, `\n⚠️ Form pattern errors (a pipeline build rejects these forms):\n${describeFormPatternErrors(formPatternErrors)}\n`, 'utf-8').catch(() => {});
+      }
+
+      // xref: true. Before the final state, so a waiter collects the build and its cross-references
+      // together, and before an AOS restart, which does not depend on it.
+      let xref = liveState.xref;
+      if (xref && modelName === liveState.targetModel) {
+        const result = await runXrefPass(ctx, modelName, xref, state.logFile, async (xrefPid) => {
+          if (await ownsBuild(liveState, customPackagesPath)) {
+            await writeBuildState({ ...liveState, phase: 'finalizing', xrefPid }, customPackagesPath);
+          }
+        });
+        if (!(await ownsBuild(liveState, customPackagesPath))) return;
+        xref = { ...xref, result };
+        await buildLog(result.status === 'updated' ? 'INFO' : 'WARN',
+          `xppc.exe cross-reference pass ${result.status === 'updated' ? 'SUCCEEDED' : 'FAILED'} — model: ${modelName} | ${result.seconds}s | output: ${result.outputFile}`);
+        await appendFile(state.logFile, result.status === 'updated'
+          ? `\n✅ Cross-references refreshed for ${modelName} (${result.seconds}s)\n`
+          : `\n⚠️ Cross-reference refresh failed (build still succeeded) — see ${result.outputFile}\n`, 'utf-8').catch(() => {});
+      }
+
       const final: BuildJobState = {
         ...liveState,
+        ...(xref ? { xref } : {}),
         status: 'succeeded',
         exitCode,
         endTime: new Date().toISOString(),
         ...(odataActionsMissing.length > 0 ? { odataActionsMissing } : {}),
+        ...(formPatternErrors.length > 0 ? { formPatternErrors } : {}),
       };
       if (final.restartWorkflow) {
         // The build verdict stays the one every build gets; a log that still
@@ -1488,13 +1768,29 @@ async function renderFinishedBuildResult(
     ? `\n\n--- AOS restart ---\n${runtimeFacts}${runtimeWarning ? '⚠️ ' : ''}${workflow.result?.message ?? 'AOS restart was not attempted because the build failed.'}`
     : '';
   const logTail       = await readLogTail(finalState.logFile);
-  const hasWarnings   = succeeded && logTail.split(/\r?\n/).some(l => /Warning:\s/.test(l) && DIAG_LINE_TEST.test(l.trim()));
+  // Green build with a data dir: compare the WHOLE log's warnings with the model's baseline,
+  // so the reply lists only what is new (the 60-line tail alone would miss warnings).
+  const warningDelta: WarningDelta | undefined = succeeded && dataDir
+    ? updateWarningBaseline(dataDir, targetModel,
+      parseXppcDiagnostics(await readWholeLog(finalState.logFile)), !!finalState.fullBuild)
+    : undefined;
+  const tailHasWarnings = logTail.split(/\r?\n/).some(l => /Warning:\s/.test(l) && DIAG_LINE_TEST.test(l.trim()));
+  const hasWarnings   = succeeded && (warningDelta?.hadBaseline ? warningDelta.newWarnings.length > 0 : tailHasWarnings);
   const odataMissing  = succeeded ? finalState.odataActionsMissing ?? [] : [];
+  const patternErrors = succeeded ? finalState.formPatternErrors ?? [] : [];
+  // A pipeline build fails on these, so the local build does too, unless the gate is off.
+  const patternsBlock = patternErrors.length > 0 && isFormPatternEnforceEnabled();
+  const xrefFailed    = succeeded && finalState.xref?.result?.status === 'failed';
   const statusIcon    = !succeeded ? '❌ Build FAILED' : runtimeWarning ? '⚠️ Build succeeded; AOS requires attention' :
-    odataMissing.length > 0 ? '⚠️ Build succeeded; OData actions missing' : hasWarnings ? '⚠️ Build succeeded with warnings' : '✅ Build succeeded';
+    patternsBlock ? '❌ Compiled; form pattern errors a pipeline build rejects' :
+    odataMissing.length > 0 ? '⚠️ Build succeeded; OData actions missing' :
+    patternErrors.length > 0 ? '⚠️ Build succeeded; form pattern errors' :
+    xrefFailed ? '⚠️ Build succeeded; cross-references not refreshed' :
+    hasWarnings ? '⚠️ Build succeeded with warnings' : '✅ Build succeeded';
   const buildMode     = finalState.autoFullBuild ? 'full build, switched from incremental' : finalState.fullBuild ? 'full build' : 'incremental';
   const odataSection  = (finalState.autoFullBuild ? `\n${describeAutoFullBuild(finalState.autoFullBuild)}\n` : '') +
-    (odataMissing.length > 0 ? `\n${describeOdataActionsMissing(odataMissing, !!finalState.fullBuild)}\n` : '');
+    (odataMissing.length > 0 ? `\n${describeOdataActionsMissing(odataMissing, !!finalState.fullBuild)}\n` : '') +
+    (patternErrors.length > 0 ? describeFormPatternSection(patternErrors, patternsBlock) : '');
   const duration      = finalState.endTime
     ? Math.round((new Date(finalState.endTime).getTime() - new Date(finalState.startTime).getTime()) / 1000)
     : '?';
@@ -1505,7 +1801,7 @@ async function renderFinishedBuildResult(
   // Parse FIRST: how much raw log is worth carrying depends on whether the
   // diagnostics already explain the failure — see renderFailureLog.
   const logContent    = succeeded
-    ? trimSucceededLog(logTail)
+    ? dropKnownWarnings(trimSucceededLog(logTail), warningDelta)
     : await renderFailureLog(finalState.logFile, parsed.some(d => d.severity === 'error'));
 
   // The note run_bp_check and verify_d365fo_project read, so a green verdict from a
@@ -1543,14 +1839,32 @@ async function renderFinishedBuildResult(
       deploy: deploying,
     });
   }
-  const sync = workflow ? workflow.sync ?? { section: '', failed: false } : succeeded && !deploying
+  const sync: { section: string; failed: boolean; synced?: SyncedScope } = workflow
+    ? workflow.sync ?? { section: '', failed: false } : succeeded && !deploying
     ? await withHeartbeat(onProgress, `🗄️ ${targetModel} built; synchronizing the database`,
       () => runPostBuildDbSync(postParams, targetModel, context))
     : { section: '', failed: false };
+  // `dbSync: true` from the start wins the merge over this call's table list (mergeDbSync), and
+  // syncs the project's tables. A table this call named outside the project is synced now. This
+  // call's own `true` means the start's scope, as in mergeDbSync, so only a list is checked.
+  const askedTables = Array.isArray(params?.dbSync) ? syncScope(params.dbSync) : undefined;
+  if (askedTables && !workflow && succeeded && !deploying && !sync.failed) {
+    const left = remainingSync(askedTables, syncScope(postParams.dbSync), sync.synced);
+    if (left !== undefined) {
+      const extra = await withHeartbeat(onProgress, `🗄️ ${targetModel} built; synchronizing the database`,
+        () => runPostBuildDbSync({ ...postParams, dbSync: left }, targetModel, context));
+      sync.section += extra.section;
+      sync.failed = extra.failed;
+      sync.synced = extra.failed ? sync.synced : addSynced(sync.synced, extra.synced);
+    }
+  }
+  const ranRecord = finalState.jobId ? postBuildRanByJob.get(finalState.jobId) : undefined;
+  if (ranRecord) ranRecord.dbSynced = sync.synced;
   const deployment = deploying && succeeded
     ? await runPostBuildDeploy(postParams, targetModel, `${finalState.logFile}.deploy.log`, onProgress)
     : { section: '', failed: false };
   const syncSection = sync.section + deployment.section;
+  const xrefSection = describeXrefPass(finalState.xref, asksFor(params?.xref), succeeded, targetModel);
 
   return {
     content: [{
@@ -1560,11 +1874,12 @@ async function renderFinishedBuildResult(
         incrementalScopeCaveat(succeeded, !!finalState.fullBuild) + '\n' +
         (unexplained ? `${unexplained}\n\n` : '') +
         (structured ? `${structured}\n\n` : '') +
-        `${logContent || '(no output)'}` + bpSection + syncSection + runtimeSection,
+        (warningDelta ? describeWarningDelta(warningDelta) : '') +
+        `${logContent || '(no output)'}` + xrefSection + bpSection + syncSection + runtimeSection,
     }],
     // A failed sync is an error even though the compile passed: the caller asked
     // for "build and sync", and half of that did not happen.
-    ...((!succeeded || sync.failed || deployment.failed || runtimeWarning) ? { isError: true } : {}),
+    ...((!succeeded || sync.failed || deployment.failed || runtimeWarning || patternsBlock) ? { isError: true } : {}),
   };
 }
 
@@ -1599,7 +1914,10 @@ async function runPostBuildDeploy(
     if (!check.ok) return { section: `\n\n--- Deployment (deploy) — FAILED, the build did not ---\n❌ ${check.message.replace(/ Nothing was built\./, ' Nothing was deployed.')}`, failed: true };
     const paths = await deploy.udePackagePaths();
     if (!paths) return { section: '\n\n--- Deployment (deploy) — FAILED, the build did not ---\n❌ The XPP config names no packages folders. Nothing was deployed.', failed: true };
-    const fullSync = params?.dbSync === true || params?.dbSync === 'true' || Array.isArray(params?.dbSync);
+    // No dbSync given: the deployment picks its scope from what changed (udeSyncScope.ts).
+    const given = params?.dbSync;
+    const fullSync = given === undefined || given === null ? undefined
+      : given === true || given === 'true' || Array.isArray(given);
     const result = await deploy.deployModelToUde({
       modelName: targetModel, ...paths, dataverse: check.dataverse, fullSync, logFile, onProgress,
     });
@@ -1662,8 +1980,8 @@ export function summarizeBpOutput(
   const labelArtifactNote = labelArtifacts > 0
     ? `${labelArtifacts} BPErrorUnknownLabel/BPUnusedStrFmtArgument finding(s) name labels that exist in the model's label files: likely false positives, do not create those labels again.`
     : undefined;
-  // xppbp's own tally is the total; the parser recognises only BP-moniker lines
-  // (not CodeAnalysis ones, for instance), so its count can be lower.
+  // xppbp's own tally is the total; the parser recognises only lines that name
+  // their rule (detail lines and per-rule tallies), so its count can be lower.
   const total = (label: string) => [...text.matchAll(new RegExp(`^\\s*${label}\\s*:\\s*(\\d+)\\s*$`, 'gim'))].at(-1)?.[1];
   const totals = [['Errors', total('Errors')], ['Warnings', total('Warnings')]]
     .filter(([, n]) => n !== undefined).map(([label, n]) => `${label} ${n}`).join(', ');
@@ -1674,7 +1992,7 @@ export function summarizeBpOutput(
     ...(labelCaveat ? [labelCaveat] : []),
     ...(reproducedNote ? [reproducedNote] : []),
     ...(labelArtifactNote ? [labelArtifactNote] : []),
-    `Counted below: ${findings.length} finding(s) the parser recognises (BP rule lines), across ${rules.length} rule(s). ` +
+    `Counted below: ${findings.length} finding(s) the parser recognises (lines naming a rule), across ${rules.length} rule(s). ` +
       `The full output (${text.split('\n').length} lines) is too large for a build result` +
       (savedTo ? ` and is saved to: ${savedTo}` : '') +
       '. For the complete list, call run_bp_check with this modelName.',
@@ -1710,7 +2028,7 @@ async function runPostBuildBpCheck(
   try {
     const bp = await import('./runBpCheck.js');
     const result: any = await bp.runBpCheckTool(
-      { modelName: targetModel, projectPath: params?.projectPath, packagePath: params?.packagePath },
+      { modelName: targetModel, projectPath: params?.projectPath, packagePath: params?.packagePath, showKnown: params?.showKnown },
       context,
     );
     const text = (result?.content ?? [])
@@ -1742,13 +2060,14 @@ async function runPostBuildBpCheck(
  *
  * `dbSync: true` lets dbSyncTool derive the partial-sync list from the project
  * (its ordinary behaviour when no `tables` are named); `dbSync: ["CustTable"]`
- * syncs exactly those.
+ * syncs exactly those. `synced` is what a successful sync covered, as dbSyncTool
+ * reports it: `true` asks for the project's tables, which is not every table.
  */
 async function runPostBuildDbSync(
   params: any,
   targetModel: string,
   context: any,
-): Promise<{ section: string; failed: boolean }> {
+): Promise<{ section: string; failed: boolean; synced?: SyncedScope }> {
   const requested = params?.dbSync;
   const tables = Array.isArray(requested)
     ? requested.filter((t: unknown) => typeof t === 'string' && t.trim().length > 0)
@@ -1789,7 +2108,8 @@ async function runPostBuildDbSync(
     const heading = failed
       ? '--- Database sync (dbSync) — FAILED, the build did not ---'
       : '--- Database sync (dbSync) ---';
-    return { section: `\n\n${heading}\n${text}`, failed };
+    const synced = failed ? undefined : syncedScope(result?.syncedScope);
+    return { section: `\n\n${heading}\n${text}`, failed, ...(synced ? { synced } : {}) };
   } catch (e: any) {
     return { section: `\n\n⚠️ dbSync requested but could not run: ${e?.message ?? e}`, failed: true };
   }
@@ -1898,9 +2218,13 @@ async function waitForBuildCompletion(
       const finalizing = state.phase === 'finalizing';
       // A restart workflow finalizes for as long as its server lives (sync,
       // restart, readiness), so only the owner's death makes it an orphan.
+      // So does the xref pass, for as long as its xppc runs: a large model takes longer
+      // than FINALIZING_GRACE_MS, and the build is not orphaned while it does.
       const settled = state.restartWorkflow
         ? buildIsLive(state)
-        : !finalizing && (!state.pid || isProcessAlive(state.pid));
+        : finalizing
+        ? !!state.xrefPid && isProcessAlive(state.xrefPid) && buildIsLive(state)
+        : !state.pid || isProcessAlive(state.pid);
       if (settled) {
         pidDeadSince = null;
       } else {
@@ -1995,11 +2319,31 @@ function syncScope(value: unknown): SyncScope {
   return undefined;
 }
 
-/** The part of `asked` that `ran` did not cover. */
-function remainingSync(asked: SyncScope, ran: SyncScope): SyncScope {
-  if (asked === undefined || ran === true) return undefined;
-  if (ran === undefined || asked === true) return asked;
-  const done = new Set(ran.map(t => t.toLowerCase()));
+/** What a sync covered, as dbSyncTool reports it: everything, or the objects it synced. */
+type SyncedScope = 'full' | string[];
+
+function syncedScope(value: unknown): SyncedScope | undefined {
+  if (value === 'full') return 'full';
+  if (Array.isArray(value)) return value.filter((t): t is string => typeof t === 'string');
+  return undefined;
+}
+
+function addSynced(a: SyncedScope | undefined, b: SyncedScope | undefined): SyncedScope | undefined {
+  if (a === 'full' || b === 'full') return 'full';
+  if (!a || !b) return a ?? b;
+  return [...new Set([...a, ...b])];
+}
+
+/**
+ * The part of `asked` that a run asked for `ran` did not cover. `synced` is what that run
+ * actually synced, when known. `true` is the project's tables, not every table: it covers a
+ * repeat of `true`, but a table list only through what it synced — without that record the
+ * list is not covered, since syncing a table again is harmless and leaving it unsynced is not.
+ */
+function remainingSync(asked: SyncScope, ran: SyncScope, synced?: SyncedScope): SyncScope {
+  if (asked === undefined || synced === 'full') return undefined;
+  if (asked === true) return ran === true ? undefined : asked;
+  const done = new Set((synced ?? (Array.isArray(ran) ? ran : [])).map(t => t.toLowerCase()));
   const left = asked.filter(t => !done.has(t.toLowerCase()));
   return left.length > 0 ? left : undefined;
 }
@@ -2012,6 +2356,8 @@ interface PostBuildRan {
   bpCheck: boolean;
   /** The sync scope — in the environment when `deploy`, else the local SyncEngine run. */
   dbSync: SyncScope;
+  /** What the local syncs of this build covered, once they finished (see remainingSync). */
+  dbSynced?: SyncedScope;
   deploy: boolean;
   /**
    * Steps that calls which attached to this build started after it (runRemainingPostBuild), by
@@ -2073,7 +2419,7 @@ async function runRemainingPostBuild(
     }
   } else {
     // A sync that ran in the environment, as part of a deployment, is not a local one.
-    const left = remainingSync(asked, ran.deploy ? undefined : ran.dbSync);
+    const left = ran.deploy ? remainingSync(asked, undefined) : remainingSync(asked, ran.dbSync, ran.dbSynced);
     if (left !== undefined) {
       await step('dbSync', [`dbSync:${JSON.stringify(left)}`], () =>
         withHeartbeat(onProgress, `🗄️ ${targetModel} built; synchronizing the database`,
@@ -2216,7 +2562,8 @@ async function buildAgainAfterRunningBuild(
 function describeBuildProgress(state: BuildJobState, startedAt: number): string {
   const elapsed = Math.round((Date.now() - startedAt) / 1000);
   const what = state.phase === 'finalizing'
-    ? restartStageLabel(state) ?? 'finalizing (runtime metadata)'
+    ? (state.xrefPid ? 'compiled; refreshing cross-references (xppc -xrefonly)' : undefined) ??
+      restartStageLabel(state) ?? 'finalizing (runtime metadata)'
     : state.fullBuild ? 'full build' : 'incremental';
   return `🔨 Building ${state.modelName} — ${what}, ${elapsed}s elapsed`;
 }
@@ -2736,6 +3083,7 @@ const buildProjectInternal = async (params: any, context: any, onProgress: Progr
       logFile: jobLogFile,
       status: 'running',
       fullBuild,
+      ...(asksFor(params.xref) ? { xref: await resolveXrefDatabase() } : {}),
     };
 
     if (initState.restartWorkflow) {

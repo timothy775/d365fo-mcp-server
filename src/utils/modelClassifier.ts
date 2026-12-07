@@ -3,7 +3,8 @@
  * Determines whether a D365 F&O model is custom or standard
  * 
  * Logic:
- * - Custom models are defined in CUSTOM_MODELS environment variable
+ * - Custom models are defined in CUSTOM_MODELS environment variable, which
+ *   follows its config file while the server runs (see getCustomModels)
  * - Supports wildcards: Custom*, *Test, *Extension*
  * - Models with EXTENSION_PREFIX are considered custom
  * - Auto-detected models from workspace are automatically registered as custom
@@ -13,6 +14,7 @@
 import { getInferredModelPrefix, toExtensionInfixCase } from './modelPrefixInference.js';
 import { normalizeModelToken } from './modelToken.js';
 import { readClassExtensionName } from './extensionNameFormat.js';
+import { reloadCustomModels } from './loadEnv.js';
 
 // Runtime registry for auto-detected custom models
 const autoDetectedCustomModels = new Set<string>();
@@ -24,6 +26,11 @@ const autoDetectedCustomModels = new Set<string>();
 export function registerCustomModel(modelName: string): void {
   autoDetectedCustomModels.add(modelName);
   console.error(`[ModelClassifier] Registered "${modelName}" as custom model (auto-detected)`);
+}
+
+/** The models registered as custom at run time (workspace and custom packages root). */
+export function getAutoDetectedCustomModels(): string[] {
+  return [...autoDetectedCustomModels];
 }
 
 /**
@@ -41,9 +48,27 @@ function isAutoDetectedCustomModel(modelName: string): boolean {
 }
 
 /**
- * Get list of custom models from environment
+ * How often the configured list is checked against its files, at most. The
+ * classifier runs inside loops over whole models, so the check itself (two
+ * stats) is rationed. A hand edit of a config file takes far longer than this.
+ */
+const CUSTOM_MODELS_RECHECK_MS = 1000;
+let customModelsCheckedAt = 0;
+
+/**
+ * Get list of custom models from environment.
+ *
+ * The list follows the .env / JSON config file it came from while the server
+ * runs (reloadCustomModels), so a model added there is custom on the next tool
+ * call and a model removed there stops being custom. Models registered through
+ * registerCustomModel() are a separate source and are not affected.
  */
 export function getCustomModels(): string[] {
+  const now = Date.now();
+  if (now - customModelsCheckedAt >= CUSTOM_MODELS_RECHECK_MS || now < customModelsCheckedAt) {
+    customModelsCheckedAt = now;
+    reloadCustomModels();
+  }
   return process.env.CUSTOM_MODELS?.split(',').map(m => m.trim()).filter(Boolean) || [];
 }
 
@@ -318,11 +343,9 @@ export function deriveExtensionInfix(resolvedPrefix: string, modelName?: string)
  * Name in generated metadata (`{token}{ObjectName}`).
  *
  * Factored out of `applyObjectPrefix`'s "regular objects" branch (same
- * underscore-style-vs-PascalCase derivation) so other callers that need to
- * recognise/strip this token from ALREADY-GENERATED names — notably the eval
- * golden oracle's prefix-agnostic comparison (src/eval/oracle/normalize.ts,
- * see docs/AGENT_EVAL_LOOP.md §6.2) — don't have to duplicate the branching
- * logic. Returns '' when no prefix is configured.
+ * underscore-style-vs-PascalCase derivation) so callers that need to recognise or
+ * strip this token from already-generated names don't have to duplicate the
+ * branching logic. Returns '' when no prefix is configured.
  */
 export function resolveRegularObjectPrefixToken(modelName?: string): string {
   const raw = resolveRawPrefix(modelName ?? '');

@@ -18,10 +18,12 @@ import * as fs from 'fs/promises';
 import path from 'path';
 import { withFileLock, writeFileAtomic } from '../../utils/atomicFileWrite.js';
 import { normalizeD365Xml } from '../../utils/d365XmlNormalizer.js';
-import { insertFormExtensionControl } from '../../utils/formExtensionControlXml.js';
+import { insertFormExtensionControl, type FormExtensionChildSpec } from '../../utils/formExtensionControlXml.js';
 import { removeFormControl } from '../../utils/formControlRemoval.js';
+import { renameFormExtensionControl } from '../../utils/formExtensionControlRename.js';
+import { removeFieldFromFieldGroup } from '../../utils/tableFieldGroupFieldXml.js';
 import { findBaseObjectXml } from '../../utils/baseObjectXml.js';
-import { findAotFilesInAllPackages } from '../../utils/objectFileLookup.js';
+import { readMenuExtensions } from '../../utils/menuFiles.js';
 import { checkNewControlPosition, findFormControl, formDefinesControl, placeFormControl, type PlaceFormControlSpec } from '../../utils/formControlPlacement.js';
 import { addSecurityEntryPoint, removeSecurityEntryPoint } from '../xml/securityPrivilegeXml.js';
 import {
@@ -36,21 +38,45 @@ import { describeSubscriberAccessLevel, subscriberAccessLevelValue } from '../..
 import { upsertAxFormDesignProperty } from '../../utils/axFormDesignProperties.js';
 import { bpAccessPropertyOf, isBpAccessObjectType, setBpAccessProperty } from '../xml/bpAccessPropertyModify.js';
 import { setRelationOnDelete } from '../xml/tableBpDefaults.js';
+import { isEdtReferenceFieldProperty, setEdtTableReference } from '../xml/edtTableReferenceEdit.js';
+import { upsertMenuProperty } from '../xml/menuPropertyUpsert.js';
 import { upsertFormControlProperty } from '../../utils/formControlPropertyXml.js';
+import {
+  FORM_DATA_SOURCE_AFTER_INSERT_IF_EMPTY as AFTER_INSERT_IF_EMPTY, upsertFormDataSourceProperty,
+} from '../../utils/formDataSourcePropertyXml.js';
+import { addFormControlMethod, renderSourceMethod } from '../../utils/formControlMethodXml.js';
 import { resolveControlPropertyTarget } from '../../utils/formExtensionControlModifications.js';
 import { buildAxDataEntityViewFieldXml } from '../xml/dataEntityViewExtensionXml.js';
 import {
-  upsertDataEntityProperty, addDataEntityDataSource, addDataEntityMappedField,
+  upsertDataEntityProperty, addDataEntityDataSource, addDataEntityMappedField, removeDataEntityField,
   type EntityDataSourceSpec, type EntityMappedFieldSpec,
 } from '../xml/dataEntityViewEdit.js';
+import { addDataEntityRelation, removeDataEntityRelation, type EntityRelationSpec } from '../xml/dataEntityRelationEdit.js';
 import { escapeXml } from '../../utils/xmlEscape.js';
 import { methodSourceSpans, occurrencesInSpans } from '../../utils/methodSourceSpans.js';
 import { upsertTableFieldProperty } from '../xml/tableFieldPropertyEdit.js';
+import { clearRemovedIndexRoles } from '../xml/removedIndexRoles.js';
+import { cleanRemovedFieldReferences, renderRemovedFieldCleanup } from '../xml/tableFieldRemoval.js';
 import type { RestructureResult } from '../xml/formRestructure.js';
 import { convertEntityFieldToComputed, type ComputedFieldType } from '../xml/entityComputedField.js';
+import { addEntityUnmappedField, type EntityUnmappedFieldSpec } from '../xml/entityUnmappedField.js';
+import type { AxFieldBaseType } from '../../utils/axFieldTypes.js';
 import {
-  addModuleReference, removeModuleReference, parseModuleReferences, invalidateModelVisibility,
+  addModuleReference, removeModuleReference, parseModuleReferences, parseInternalsVisibleTo, invalidateModelVisibility,
+  isValidModuleReferenceName,
+  type DescriptorListTag,
 } from '../../metadata/modelDescriptor.js';
+import { clearSharedPackageMaps } from '../../utils/packageResolver.js';
+
+/**
+ * Drop what was memoised from a model descriptor that has just been rewritten:
+ * the model's visibility set, and the shared model-to-package map, which is
+ * built from the descriptors and would otherwise keep what they said before.
+ */
+function invalidateDescriptorCaches(descriptorPath: string): void {
+  invalidateModelVisibility(path.basename(descriptorPath, '.xml'));
+  clearSharedPackageMaps();
+}
 
 /**
  * Serializes a direct-XML editor on the file it edits.
@@ -208,6 +234,39 @@ export const directXmlSetBpAccessProperty = serializedOnFile(async (
 });
 
 /**
+ * modify-property ReferenceField on an EDT: the related field of the EDT's table
+ * reference, a child of <TableReferences> that no scalar property setter can
+ * write. See tools/xml/edtTableReferenceEdit.ts. Null when the request is not
+ * this one, so the dispatcher carries on; a failure result means nothing was
+ * written.
+ */
+export const directXmlSetEdtTableReference = serializedOnFile(async (
+  filePath: string,
+  objectType: string,
+  objectName: string,
+  propertyPath: string,
+  propertyValue: unknown,
+): Promise<{ success: boolean; message: string } | null> => {
+  if (objectType !== 'edt' || !isEdtReferenceFieldProperty(propertyPath)) return null;
+  const before = (await fs.readFile(filePath, 'utf-8')).replace(/^﻿/, '');
+  const outcome = setEdtTableReference(before, propertyValue);
+  if (!outcome) return null;
+  if (!outcome.ok) {
+    return { success: false, message: `❌ Could not set ReferenceField on ${objectName}: ${outcome.error} Nothing was written.` };
+  }
+  if (outcome.changed) await writeFileAtomic(filePath, normalizeD365Xml(outcome.xml));
+  return {
+    success: true,
+    message: outcome.changed
+      ? `✅ Table reference of ${objectName} set to ${outcome.table}.${outcome.relatedField} via direct XML ` +
+        `(<TableReferences>${outcome.wroteReferenceTable ? ' and <ReferenceTable>' : ''}). ` +
+        (outcome.syncedLegacyRelation ? `The EDT's legacy relation (<Relations><AxEdtRelation>) was updated to the same table and field. ` : '') +
+        `File: ${filePath}`
+      : `ℹ️ ${objectName} already references ${outcome.table}.${outcome.relatedField}, nothing written. File: ${filePath}`,
+  };
+});
+
+/**
  * Direct XML fallback for modify-property, used when the bridge rejects
  * modify-property for an object type (e.g. AxForm) even though the property
  * is a plain text element (e.g. <Caption>) editable by string replacement.
@@ -298,6 +357,22 @@ export const directXmlModifyProperty = serializedOnFile(async (
         message:
           `✅ Entity property '${tagName}'='${propertyValue}' set via direct XML (${edited.message}, ` +
           `in canonical AxDataEntityView element order). File: ${filePath}`,
+      };
+    }
+
+    // Menu items and menus: the bridge has a case for a handful of menu item properties
+    // and none for a menu, and the generic match below needs the element to be in the
+    // file already. A top-level property is replaced, or inserted where the serialiser
+    // puts it (tools/xml/menuPropertyUpsert.ts).
+    const menuEdit = upsertMenuProperty(content, propertyPath, String(propertyValue));
+    if (menuEdit) {
+      if (!menuEdit.ok) return { success: false, message: `❌ ${menuEdit.error} Nothing was written.` };
+      if (menuEdit.changed) await writeFileAtomic(filePath, withBomOf(rawContent, normalizeD365Xml(menuEdit.xml)));
+      return {
+        success: true,
+        message:
+          `${menuEdit.changed ? '✅' : 'ℹ️'} ${menuEdit.root} property ${menuEdit.written} via direct XML ` +
+          `(${menuEdit.detail}). File: ${filePath}`,
       };
     }
 
@@ -456,36 +531,13 @@ function renamedElementNote(menuItemName: string, elementName: string): string {
       `base menu and extensions included), so this element is named '${fromXmlText(elementName)}'; it still opens '${menuItemName.trim()}'.`;
 }
 
-/**
- * The XML of the OTHER extensions of `baseMenu`. From the index, or — when it has
- * none (a write-only companion) — from the package folders.
- */
-async function otherExtensionXmls(baseMenu: string, self: string, symbolIndex: any): Promise<string[]> {
-  const prefix = `${baseMenu.toLowerCase()}.`;
-  let names: string[] = [];
-  try {
-    const rows = symbolIndex.getReadDb()
-      .prepare(`SELECT DISTINCT name FROM symbols WHERE type = 'menu-extension' AND name LIKE ?`)
-      .all(`${baseMenu}.%`) as { name: string }[];
-    // LIKE reads `_` as a wildcard, so the prefix is confirmed here.
-    names = rows.map(r => r.name).filter(n => n.toLowerCase().startsWith(prefix) && n.toLowerCase() !== self.toLowerCase());
-  } catch { /* no index */ }
-  let xmls: Array<string | null>;
-  if (names.length > 0) {
-    xmls = await Promise.all(names.map(n => findBaseObjectXml('menu-extension', n, symbolIndex).catch(() => null)));
-  } else {
-    // `.xml` at the end: a modify outside git leaves `<file>.xml.backup-<time>` next to it.
-    const files = await findAotFilesInAllPackages('AxMenuExtension', f => {
-      const lower = f.toLowerCase();
-      return lower.startsWith(prefix) && lower.endsWith('.xml') && lower !== `${self.toLowerCase()}.xml`;
-    }).catch(() => []);
-    xmls = await Promise.all(files.map(f => fs.readFile(f, 'utf-8').catch(() => null)));
-  }
-  return xmls.filter((x): x is string => !!x);
+/** The XML of the OTHER extensions of `baseMenu` (readMenuExtensions). */
+async function otherExtensionXmls(baseMenu: string, self: string, symbolIndex: unknown): Promise<string[]> {
+  return (await readMenuExtensions(baseMenu, symbolIndex, self)).map(e => e.xml);
 }
 
 /** Submenus the OTHER extensions of `baseMenu` add; a <Parent> may name one. */
-async function otherExtensionSubmenus(baseMenu: string, self: string, symbolIndex: any): Promise<string[]> {
+async function otherExtensionSubmenus(baseMenu: string, self: string, symbolIndex: unknown): Promise<string[]> {
   return (await otherExtensionXmls(baseMenu, self, symbolIndex)).flatMap(menuSubmenuNames);
 }
 
@@ -693,7 +745,8 @@ export const directXmlAddSubmenu = serializedOnFile(async (
  * a form-extension's <FormControl>, together with its <Type> value. Verified against
  * shipped standard form extensions (e.g. InventItemSampling.AdvancedQualityManagement).
  * NOTE: an integer control is `AxFormIntegerControl` (Type=Integer) — NOT
- * `AxFormIntControl`. Unknown types fall back to String, which is always valid.
+ * `AxFormIntControl`. A type the CALLER named that is not here is refused; one
+ * resolved from the field's EDT falls back to String, which is always valid.
  */
 const CONTROL_TYPE_TO_FORM_CONTROL: Record<string, { iType: string; typeValue: string }> = {
   string:      { iType: 'AxFormStringControl',   typeValue: 'String' },
@@ -718,6 +771,10 @@ const CONTROL_TYPE_TO_FORM_CONTROL: Record<string, { iType: string; typeValue: s
   commandbutton:      { iType: 'AxFormCommandButtonControl',      typeValue: 'CommandButton' },
   menufunctionbutton: { iType: 'AxFormMenuFunctionButtonControl', typeValue: 'MenuFunctionButton' },
   group:       { iType: 'AxFormGroupControl',    typeValue: 'Group' },
+  // A page of a Tab control. Takes <Pattern>/<PatternVersion> and holds a group (or fields) in <Controls>.
+  tabpage:     { iType: 'AxFormTabPageControl',  typeValue: 'TabPage' },
+  // Bound by <ReferenceField>, not <DataField>: see innerControlLines.
+  referencegroup: { iType: 'AxFormReferenceGroupControl', typeValue: 'ReferenceGroup' },
 };
 const DEFAULT_FORM_CONTROL = { iType: 'AxFormStringControl', typeValue: 'String' };
 
@@ -736,12 +793,18 @@ export function viaXmlFallback<T extends { success: boolean; message: string } |
   return (result ? { ...result, viaXmlFallback: true } : result) as T;
 }
 
-/** Random 9-char lowercase-alphanumeric suffix, matching the SDK's
- *  `FormExtensionControl<rand>` wrapper-name convention (e.g. "fh5riowy1"). */
-function formExtensionControlName(): string {
-  let s = '';
-  while (s.length < 9) s += Math.random().toString(36).slice(2);
-  return `FormExtensionControl${s.slice(0, 9)}`;
+/**
+ * Wrapper <Name> of the <AxFormExtensionControl> envelope around a control, derived from the name of
+ * the control it wraps ("MyTabPage" → "MyTabPageExtension").
+ *
+ * The designer and this tool used to write FormExtensionControl<random>, which says nothing about
+ * what it wraps and differs on every run. Shipped extensions use both that and hand-chosen names
+ * (the wrapper only has to be unique among the extension's envelopes), so a name that reads as
+ * "the extension of <control>" is as valid as any and stable. insertFormExtensionControl numbers it
+ * (…Extension2) when a wrapper of that name is already in the file.
+ */
+export function formExtensionControlWrapperName(controlName: string): string {
+  return `${controlName}Extension`;
 }
 
 /**
@@ -777,13 +840,30 @@ export const directXmlAddControl = serializedOnFile(async (
     const rawContent = await fs.readFile(filePath, 'utf-8');
     const content = rawContent.replace(/^﻿/, '').replace(/\r\n/g, '\n');
 
-    const { iType, typeValue } = CONTROL_TYPE_TO_FORM_CONTROL[(controlType || 'String').toLowerCase()] ?? DEFAULT_FORM_CONTROL;
+    const mapped = CONTROL_TYPE_TO_FORM_CONTROL[(controlType || 'String').toLowerCase()];
+    // A ReferenceGroup used to come out as a String control under a ✅: an unknown type
+    // the caller asked for is refused, not swapped.
+    if (!mapped && asked?.controlType) {
+      const known = [...new Set(Object.values(CONTROL_TYPE_TO_FORM_CONTROL).map(c => c.typeValue))].join(', ');
+      return {
+        success: false,
+        message: `controlType "${asked.controlType}" cannot be written into a form extension — nothing was written. ` +
+          `Supported: ${known}.`,
+      };
+    }
+    const { iType, typeValue } = mapped ?? DEFAULT_FORM_CONTROL;
+
+    const built = buildChildSpecs(asked?.controlChildren);
+    if (typeof built === 'string') return { success: false, message: built };
+    const patternOf = patternFor(typeValue, asked?.controlPattern, asked?.controlPatternVersion);
 
     const outcome = insertFormExtensionControl(content, {
       controlName, parentControl, iType, typeValue,
       dataSource, dataField, label,
-      wrapperName: formExtensionControlName(),
+      wrapperName: formExtensionControlWrapperName(controlName),
       previousSibling, positionType,
+      ...patternOf,
+      ...(built.length ? { children: built } : {}),
     });
 
     switch (outcome.kind) {
@@ -831,15 +911,93 @@ export const directXmlAddControl = serializedOnFile(async (
   }
 });
 
+/** A control to create inside the one add-control names (controlChildren), same keys as the call itself. */
+export interface ControlChildArgs {
+  controlName?: string;
+  controlType?: string;
+  controlDataSource?: string;
+  controlDataField?: string;
+  controlLabel?: string;
+  controlPattern?: string;
+  controlPatternVersion?: string;
+  controlChildren?: ControlChildArgs[];
+}
+
 /** What add-control CREATES a control with; none of it applies to a control that already exists. */
 export interface ControlCreationArgs {
   controlType?: string;
   controlDataSource?: string;
   controlDataField?: string;
   controlLabel?: string;
+  controlPattern?: string;
+  controlPatternVersion?: string;
+  controlChildren?: ControlChildArgs[];
 }
 
-const CREATION_ARG_NAMES = ['controlType', 'controlDataSource', 'controlDataField', 'controlLabel'] as const;
+const CREATION_ARG_NAMES = [
+  'controlType', 'controlDataSource', 'controlDataField', 'controlLabel', 'controlPattern', 'controlPatternVersion',
+] as const;
+
+/** Pattern the designer gives a new tab page: the "Fields and field groups" form pattern. */
+const TAB_PAGE_DEFAULT_PATTERN = { pattern: 'FieldsFieldGroups', patternVersion: '1.1' } as const;
+
+/**
+ * The <Pattern>/<PatternVersion> a control is written with. A TabPage gets the designer's default
+ * (FieldsFieldGroups 1.1) unless the caller names one; a pattern without a version gets the one
+ * version the pattern is known to ship as (1.1) — an unknown pattern is left versionless rather
+ * than guessed at.
+ */
+function patternFor(
+  typeValue: string,
+  pattern: string | undefined,
+  patternVersion: string | undefined,
+): { pattern?: string; patternVersion?: string } {
+  const asked = pattern?.trim();
+  if (asked?.toLowerCase() === 'none') return {};
+  if (!asked) {
+    if (typeValue !== 'TabPage') return patternVersion ? { patternVersion } : {};
+    return { ...TAB_PAGE_DEFAULT_PATTERN, ...(patternVersion?.trim() ? { patternVersion: patternVersion.trim() } : {}) };
+  }
+  const version = patternVersion?.trim() || (asked === TAB_PAGE_DEFAULT_PATTERN.pattern ? TAB_PAGE_DEFAULT_PATTERN.patternVersion : undefined);
+  return { pattern: asked, ...(version ? { patternVersion: version } : {}) };
+}
+
+/** Maximum nesting add-control builds in one call: tab page → group → field is 3 levels deep, 6 is generous. */
+const MAX_CONTROL_CHILD_DEPTH = 6;
+
+/**
+ * controlChildren → specs the XML writer nests. A string is the refusal to return as-is; a child
+ * needs a name and a type this writer can emit, because a silently swapped type is a wrong form
+ * under a ✅.
+ */
+function buildChildSpecs(children: ControlChildArgs[] | undefined, depth = 1): FormExtensionChildSpec[] | string {
+  if (!children?.length) return [];
+  if (depth > MAX_CONTROL_CHILD_DEPTH) return `controlChildren nests deeper than ${MAX_CONTROL_CHILD_DEPTH} levels — nothing was written.`;
+  const specs: FormExtensionChildSpec[] = [];
+  for (const child of children) {
+    const name = typeof child?.controlName === 'string' ? child.controlName.trim() : '';
+    if (!name) return 'Every entry of controlChildren needs a controlName — the control name is what the form, X++ and later edits refer to. Nothing was written.';
+    const requested = child.controlType?.trim() || (child.controlChildren?.length ? 'Group' : 'String');
+    const mapped = CONTROL_TYPE_TO_FORM_CONTROL[requested.toLowerCase()];
+    if (!mapped) {
+      const known = [...new Set(Object.values(CONTROL_TYPE_TO_FORM_CONTROL).map(c => c.typeValue))].join(', ');
+      return `controlType "${requested}" of child "${name}" cannot be written into a form extension — nothing was written. Supported: ${known}.`;
+    }
+    const nested = buildChildSpecs(child.controlChildren, depth + 1);
+    if (typeof nested === 'string') return nested;
+    specs.push({
+      controlName: name,
+      iType: mapped.iType,
+      typeValue: mapped.typeValue,
+      dataSource: child.controlDataSource,
+      dataField: child.controlDataField,
+      label: child.controlLabel,
+      ...patternFor(mapped.typeValue, child.controlPattern, child.controlPatternVersion),
+      ...(nested.length ? { children: nested } : {}),
+    });
+  }
+  return specs;
+}
 
 /**
  * Append the creation arguments a call on an EXISTING control did not apply. The
@@ -850,15 +1008,20 @@ function withIgnoredOnExisting<T extends { success: boolean; message: string }>(
   result: T,
   asked: ControlCreationArgs | undefined,
 ): T {
-  const ignored = CREATION_ARG_NAMES.filter(k => {
-    const v = asked?.[k];
-    return typeof v === 'string' && v.trim() !== '';
-  });
+  const ignored: string[] = CREATION_ARG_NAMES
+    .filter(k => {
+      const v = asked?.[k];
+      return typeof v === 'string' && v.trim() !== '';
+    })
+    .map(k => `${k}="${asked?.[k]}"`);
+  if (asked?.controlChildren?.length) {
+    ignored.push(`controlChildren=[${asked.controlChildren.map(c => c?.controlName).join(', ')}]`);
+  }
   if (!result.success || ignored.length === 0) return result;
   return {
     ...result,
     message:
-      `${result.message}\n⚠️ Not applied: ${ignored.map(k => `${k}="${asked?.[k]}"`).join(', ')} — the control ` +
+      `${result.message}\n⚠️ Not applied: ${ignored.join(', ')} — the control ` +
       `already exists, so add-control only positions it. DataSource, DataField and Label are set on an ` +
       `existing control with modify-property and controlName; another control type needs remove-control, ` +
       `then add-control.`,
@@ -1360,7 +1523,8 @@ export const directXmlAddQueryRange = serializedOnFile(async (
         success: false,
         message:
           `❌ add-query-range: '${filePath}' is not an AxDataEntityView — nothing was written. ` +
-          `Use objectType="data-entity".`,
+          `Use objectType="data-entity". An AOT query takes its ranges at create time: ` +
+          `d365fo_file(action="create", objectType="query") with properties.ranges.`,
       };
     }
 
@@ -1804,16 +1968,6 @@ export const directXmlAddViewField = serializedOnFile(async (
 });
 
 /**
- * Elements that FOLLOW <InsertIfEmpty> in an AxFormDataSource. Measured over the
- * 21,168 data sources of the shipped forms and form extensions (source XML): every
- * other child element only ever precedes it, and none appears on both sides.
- */
-const AFTER_INSERT_IF_EMPTY = [
-  'StartPosition', 'MaxAccessRight', 'ValidTimeStateUpdate', 'ValidTimeStateAutoQuery',
-  'OptionalRecordMode', 'DataSourceLinks', 'DerivedDataSources',
-];
-
-/**
  * Sets InsertIfEmpty on the form data source `dataSourceName` — after the bridge has
  * added it, since its AddDataSource takes no such property.
  *
@@ -1858,6 +2012,48 @@ export const directXmlSetFormDataSourceInsertIfEmpty = serializedOnFile(async (
     message: insertIfEmpty
       ? (changed ? 'InsertIfEmpty set back to its default (Yes).' : 'InsertIfEmpty left at its default (Yes).')
       : (changed ? 'InsertIfEmpty=No set on the data source.' : 'InsertIfEmpty is already No.'),
+  };
+});
+
+/**
+ * modify-property with dataSourceName on a FORM or FORM-EXTENSION: sets JoinSource,
+ * LinkType or InsertIfEmpty on a data source the file itself defines. The bridge
+ * takes them only while it adds a data source, so an existing one could not be
+ * re-joined without editing the XML by hand (#1161). Placement, validation and the
+ * list of supported properties live in formDataSourcePropertyXml.ts.
+ */
+export const directXmlModifyFormDataSourceProperty = serializedOnFile(async (
+  filePath: string,
+  objectType: string,
+  objectName: string,
+  dataSourceName: string,
+  propertyName: string,
+  propertyValue: string,
+): Promise<{ success: boolean; message: string; skipped?: boolean }> => {
+  if (objectType !== 'form' && objectType !== 'form-extension') {
+    return {
+      success: false,
+      message:
+        `modify-property with dataSourceName sets a property on a FORM data source and applies to ` +
+        `objectType="form" and "form-extension" only, not "${objectType}". Nothing was written.`,
+    };
+  }
+  const content = (await fs.readFile(filePath, 'utf-8')).replace(/^﻿/, '');
+  const outcome = upsertFormDataSourceProperty(content, dataSourceName, propertyName, propertyValue, {
+    // An extension's data source may join one of the base form, which this file does not hold.
+    joinSourceCheck: objectType === 'form-extension' ? 'skip-when-absent' : 'strict',
+  });
+  if (!outcome.ok) {
+    return {
+      success: false,
+      message: `Could not set '${propertyName}' on data source '${dataSourceName}' of ${objectName}: ${outcome.reason}`,
+    };
+  }
+  if (outcome.changed) await writeFileAtomic(filePath, normalizeD365Xml(outcome.xml));
+  return {
+    success: true,
+    ...(outcome.changed ? {} : { skipped: true }),
+    message: `${outcome.changed ? '✅' : 'ℹ️'} ${outcome.detail}${outcome.changed ? '' : ' — nothing written'}. File: ${filePath}`,
   };
 });
 
@@ -2058,7 +2254,12 @@ export const directXmlModifyControlProperty = serializedOnFile(async (
     ...(outcome.changed ? {} : { skipped: true }),
     message:
       `${outcome.changed ? '✅' : 'ℹ️'} ${outcome.detail} on control '${target.controlName}'` +
-      `${outcome.changed ? '' : ' — nothing written'}. File: ${filePath}`,
+      `${outcome.changed ? '' : ' — nothing written'}. File: ${filePath}` +
+      // Measured on 14,880 shipped form controls: NoOfDecimals is -1 or 1..12, never 0.
+      (target.propertyName === 'NoOfDecimals' && propertyValue.trim() === '0'
+        ? `\n⚠️ Shipped forms never write NoOfDecimals=0 (they use -1, "as the EDT says", or 1 and up); the platform may drop it ` +
+          `on the next save and the control show the EDT's decimals again. Verify it survives a save in Visual Studio.`
+        : ''),
   };
 });
 
@@ -2117,6 +2318,87 @@ export const directXmlRemoveControl = serializedOnFile(async (
     console.error(`[modify_d365fo_file] directXmlRemoveControl failed: ${err}`);
     return null;
   }
+});
+
+/**
+ * rename-control on a form extension: new name for a control the extension defines, plus its wrapper
+ * name and every <Parent>/<PreviousSibling> in the file that points at it (formExtensionControlRename.ts).
+ * XML only — there is no bridge operation for it.
+ */
+export const directXmlRenameControl = serializedOnFile(async (
+  filePath: string,
+  controlName: string,
+  newName: string,
+): Promise<{ success: boolean; message: string; skipped?: boolean }> => {
+  const content = (await fs.readFile(filePath, 'utf-8')).replace(/^﻿/, '').replace(/\r\n/g, '\n');
+  const outcome = renameFormExtensionControl(content, { controlName, newName });
+  switch (outcome.kind) {
+    case 'unsupported':
+      return {
+        success: false,
+        message:
+          `${filePath} is not an AxFormExtension (or its XML is unbalanced) — rename-control only applies to ` +
+          `objectType="form-extension". Nothing was written.`,
+      };
+    case 'not-found':
+      return {
+        success: false,
+        message:
+          `Control '${controlName}' is not defined by this extension — nothing was renamed.\n` +
+          (outcome.present.length > 0
+            ? `Controls this extension defines: ${outcome.present.join(', ')}.`
+            : `This extension defines no controls.`) +
+          `\nA control of the BASE form cannot be renamed from an extension.`,
+      };
+    case 'refused':
+      return { success: false, message: outcome.message };
+    case 'unchanged':
+      return { success: true, skipped: true, message: `ℹ️ ${outcome.detail} — nothing written (idempotent). File: ${filePath}` };
+  }
+  await writeFileAtomic(filePath, normalizeD365Xml(outcome.xml));
+  console.error(`[modify_d365fo_file] ✅ directXmlRenameControl: '${controlName}' → '${newName}' in ${filePath}`);
+  const notes = outcome.notes.length ? '\n' + outcome.notes.map(n => `⚠️ ${n}`).join('\n') : '';
+  return { success: true, message: `✅ ${outcome.detail}. File: ${filePath}${notes}` };
+});
+
+/**
+ * remove-field-from-field-group on a table or table extension: one field out of an extension-owned
+ * group or out of a <FieldGroupExtensions> entry of a base group (tableFieldGroupFieldXml.ts).
+ * XML only — the bridge can remove a whole group, never a single entry.
+ */
+export const directXmlRemoveFieldFromFieldGroup = serializedOnFile(async (
+  filePath: string,
+  groupName: string,
+  fieldName: string,
+): Promise<{ success: boolean; message: string; skipped?: boolean }> => {
+  const content = (await fs.readFile(filePath, 'utf-8')).replace(/^﻿/, '').replace(/\r\n/g, '\n');
+  const outcome = removeFieldFromFieldGroup(content, { groupName, fieldName });
+  switch (outcome.kind) {
+    case 'unsupported':
+      return {
+        success: false,
+        message:
+          `${filePath} is not an AxTable or AxTableExtension (or its XML is unbalanced) — ` +
+          `remove-field-from-field-group applies to objectType="table" and "table-extension". Nothing was written.`,
+      };
+    case 'group-not-found':
+      return {
+        success: false,
+        message:
+          `Field group '${groupName}' is not listed in this file — nothing was removed.\n` +
+          (outcome.present.length > 0
+            ? `Groups listed here: ${outcome.present.join(', ')}.`
+            : `This file lists no field groups.`) +
+          `\nA group the file does not list belongs to the base table and has no entry to take the field out of.`,
+      };
+    case 'refused':
+      return { success: false, message: outcome.message };
+    case 'absent':
+      return { success: true, skipped: true, message: `ℹ️ ${outcome.detail} File: ${filePath}` };
+  }
+  await writeFileAtomic(filePath, normalizeD365Xml(outcome.xml));
+  console.error(`[modify_d365fo_file] ✅ directXmlRemoveFieldFromFieldGroup: '${fieldName}' out of '${groupName}' in ${filePath}`);
+  return { success: true, message: `✅ ${outcome.detail}. File: ${filePath}` };
 });
 
 /**
@@ -2738,6 +3020,30 @@ export const directXmlSetIndexValidTimeState = serializedOnFile(async (
 });
 
 /**
+ * After remove-index: cut the table's PrimaryIndex / ClusteredIndex / ReplacementKey
+ * references to the removed index, which the bridge leaves dangling.
+ */
+export const directXmlClearRemovedIndexRoles = serializedOnFile(async (
+  filePath: string,
+  indexName: string,
+): Promise<{ success: boolean; message: string } | null> => {
+  try {
+    const raw = await fs.readFile(filePath, 'utf-8');
+    const bom = raw.startsWith('﻿');
+    const result = clearRemovedIndexRoles(raw.replace(/^﻿/, ''), indexName);
+    if (!result) return null;
+    await writeFileAtomic(filePath, bom ? '﻿' + result.xml : result.xml);
+    return {
+      success: true,
+      message: `🔧 Removed the table's ${result.cleared.join(' and ')} reference to '${indexName}' (the index is gone; the default is expressed by absence). Set a new one with modify-property if needed.`,
+    };
+  } catch (err) {
+    console.error(`[modify_d365fo_file] directXmlClearRemovedIndexRoles failed: ${err}`);
+    return null;
+  }
+});
+
+/**
  * Remove an EMPTY top-level property element (`<PrimaryIndex></PrimaryIndex>` or
  * `<PrimaryIndex />`) from an AOT XML file.
  *
@@ -2803,18 +3109,22 @@ export const directXmlAddModuleReference = serializedOnFile(async (
   filePath: string,
   moduleName: string,
   unknownModuleNote: string,
+  tag: DescriptorListTag = 'ModuleReferences',
 ): Promise<{ success: boolean; message: string } | null> => {
+  const iv = tag === 'InternalsVisibleTo';
+  // What the entry is, for messages: a module reference or a friend (test) model.
+  const kind = iv ? 'InternalsVisibleTo entry' : 'Module reference';
   try {
     const rawContent = await fs.readFile(filePath, 'utf-8');
     const content = rawContent.replace(/^﻿/, '').replace(/\r\n/g, '\n');
 
-    const outcome = addModuleReference(content, moduleName);
+    const outcome = addModuleReference(content, moduleName, tag);
     switch (outcome.kind) {
       case 'no-element':
         return {
           success: false,
           message:
-            `${filePath} has no <ModuleReferences> element, so there is nowhere to add ` +
+            `${filePath} has no <${tag}> element, so there is nowhere to add ` +
             `'${moduleName}' — nothing was written. One was NOT invented: its <d2p1:string> entries ` +
             `need the arrays-namespace prefix bound by an xmlns:d2p1 attribute, and guessing where ` +
             `that declaration belongs produces a descriptor Visual Studio rewrites on the next save. ` +
@@ -2825,7 +3135,7 @@ export const directXmlAddModuleReference = serializedOnFile(async (
         return {
           success: false,
           message:
-            `'${outcome.existing}' is already in <ModuleReferences> — nothing was added. ` +
+            `'${outcome.existing}' is already in <${tag}> — nothing was added. ` +
             `A second entry for one module changes nothing for xppc and is one more line for a ` +
             `reviewer.` +
             (outcome.existing === moduleName ? '' : ` (Spelled '${outcome.existing}' in the file.)`),
@@ -2834,21 +3144,24 @@ export const directXmlAddModuleReference = serializedOnFile(async (
         return {
           success: false,
           message:
-            `'${moduleName}' is not a package folder name — nothing was written. A module reference ` +
-            `is spelled exactly as the package folder is: letters, digits, '_', '-' or '.', no spaces.`,
+            `'${moduleName}' is not a ${iv ? 'model' : 'package folder'} name — nothing was written. ` +
+            `${iv ? 'An entry' : 'A module reference'} is spelled exactly as the ${iv ? 'model' : 'package folder'} ` +
+            `is: letters, digits, '_', '-' or '.', no spaces.`,
         };
     }
 
     await writeFileAtomic(filePath, withBomOf(rawContent, normalizeD365Xml(outcome.xml)));
-    invalidateModelVisibility(path.basename(filePath, '.xml'));
-    console.error(`[modify_d365fo_file] ✅ directXmlAddModuleReference: added '${moduleName}' to ${filePath}`);
+    invalidateDescriptorCaches(filePath);
+    console.error(`[modify_d365fo_file] ✅ directXmlAddModuleReference: added '${moduleName}' to <${tag}> of ${filePath}`);
     return {
       success: true,
-      message:
-        `${unknownModuleNote}✅ Module reference '${moduleName}' added. File: ${filePath}\n` +
-        `ℹ️ A descriptor change only takes effect on a FULL build of this model — an incremental ` +
-        `build reuses the old reference set, so a classStr/delegateStr/type error against the newly ` +
-        `referenced module can survive it.`,
+      message: iv
+        ? `✅ ${kind} '${moduleName}' added: model ${moduleName} may now see this model's internal members. ` +
+          `File: ${filePath}\nℹ️ Takes effect on a FULL build of this model.`
+        : `${unknownModuleNote}✅ ${kind} '${moduleName}' added. File: ${filePath}\n` +
+          `ℹ️ A descriptor change only takes effect on a FULL build of this model — an incremental ` +
+          `build reuses the old reference set, so a classStr/delegateStr/type error against the newly ` +
+          `referenced module can survive it.`,
     };
   } catch (err) {
     // Real error, not null — a null here would be rendered as "the C# bridge
@@ -2873,38 +3186,44 @@ export const directXmlAddModuleReference = serializedOnFile(async (
 export const directXmlRemoveModuleReference = serializedOnFile(async (
   filePath: string,
   moduleName: string,
+  tag: DescriptorListTag = 'ModuleReferences',
 ): Promise<{ success: boolean; message: string } | null> => {
   try {
     const rawContent = await fs.readFile(filePath, 'utf-8');
     const content = rawContent.replace(/^﻿/, '').replace(/\r\n/g, '\n');
+    const iv = tag === 'InternalsVisibleTo';
 
-    const outcome = removeModuleReference(content, moduleName);
+    const outcome = removeModuleReference(content, moduleName, tag);
     switch (outcome.kind) {
       case 'no-element':
         return {
           success: false,
-          message:
-            `${filePath} has no <ModuleReferences> element, so it references no modules at all — ` +
-            `there is nothing to remove.`,
+          message: `${filePath} has no <${tag}> element, so it ` +
+            `${iv ? 'lists no models at all' : 'references no modules at all'} — there is nothing to remove.`,
         };
       case 'not-found':
         return {
           success: false,
           message:
-            `'${moduleName}' is not in <ModuleReferences> — nothing was removed.\n` +
+            `'${moduleName}' is not in <${tag}> — nothing was removed.\n` +
             (outcome.present.length > 0
-              ? `This model references: ${outcome.present.join(', ')}.`
-              : `This model references nothing.`),
+              ? `${iv ? 'This model lists' : 'This model references'}: ${outcome.present.join(', ')}.`
+              : `${iv ? 'This model lists nothing' : 'This model references nothing'}.`),
         };
     }
 
     await writeFileAtomic(filePath, withBomOf(rawContent, normalizeD365Xml(outcome.xml)));
-    invalidateModelVisibility(path.basename(filePath, '.xml'));
-    console.error(`[modify_d365fo_file] ✅ directXmlRemoveModuleReference: removed '${outcome.removed}' from ${filePath}`);
-    const left = parseModuleReferences(outcome.xml);
+    invalidateDescriptorCaches(filePath);
+    console.error(`[modify_d365fo_file] ✅ directXmlRemoveModuleReference: removed '${outcome.removed}' from <${tag}> of ${filePath}`);
+    const left = iv ? parseInternalsVisibleTo(outcome.xml) : parseModuleReferences(outcome.xml);
     return {
       success: true,
-      message:
+      message: iv
+        ? `✅ InternalsVisibleTo entry '${outcome.removed}' removed. File: ${filePath}\n` +
+          `⚠️ Model ${outcome.removed} can no longer see this model's internal members — a test model ` +
+          `that relies on it stops compiling; run a FULL build.\n` +
+          `Still listed: ${left.length > 0 ? left.join(', ') : '(nothing)'}.`
+        :
         `✅ Module reference '${outcome.removed}' removed. File: ${filePath}\n` +
         `⚠️ Every type this model resolved through '${outcome.removed}' is now invisible to xppc — ` +
         `run a FULL build of the model before trusting this change.\n` +
@@ -2919,6 +3238,37 @@ export const directXmlRemoveModuleReference = serializedOnFile(async (
     };
   }
 });
+
+/**
+ * add-/remove-module-reference with params.internalsVisibleTo: the same two writers over
+ * the descriptor's `<InternalsVisibleTo>`, after the checks the dispatcher would otherwise
+ * carry. `operation` is add-module-reference or remove-module-reference.
+ */
+export async function directXmlInternalsVisibleTo(
+  filePath: string,
+  operation: string,
+  args: { internalsVisibleTo?: unknown; moduleReference?: unknown },
+): Promise<{ success: boolean; message: string } | null> {
+  const model = args.internalsVisibleTo;
+  if (args.moduleReference !== undefined) {
+    return {
+      success: false,
+      message: `${operation} takes moduleReference OR internalsVisibleTo, not both — nothing was written.`,
+    };
+  }
+  const name = String(model ?? '').trim();
+  if (!isValidModuleReferenceName(name)) {
+    return {
+      success: false,
+      message:
+        `${operation} needs params.internalsVisibleTo spelled exactly as the model is (letters, digits, ` +
+        `'_', '-' or '.', no spaces) — got ${JSON.stringify(model)}. Nothing was written.`,
+    };
+  }
+  return operation === 'add-module-reference'
+    ? directXmlAddModuleReference(filePath, name, '', 'InternalsVisibleTo')
+    : directXmlRemoveModuleReference(filePath, name, 'InternalsVisibleTo');
+}
 
 /** Offset just past the last non-whitespace character before `end`. */
 function endOfContentBefore(content: string, end: number): number {
@@ -3003,9 +3353,8 @@ export function upsertSourceCodeMethod(
   const loc = locateSourceCodeMethods(content);
   if (!loc) return { ok: false, message: 'the object has no <SourceCode> block to add a method to' };
 
-  const element =
-    `<Method>\n\t\t\t\t<Name>${methodName}</Name>\n\t\t\t\t<Source><![CDATA[\n` +
-    `${source.replace(/\s+$/, '')}\n\n]]></Source>\n\t\t\t</Method>`;
+  // One <Method> shape for the object's own methods and for form control overrides.
+  const element = renderSourceMethod(methodName, source, '\t\t\t').trimStart();
 
   const existing = loc.methodSpans.find(s => s.name.toLowerCase() === methodName.toLowerCase());
   if (existing) {
@@ -3088,6 +3437,78 @@ export const directXmlAddMethod = serializedOnFile(async (
     console.error(`[modify_d365fo_file] directXmlAddMethod failed: ${err}`);
     return null;
   }
+});
+
+/**
+ * add-method "Control.method" on a FORM, for a control override that does not exist
+ * yet. The bridge's AddMethod has no arm for it: a first segment that is not a data
+ * source falls through to the form-class path and becomes a form method literally
+ * named "OkButton.clicked" (#1161). The override is written into the control's
+ * holder under <SourceCode><DataControls> instead (formControlMethodXml.ts) and read
+ * back with the locator replace-code uses.
+ *
+ * Returns null when the request is not a new control override, so the caller carries
+ * on to the bridge: a data source ("DS.method", "DS.Field.method"), an override that
+ * already exists (the bridge updates it in place), or a file that is not a form. A
+ * first segment that is neither a data source nor a control is refused.
+ */
+export const directXmlAddFormControlMethod = serializedOnFile(async (
+  filePath: string,
+  objectName: string,
+  methodName: string,
+  source: string,
+): Promise<{ success: boolean; message: string } | null> => {
+  let content: string;
+  try {
+    content = (await fs.readFile(filePath, 'utf-8')).replace(/^﻿/, '').replace(/\r\n/g, '\n');
+  } catch {
+    return null;
+  }
+  const outcome = addFormControlMethod(content, methodName, source.replace(/\r\n/g, '\n'));
+  switch (outcome.kind) {
+    case 'not-a-form':
+    case 'data-source':
+    case 'exists':
+      return null;
+    case 'no-such-owner':
+      return {
+        success: false,
+        message:
+          `❌ add-method '${methodName}': form ${objectName} has no data source and no control named ` +
+          `'${outcome.owner}' — nothing was written. ` +
+          (outcome.close.length > 0
+            ? `Close control names: ${outcome.close.join(', ')}. `
+            : outcome.controlCount > 0
+              ? `Read the form with get_object_info to see its ${outcome.controlCount} control names. `
+              : `The form defines no controls. `) +
+          `A dotted methodName is "DataSource.method", "DataSource.Field.method" or "Control.method"; ` +
+          `a method of the form itself has no dot in its name.`,
+      };
+    case 'refused':
+      return {
+        success: false,
+        message: `❌ add-method '${methodName}' on form ${objectName}: ${outcome.reason} Nothing was written.`,
+      };
+  }
+
+  await writeFileAtomic(filePath, normalizeD365Xml(outcome.xml));
+
+  const qualified = `${outcome.controlName}.${outcome.methodName}`;
+  const after = (await fs.readFile(filePath, 'utf-8')).replace(/^﻿/, '').replace(/\r\n/g, '\n');
+  if ((methodSourceSpans(after, qualified) ?? []).length === 0) {
+    return {
+      success: false,
+      message: `❌ add-method: wrote ${filePath} but the override '${qualified}' is not in it afterwards — ` +
+        `the write did not take effect. Re-read the file and retry; do not assume the change landed.`,
+    };
+  }
+  return {
+    success: true,
+    message:
+      `✅ Override '${outcome.methodName}' added to control '${outcome.controlName}' ` +
+      `(${outcome.firstOverride ? 'its first override' : 'next to its existing overrides'}) and verified on disk ` +
+      `in ${filePath}. Change it later with replace-code or add-method, methodName="${qualified}".`,
+  };
 });
 
 /** remove-method fallback, same trigger as directXmlAddMethod. */
@@ -3174,6 +3595,55 @@ export const directXmlAddDataEntityField = serializedOnFile(async (
   }
 });
 
+/**
+ * add-field on a data-entity or data-entity-extension: one UNMAPPED field (own type, no
+ * DataField/DataSource, no query field). With spec.computedFieldMethod the field is computed
+ * and `methodSource` (X++ static method, entity only) is upserted in the same write; null keeps
+ * an existing method of that name.
+ */
+export const directXmlAddDataEntityUnmappedField = serializedOnFile(async (
+  filePath: string,
+  spec: EntityUnmappedFieldSpec,
+  opts: { methodSource?: string | null; resolveEdtBase?: (edt: string) => AxFieldBaseType | undefined } = {},
+): Promise<{ success: boolean; message: string } | null> => {
+  try {
+    const raw = await fs.readFile(filePath, 'utf-8');
+    const content = raw.replace(/^﻿/, '').replace(/\r\n/g, '\n');
+    const isExtension = /<AxDataEntityViewExtension[\s>]/.test(content);
+    if (!isExtension && !/<AxDataEntityView[\s>]/.test(content)) return null;
+    if (isExtension && spec.computedFieldMethod) {
+      return { success: false, message: '❌ add-field: a computed field needs its static method on the entity itself; an extension cannot carry one — nothing was written.' };
+    }
+    const r = addEntityUnmappedField(content, spec, opts.resolveEdtBase);
+    if (!r.ok) return { success: false, message: `❌ add-field: ${r.message} — nothing was written.` };
+    let xml = r.xml!;
+    if (spec.computedFieldMethod) {
+      const has = locateSourceCodeMethods(xml)?.methodSpans.some(s => s.name.toLowerCase() === spec.computedFieldMethod!.toLowerCase());
+      if (opts.methodSource == null && !has) {
+        return { success: false, message: `❌ add-field: the entity has no method '${spec.computedFieldMethod}' and no sourceCode was given — nothing was written.` };
+      }
+      if (opts.methodSource != null) {
+        const m = upsertSourceCodeMethod(xml, spec.computedFieldMethod, opts.methodSource.replace(/\r\n/g, '\n'));
+        if (!m.ok) return { success: false, message: `❌ add-field: ${m.message} — nothing was written.` };
+        xml = m.xml;
+      }
+    }
+    await writeFileAtomic(filePath, normalizeD365Xml(xml));
+    return {
+      success: true,
+      message:
+        `✅ Unmapped field '${spec.name}' added to the ${isExtension ? 'entity extension' : 'entity'} via direct XML` +
+        `${spec.computedFieldMethod ? ` (computed by '${spec.computedFieldMethod}')` : ''}. File: ${filePath}\n` +
+        `ℹ️ An unmapped field is filled in code (or computed) and is NOT in the entity query. If the entity ` +
+        `has a DMF staging table, add the same field there too (add-field on the staging table: same name, ` +
+        `EDT/type) — otherwise import/export of this column fails.`,
+    };
+  } catch (err) {
+    console.error(`[modify_d365fo_file] directXmlAddDataEntityUnmappedField failed: ${err}`);
+    return null;
+  }
+});
+
 /** modify-field AllowEdit / IgnoreEDTRelation, written to the XML; writes nothing when the field is absent. */
 export const directXmlSetTableFieldProperties = serializedOnFile(async (
   filePath: string,
@@ -3198,6 +3668,52 @@ export const directXmlSetTableFieldProperties = serializedOnFile(async (
     return null;
   }
 });
+
+/**
+ * After remove-field: takes the removed field out of the file's field groups and
+ * says what else in the file still names it (tools/xml/tableFieldRemoval.ts). The
+ * bridge's RemoveField removes the field alone. Null when there is nothing to
+ * say, when the file still defines the field, or when it cannot be read: the
+ * removal itself already succeeded and this must not turn it into a failure.
+ */
+export const directXmlCleanRemovedFieldReferences = serializedOnFile(async (
+  filePath: string,
+  fieldName: string,
+): Promise<{ message: string; removedFromGroups: string[] } | null> => {
+  try {
+    const raw = await fs.readFile(filePath, 'utf-8');
+    const content = raw.replace(/^﻿/, '').replace(/\r\n/g, '\n');
+    const cleanup = cleanRemovedFieldReferences(content, fieldName);
+    if (!cleanup) return null;
+    if (cleanup.removedFromGroups.length > 0) {
+      await writeFileAtomic(filePath, normalizeD365Xml(cleanup.xml));
+      console.error(
+        `[modify_d365fo_file] ✅ directXmlCleanRemovedFieldReferences: '${fieldName}' out of ` +
+        `${cleanup.removedFromGroups.join(', ')} in ${filePath}`,
+      );
+    }
+    const message = renderRemovedFieldCleanup(fieldName, cleanup);
+    return message ? { message, removedFromGroups: cleanup.removedFromGroups } : null;
+  } catch (err) {
+    console.error(`[modify_d365fo_file] directXmlCleanRemovedFieldReferences failed: ${err}`);
+    return null;
+  }
+});
+
+/**
+ * A remove-field result with the cleanup above appended to its message. Runs only
+ * after a removal that succeeded and was not skipped: a failed or skipped removal
+ * left the field where it was, so nothing in the file is dangling.
+ */
+export async function withRemovedFieldCleanup<T extends { success: boolean; message: string; skipped?: boolean } | null>(
+  result: T,
+  filePath: string,
+  fieldName: string,
+): Promise<T> {
+  if (!result?.success || result.skipped) return result;
+  const cleaned = await directXmlCleanRemovedFieldReferences(filePath, fieldName);
+  return cleaned ? { ...result, message: `${result.message}\n${cleaned.message}` } : result;
+}
 
 /**
  * move-control / wrap-controls on an AxForm (formRestructure.ts). XML only: the bridge
@@ -3257,5 +3773,65 @@ export const directXmlMakeEntityFieldComputed = serializedOnFile(async (
   } catch (err) {
     console.error(`[modify_d365fo_file] directXmlMakeEntityFieldComputed failed: ${err}`);
     return null;
+  }
+});
+
+/** add-relation on a data-entity: one AxDataEntityViewRelation (the bridge writes table relations only). */
+export const directXmlAddDataEntityRelation = serializedOnFile(async (
+  filePath: string,
+  spec: EntityRelationSpec,
+  relatedFields: string[] | null | ((ownXml: string) => string[] | null),
+): Promise<{ success: boolean; message: string; skipped?: boolean }> => {
+  try {
+    const raw = await fs.readFile(filePath, 'utf-8');
+    const content = raw.replace(/^﻿/, '').replace(/\r\n/g, '\n');
+    // A relation to the entity itself reads its own fields.
+    const r = addDataEntityRelation(content, spec, typeof relatedFields === 'function' ? relatedFields(content) : relatedFields);
+    if (!r.ok) return { success: false, message: `❌ add-relation: ${r.message} — nothing was written.` };
+    if (r.xml !== content) await writeFileAtomic(filePath, normalizeD365Xml(r.xml!));
+    return { success: true, skipped: r.skipped, message: `✅ ${r.message} on the data entity via direct XML. File: ${filePath}` };
+  } catch (err) {
+    return { success: false, message: `❌ add-relation: could not edit ${filePath}: ${err instanceof Error ? err.message : err} — nothing was written.` };
+  }
+});
+
+/** remove-relation on a data-entity. */
+export const directXmlRemoveDataEntityRelation = serializedOnFile(async (
+  filePath: string,
+  name: string,
+): Promise<{ success: boolean; message: string }> => {
+  try {
+    const raw = await fs.readFile(filePath, 'utf-8');
+    const content = raw.replace(/^﻿/, '').replace(/\r\n/g, '\n');
+    const r = removeDataEntityRelation(content, name);
+    if (!r.ok) return { success: false, message: `❌ remove-relation: ${r.message} — nothing was written.` };
+    await writeFileAtomic(filePath, normalizeD365Xml(r.xml!));
+    return { success: true, message: `✅ ${r.message} from the data entity via direct XML. File: ${filePath}` };
+  } catch (err) {
+    return { success: false, message: `❌ remove-relation: could not edit ${filePath}: ${err instanceof Error ? err.message : err} — nothing was written.` };
+  }
+});
+
+/** remove-field on a data-entity: the entity field and the query data-source field entry that feeds it. */
+export const directXmlRemoveDataEntityField = serializedOnFile(async (
+  filePath: string,
+  fieldName: string,
+  dataSourceName?: string,
+): Promise<{ success: boolean; message: string } | null> => {
+  try {
+    const raw = await fs.readFile(filePath, 'utf-8');
+    const content = raw.replace(/^﻿/, '').replace(/\r\n/g, '\n');
+    if (!/<AxDataEntityView[\s>]/.test(content)) return { success: false, message: `❌ remove-field: ${filePath} is not an AxDataEntityView file — nothing was written.` };
+    const r = removeDataEntityField(content, fieldName, dataSourceName);
+    if (!r.ok) return { success: false, message: `❌ remove-field: ${r.message} — nothing was written.` };
+    await writeFileAtomic(filePath, normalizeD365Xml(r.xml!));
+    const warn = r.remaining?.length
+      ? `
+⚠️ Still named in: ${r.remaining.join('; ')}. Fix those or the entity will not build.`
+      : '';
+    return { success: true, message: `✅ ${r.message} via direct XML. File: ${filePath}${warn}` };
+  } catch (err) {
+    console.error(`[modify_d365fo_file] directXmlRemoveDataEntityField failed: ${err}`);
+    return { success: false, message: `❌ remove-field: could not edit ${filePath}: ${err instanceof Error ? err.message : err} — nothing was written.` };
   }
 });

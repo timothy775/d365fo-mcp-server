@@ -18,6 +18,7 @@
 
 import { SQL_SETTINGS } from './sqlSettings.js';
 import { TRACE_SETTINGS } from './traceSettings.js';
+import { TFVC_SETTINGS } from './tfvcSettings.js';
 
 export type SettingType = 'string' | 'path' | 'boolean' | 'int' | 'list' | 'enum';
 
@@ -37,6 +38,7 @@ export type SectionId =
   | 'bridge'
   | 'sql'
   | 'trace'
+  | 'tfvc'
   | 'behavior'
   | 'azure';
 
@@ -50,11 +52,15 @@ export interface Setting {
    * Dotted path inside the JSON config, e.g. "environment.packagePath".
    *
    * Absent for `env-only` settings: values whose reader is somewhere the
-   * wizard-managed JSON cannot honestly describe — the cross-model consent
-   * switches, re-read from the .env before every guard decision so a grant
-   * applies without a restart (loadEnv.reloadWritePolicy), and the lock
-   * heartbeat, read at acquire time in a process the wizard never configures.
-   * A JSON key would misrepresent when a change takes effect.
+   * wizard-managed JSON cannot honestly describe — the lock heartbeat, read at
+   * acquire time in a process the wizard never configures. A JSON key would
+   * misrepresent when a change takes effect.
+   *
+   * The write policy (workspace.models, workspace.allowCrossModelWrite) used to
+   * be env-only on the same grounds, being re-read before every guard decision.
+   * reloadWritePolicy now re-reads the JSON config as well, so that reason is
+   * gone — and keeping it in the .env alone put it in the package folder of an
+   * npm installation, which every update replaces (#1332).
    *
    * "The runtime reads it straight from process.env" is NOT that reason — every
    * setting here does, via toEnvRecord. EXTENSION_PREFIX_SOURCE sat in this
@@ -133,6 +139,11 @@ export const SECTIONS: Section[] = [
     description: 'Capture and analyse an ETW trace of X++ methods and SQL on this D365FO VM.',
   },
   {
+    id: 'tfvc',
+    title: 'TFVC source control (optional)',
+    description: 'Pending changes, check-in and work items for metadata under Team Foundation Version Control.',
+  },
+  {
     id: 'behavior',
     title: 'Quality gates',
     description: 'Rules that block writes when generated code is not grounded or violates a pattern.',
@@ -199,7 +210,8 @@ export const SETTINGS: Setting[] = [
     label: 'Custom model names',
     description:
       'Your own (non-Microsoft) models, comma-separated. They are indexed with priority and treated as writable. ' +
-      'Find them in VS → Dynamics 365 → Model Management → View models. UDE detects these automatically.',
+      'Find them in VS → Dynamics 365 → Model Management → View models. UDE detects these automatically. ' +
+      'Re-read from the config file (or `.env`) while the server runs, so an edit applies without a restart.',
     placeholder: 'ContosoRobotics,ContosoBank',
   },
   {
@@ -248,6 +260,18 @@ export const SETTINGS: Setting[] = [
     validate: value => !value.trim() || /^https:\/\/[^/\s]+\/?$/i.test(value.trim())
       ? undefined
       : 'Enter the environment URL only, e.g. https://contoso-dev.crm.dynamics.com',
+  },
+  {
+    env: 'D365FO_DATAVERSE_TOKEN_CACHE',
+    section: 'environment',
+    tier: 'env-only',
+    type: 'string',
+    label: 'Dataverse sign-in cache (UDE)',
+    description:
+      'Where the Dataverse sign-in of run_systest_class and the UDE deploy is kept between server processes, encrypted ' +
+      'for the current Windows user (DPAPI, like az and pac). Default `%LOCALAPPDATA%/d365fo-mcp/dataverse-token-cache.bin`, ' +
+      'so the browser opens only for the first sign-in and when the refresh token expires, which lets an unattended ' +
+      'agent run tests. `off` keeps it in memory only, one browser sign-in per server process. Windows only.',
   },
   {
     path: 'environment.dataverseClientId',
@@ -300,6 +324,38 @@ export const SETTINGS: Setting[] = [
     placeholder: 'K:\\AosService\\PackagesLocalDirectory\\YourPackage\\YourModel',
   },
   {
+    path: 'workspace.defaultTag',
+    env: 'D365FO_DEFAULT_TAG',
+    section: 'workspace',
+    tier: 'advanced',
+    type: 'string',
+    label: 'Default <Tags> value for new objects and elements',
+    description:
+      'Written as <Tags> on every object d365fo_file creates and on every element an add-* operation adds ' +
+      '(field, relation, index, field group, enum value, method) when the call passes no tags of its own. ' +
+      'Never overrides a tag that is already there; a call opts out with tags="". Several: "ABC-1, ABC-2". ' +
+      'Leave empty to write no tag unless a call asks for one. Set it in the .env of this server instance for the work ' +
+      'in hand and change it when that changes (the .env is read at start-up: restart the server).',
+    placeholder: 'ABC-123',
+  },
+  {
+    path: 'workspace.projectMembership',
+    env: 'D365FO_PROJECT_MEMBERSHIP',
+    section: 'workspace',
+    tier: 'advanced',
+    type: 'enum',
+    label: 'Which project a write registers an existing object in',
+    description:
+      'A write to an object that another project of the model already references adds a second reference to the ' +
+      'active project. With "owner", an object referenced by exactly one other project stays there and the reply ' +
+      'says so. New objects and objects in several projects are unaffected.',
+    default: 'active',
+    choices: [
+      { value: 'active', hint: 'Register the object in the active project (default)' },
+      { value: 'owner', hint: 'Leave it in the single project that already owns it' },
+    ],
+  },
+  {
     path: 'workspace.solutionsPath',
     env: 'D365FO_SOLUTIONS_PATH',
     section: 'workspace',
@@ -341,26 +397,58 @@ export const SETTINGS: Setting[] = [
     description: 'Forces one specific solution instead of auto-detection. Rarely needed outside CI.',
   },
   {
+    path: 'workspace.models',
+    env: 'D365FO_WORKSPACE_MODELS',
+    section: 'workspace',
+    tier: 'advanced',
+    type: 'list',
+    label: 'Other models developed in this workspace',
+    description:
+      'Comma-separated models this workspace develops besides the one its project targets — a test model, or the ' +
+      'other models of a solution split into several. Writes into them are made, and registered in the project of ' +
+      'that model, like writes into the main model. The models of every project in the active project\'s `.sln` count ' +
+      'already, so this is for models whose projects are not in that solution, and for a workspace where no single ' +
+      'project is detected or configured: no solution is read then. Any other custom model is refused ' +
+      'and the extension route is offered instead — see ' +
+      '[Objects owned by another model](CUSTOM_EXTENSIONS.md#objects-owned-by-another-model). Re-read from the ' +
+      'config file (or `.env`) before every write, so an edit applies without a restart.',
+    placeholder: 'ContosoCore,ContosoCoreTests',
+  },
+  {
+    path: 'workspace.excludeModels',
+    env: 'D365FO_WORKSPACE_EXCLUDE_MODELS',
+    section: 'workspace',
+    tier: 'advanced',
+    type: 'list',
+    label: 'Models this workspace does not develop, even if its solution builds them',
+    description:
+      'Comma-separated models to take out of this workspace\'s models, whatever the `.sln` or `workspace.models` ' +
+      'says — typically ISV models shipped as source, which a build solution holds a project for only so that they ' +
+      'compile. Writes into them are refused like writes into any other custom model, and the extension route is ' +
+      'offered instead. The model of the workspace\'s own project cannot be excluded. Re-read from the config file ' +
+      '(or `.env`) before every write.',
+    placeholder: 'ContosoIsvCore,ContosoIsvReports',
+  },
+  {
     env: 'D365FO_CROSS_MODEL_WRITE_MODELS',
     section: 'workspace',
     tier: 'env-only',
     type: 'list',
-    label: 'Models this workspace may also write into',
+    label: 'Models this workspace may also write into (older name)',
     description:
-      'Comma-separated models this workspace may write into besides its own. By default any create/modify/label write ' +
-      'into another custom model is refused and the extension route in the active model is offered instead — see ' +
-      '[Objects owned by another model](CUSTOM_EXTENSIONS.md#objects-owned-by-another-model). Consent lives here, in ' +
-      'configuration, because a tool parameter is something the agent can grant itself. Re-read from `.env` before ' +
-      'every decision, so an edit applies to the next attempt without a restart.',
+      'The older environment name of `workspace.models`, still honoured with the same meaning. Re-read from `.env` ' +
+      'before every write. Creating a model with `d365fo_file` adds the new model here.',
   },
   {
+    path: 'workspace.allowCrossModelWrite',
     env: 'D365FO_ALLOW_CROSS_MODEL_WRITE',
     section: 'workspace',
-    tier: 'env-only',
+    tier: 'advanced',
     type: 'boolean',
     label: 'Allow writes into any other custom model',
     description:
-      'Set to `true` to allow writes into **any** other custom model — the blanket form of the setting above.',
+      'Set to `true` to allow writes into **any** other custom model — the blanket form of `workspace.models`. ' +
+      'Each such write carries a one-line note naming the model it went into.',
     default: false,
   },
 
@@ -416,6 +504,21 @@ export const SETTINGS: Setting[] = [
     description:
       'Optional suffix appended to new object names (MyTableZZ with suffix "ZZ"). Most projects use only a prefix — ' +
       'leave empty unless your convention requires one.',
+  },
+  {
+    path: 'naming.labelPrefix',
+    env: 'EXTENSION_LABEL_PREFIX',
+    section: 'naming',
+    tier: 'advanced',
+    type: 'string',
+    label: 'Company word for labels',
+    description:
+      'The word your company puts in front of the labels of new security privileges, duties, roles and data ' +
+      'entities (`Contoso Rental journal maintain`), so users can tell them from standard ones. Not the object ' +
+      'prefix: that is a code, this is a word people read. Advisory only: the server never rewrites a label, it names ' +
+      'the word in `get_workspace_info` and warns when a create of one of those types has a label without it. ' +
+      'Empty = no advice, no warning.',
+    placeholder: 'Contoso',
   },
   {
     path: 'naming.extensionStyle',
@@ -559,6 +662,19 @@ export const SETTINGS: Setting[] = [
     default: true,
   },
   {
+    path: 'index.reindexChangedOnStartup',
+    env: 'REINDEX_CHANGED_ON_STARTUP',
+    section: 'index',
+    tier: 'advanced',
+    type: 'boolean',
+    label: 'Re-index changed custom models on start',
+    description:
+      'Shortly after start, re-index the files of the custom models of the workspace that changed while the server was ' +
+      'not running (a git pull, a branch switch, a Visual Studio session), in the background, as ' +
+      'update_symbol_index(model) does. Off = the index stays as it was until update_symbol_index runs.',
+    default: true,
+  },
+  {
     path: 'index.labelLanguages',
     env: 'LABEL_LANGUAGES',
     section: 'index',
@@ -568,12 +684,41 @@ export const SETTINGS: Setting[] = [
     description:
       'Comma-separated language codes, or `all` for every language shipped with the model. Each extra language ' +
       'multiplies the label table (~125 MB apiece) — indexing only the languages you actually ship keeps the ' +
-      'database small.',
+      'database small. `labels(action="create")` follows the same list: a translation for a language the label ' +
+      'file does not have yet is written only when it is listed here (or passed in `languages`), and a new label ' +
+      'file starts with every listed language.',
     // src/metadata/labelParser.ts reads this default straight off the registry:
     // it used to carry its own 'en-US,cs,sk,de' literal, so an unconfigured
     // build silently indexed four languages while this table promised one.
     default: ['en-US'],
     placeholder: 'en-US,cs,de',
+  },
+  {
+    path: 'index.binaryIsvModels',
+    env: 'BINARY_ISV_MODELS',
+    section: 'index',
+    tier: 'advanced',
+    type: 'list',
+    label: 'Binary ISV models to index (signatures only)',
+    description:
+      'ISV models shipped as compiled output only (bin\\*.dll, no object XML), as names or masks by module or ' +
+      'model name (`ContosoIsv*,!ContosoIsvDemo`). `d365fo-mcp index` then dumps them with BinaryModelExtractor ' +
+      '(Windows, built on first use with the .NET SDK) from the packages path and imports their signatures, ' +
+      'forms, security and labels after the normal extraction, so a full rebuild no longer drops them. ' +
+      'Empty = off. See docs/BINARY_ISV_MODELS.md.',
+    placeholder: 'ContosoIsv*',
+  },
+  {
+    path: 'index.binaryIsvDumpPath',
+    env: 'BINARY_ISV_DUMP_PATH',
+    section: 'index',
+    tier: 'advanced',
+    type: 'path',
+    label: 'Prepared binary ISV dump folder',
+    description:
+      'A folder written by BinaryModelExtractor on another Windows machine or in a pipeline. When set, ' +
+      '`d365fo-mcp index` imports it as it is instead of dumping on this machine, so it also works on Linux, ' +
+      'macOS and UDE. Relative paths resolve from the installation (or instance) directory.',
   },
   {
     path: 'index.dbPath',
@@ -621,6 +766,21 @@ export const SETTINGS: Setting[] = [
     label: 'Extracted XML folder',
     description: 'Working folder for the XML dumped during extraction, before it is loaded into the database.',
     default: './extracted-metadata',
+  },
+  {
+    path: 'index.storeObjectSource',
+    env: 'STORE_OBJECT_SOURCE',
+    section: 'index',
+    tier: 'advanced',
+    type: 'boolean',
+    label: 'Store object XML in the index',
+    description:
+      'Keeps a copy of every object\'s original XML in the extracted JSON and, gzipped, in the database ' +
+      '(object_source), so a server without the AOT files (a shared or Azure deployment) can still read objects. ' +
+      'A server that has the metadata folders on disk reads the files themselves and does not need the copy; ' +
+      'turning it off saves about 2 GB of extracted JSON and 0.4 GB of database per full standard + custom index. ' +
+      'Takes effect at the next index build; a full rebuild (extractMode "all") removes copies already stored.',
+    default: true,
   },
   {
     path: 'index.bpCatalogPath',
@@ -695,15 +855,15 @@ export const SETTINGS: Setting[] = [
     type: 'enum',
     label: 'Tool profile',
     description:
-      'How many tools this server advertises. "full" publishes all 22 (axdb_sql and trace_d365fo only once configured). "core" publishes only the plan → discover → ' +
-      'write → build → verify loop (17 tools) and leaves out the specialist ones (extension_info, analyze_code, ' +
+      'How many tools this server advertises. "full" publishes all 23 (axdb_sql, trace_d365fo and tfvc only once configured). "core" publishes only the plan → discover → ' +
+      'write → build → verify loop (18 tools) and leaves out the specialist ones (extension_info, analyze_code, ' +
       'validate_code, security_info, run_systest_class). Worth switching ' +
       'when the workspace runs several MCP servers at once: hosts stop sending the tool catalogue inline past a ' +
       'limit (VS Code: ~100 tools) and make the model search for tools first, which costs a round trip per tool.',
     default: 'full',
     choices: [
-      { value: 'full', hint: 'all 22 tools' },
-      { value: 'core', hint: '17-tool create-and-build loop' },
+      { value: 'full', hint: 'all 23 tools' },
+      { value: 'core', hint: '18-tool create-and-build loop' },
     ],
   },
   {
@@ -841,8 +1001,8 @@ export const SETTINGS: Setting[] = [
     tier: 'advanced',
     type: 'int',
     label: 'SQLite read connections',
-    description: 'Parallel read connections to the index (clamped 1–8). More helps concurrent searches on fast disks.',
-    default: 3,
+    description: 'Read connections to the index (clamped 1–8). One is right for the server: reads run one at a time, and the 128 MB page cache is split across the connections.',
+    default: 1,
   },
   {
     path: 'server.operationLockTimeoutMs',
@@ -982,6 +1142,17 @@ export const SETTINGS: Setting[] = [
     label: 'Max restarts per minute',
     description: 'Circuit breaker: after this many respawns within 60 s the server stops trying.',
     default: 3,
+  },
+  {
+    path: 'bridge.platformCheckMs',
+    env: 'BRIDGE_PLATFORM_CHECK_MS',
+    section: 'bridge',
+    tier: 'advanced',
+    type: 'int',
+    label: 'Platform check interval (ms)',
+    description:
+      'How often, at most, a bridge call checks whether the platform changed (a new XPP config, or a junction moved to a newer platform folder) and restarts the bridge on it. 0 = off.',
+    default: 60000,
   },
   {
     path: 'bridge.exePath',
@@ -1139,6 +1310,8 @@ export const SETTINGS: Setting[] = [
   ...SQL_SETTINGS,
   // ── trace ────────────────────────────────────────────────────────────────
   ...TRACE_SETTINGS,
+  // ── tfvc ─────────────────────────────────────────────────────────────────
+  ...TFVC_SETTINGS,
 ];
 
 const BY_PATH = new Map(SETTINGS.flatMap(s => (s.path ? [[s.path, s] as const] : [])));

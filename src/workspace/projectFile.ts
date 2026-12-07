@@ -13,19 +13,23 @@
 
 import * as fs from 'fs/promises';
 import * as path from 'path';
-import { Parser, Builder } from '../utils/xml.js';
+import { Parser } from '../utils/xml.js';
 // The per-file mutex from the atomic-write work — same semantics as the private
 // withProjectFileLock this used to carry, so the second copy is retired rather
 // than moved along with the classes.
 import { withFileLock } from '../utils/atomicFileWrite.js';
-import { detectEol, withEol } from '../utils/eolUtils.js';
+import { detectEol } from '../utils/eolUtils.js';
+import {
+  insertProjectItem, listProjectIncludes, listRawProjectIncludes, removeProjectItems, type Eol, type ProjectItemSpec,
+} from './rnrprojText.js';
 import { recordCreatedProjectFolder, takeCreatedProjectFolder } from './createdArtifactLedger.js';
 import {
   axFolderForObjectType, resolveMembership, projectDisplayName, includeKey, normalizeInclude,
-  type Membership,
+  labelLanguagesInIncludes, keepsInOwnerProject, type Membership,
 } from './projectMembership.js';
 import { getConfigManager } from '../utils/configManager.js';
 import { assertProjectPathAllowed } from '../utils/pathContainment.js';
+import { resolveProjectForModel, describeProjectMismatch, type ProjectForModel } from './workspaceModels.js';
 
 /**
  * Register a file that is already on disk into the ACTIVE project, whenever the
@@ -62,6 +66,12 @@ import { assertProjectPathAllowed } from '../utils/pathContainment.js';
  * bailed before its addToProject block, and modify's flag defaulted off against
  * a wire schema telling the caller to keep the default.
  *
+ * The project is one of the object's OWN model. `requestedProjectPath` (the
+ * active project, or the caller's) is used when it builds that model. When it
+ * builds another one, the object goes to its own model's project instead, or to
+ * none: an object of the test model added to the main model's project broke that
+ * project's build, and that is what every write into a second model did (#1332).
+ *
  * Returns the line to append to the tool's response, or '' when there is
  * nothing worth saying. Never throws: the write it comments on has already
  * succeeded, and an unreadable project must not turn that into a failure.
@@ -70,9 +80,21 @@ export async function registerFileInActiveProject(
   objectType: string,
   objectName: string,
   modelName: string | undefined,
-  projectPath: string | undefined,
+  requestedProjectPath: string | undefined,
 ): Promise<string> {
   const axFolder = axFolderForObjectType(objectType);
+
+  let routed: ProjectForModel;
+  try {
+    routed = await resolveProjectForModel(modelName, requestedProjectPath, getConfigManager());
+  } catch {
+    routed = { projectPath: requestedProjectPath, rerouted: false, ambiguous: [] };
+  }
+  const projectPath = routed.projectPath;
+  // How to name the project in the reply: "the active project" only when it is.
+  const target = (p: string) => routed.rerouted
+    ? `${projectDisplayName(p)}, the project of model "${modelName}"`
+    : `the active project ${projectDisplayName(p)}`;
 
   let membership: Membership;
   try {
@@ -90,7 +112,15 @@ export async function registerFileInActiveProject(
   // config gap the caller cannot fix mid-task, and it is the same silence
   // renderMembership keeps: the loud cases only mean something when the quiet
   // ones stay quiet.
-  if (membership.status === 'active' || membership.status === 'unknown') return '';
+  // The exception: the active project builds another model and no project of
+  // this one was found. That is a fact about THIS write, not a standing config
+  // gap, and staying quiet would read as "registered".
+  const mismatchNote = routed.mismatch && !projectPath
+    ? `\n\n⚠️ \`${axFolder}\\${objectName}\` was ${describeProjectMismatch(modelName ?? '', routed)}. ` +
+      `It still compiles: xppc builds the whole model folder.`
+    : '';
+  if (membership.status === 'active') return '';
+  if (membership.status === 'unknown') return mismatchNote;
 
   // Registered elsewhere but not here. Still add it — see the note above — and
   // name the sibling so the agent knows the entry it just made is a second
@@ -104,18 +134,25 @@ export async function registerFileInActiveProject(
     // it compiles either way (xppc builds the whole model folder), but a
     // sibling project already shows it in Visual Studio.
     if (alsoIn) return '';
+    if (mismatchNote) return mismatchNote;
     return `\n\n⚠️ No project of model "${modelName ?? '(unknown)'}" references \`${axFolder}\\${objectName}\`, ` +
       `and no active projectPath is configured to add it to. It still compiles (xppc builds the whole model folder), ` +
       `but no project shows it in Visual Studio.`;
+  }
+  // D365FO_PROJECT_MEMBERSHIP=owner: one project already owns it, so leave it there.
+  if (keepsInOwnerProject(membership)) {
+    return `\n\nℹ️ Left in ${alsoIn}, the one project that references it ` +
+      `(D365FO_PROJECT_MEMBERSHIP=owner) — not added to ${target(projectPath)}.`;
   }
   try {
     const added = await new ProjectFileManager({ withinSolutionRoots: true }).addToProject(projectPath, objectType, objectName, '');
     if (!added) return '';
     const reload = `Right-click the project → Reload Project if VS is open.`;
     return alsoIn
-      ? `\n\n✅ Added to the active project ${projectDisplayName(projectPath)} (also referenced by ${alsoIn} — ` +
+      ? `\n\n✅ Added to ${target(projectPath)} (also referenced by ${alsoIn} — ` +
         `an element may belong to several projects of a model; it still compiles once). ${reload}`
-      : `\n\n✅ The file was on disk but in no project of this model — added it to ${projectDisplayName(projectPath)}. ` +
+      : `\n\n✅ The file was on disk but in no project of this model — added it to ` +
+        `${routed.rerouted ? target(projectPath) : projectDisplayName(projectPath)}. ` +
         reload;
   } catch (e: any) {
     return `\n\n⚠️ Could not add \`${axFolder}\\${objectName}\` to ` +
@@ -124,21 +161,20 @@ export async function registerFileInActiveProject(
 }
 
 /**
- * A parsed `<Content>` / `<Folder>` node's Include in the one comparable form.
- *
- * normalizeInclude is the shared definition (see projectMembership.ts), so this
- * side and the membership side can never disagree about whether a project lists
- * an item. Returns '' for a node without an Include, which matches no key.
- *
- * Every duplicate check and every removal in this file goes through it. Comparing
- * the raw attribute with `===` is what let a differently-cased include read as
- * absent: `addToProject` then wrote a SECOND item for the same element (MSBuild
- * fails the build on duplicate items, and VS shows the object twice), while
- * `removeFromProject` reported it as not there.
+ * A `<Folder Include>` in the one comparable form: normalised like every other
+ * include, and without its trailing backslash. Visual Studio writes `Classes\`,
+ * but a hand-edited project may say `Classes`. Both are the same folder, and
+ * comparing them as different strings added a second `Classes\` entry next to
+ * the hand-written one.
  */
-function normalizedInclude(node: any): string {
-  const inc = node?.$?.Include;
-  return typeof inc === 'string' ? normalizeInclude(inc) : '';
+function folderKey(include: string): string {
+  return normalizeInclude(include).replace(/\\+$/, '');
+}
+
+/** Whether the project already lists the folder `include`, however its backslash is written. */
+function hasFolder(text: string, include: string): boolean {
+  const wanted = folderKey(include);
+  return listProjectIncludes(text, 'Folder').some(inc => folderKey(inc) === wanted);
 }
 
 /**
@@ -238,9 +274,37 @@ export class ProjectFileFinder {
 /**
  * Visual Studio Project (.rnrproj) Manipulator
  */
+/**
+ * Run a .rnrproj read or write, retrying while Visual Studio or another process
+ * holds the file (EBUSY / EPERM / EACCES), with the same back-off as the inline
+ * loops of the other project writers.
+ */
+async function retryWhileLocked<T>(op: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await op();
+    } catch (err: any) {
+      if ((err?.code === 'EBUSY' || err?.code === 'EPERM' || err?.code === 'EACCES') && attempt < 4) {
+        await new Promise(r => setTimeout(r, 300 * (attempt + 1)));
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+/** `System.Security, Version=…` → `system.security`: how a <Reference> is told apart. */
+function assemblySimpleName(assembly: string): string {
+  return assembly.split(',')[0].trim().toLowerCase();
+}
+
+/** A simple assembly name, or a full one (Name, Version=…, Culture=…, PublicKeyToken=…). */
+export function isValidAssemblyReference(assembly: string): boolean {
+  return /^[A-Za-z_][\w.]*(\s*,\s*[\w.]+=[\w.*-]+)*$/.test(assembly);
+}
+
 export class ProjectFileManager {
   private parser: Parser;
-  private builder: Builder;
   private readonly withinSolutionRoots: boolean;
 
   /**
@@ -256,10 +320,6 @@ export class ProjectFileManager {
       explicitArray: false,
       mergeAttrs: false,
       trim: true,
-    });
-    this.builder = new Builder({
-      xmldec: { version: '1.0', encoding: 'utf-8' },
-      renderOpts: { pretty: true, indent: '  ' },
     });
   }
 
@@ -345,98 +405,42 @@ export class ProjectFileManager {
     return withFileLock(projectPath, () => this._addToProjectLocked(projectPath, objectType, objectName));
   }
 
+  /**
+   * Read the project, apply `edit` to its text, and write the result back when
+   * `edit` changed something.
+   *
+   * The edit sees the text without its BOM and gets the file's own line ending;
+   * the BOM is put back on write. Everything `edit` does not touch is written back
+   * byte for byte (see rnrprojText.ts for why the xml2js Builder is no longer
+   * used here). xml2js still parses the file first, so a project it cannot read
+   * is refused before anything is written, as it was.
+   *
+   * Visual Studio holds the .rnrproj open, so a locked read or write is retried.
+   */
+  private async editProjectText(
+    projectPath: string,
+    edit: (body: string, eol: Eol) => string | null,
+  ): Promise<boolean> {
+    const raw = await retryWhileLocked(() => fs.readFile(projectPath, 'utf-8'));
+    const hadBom = raw.charCodeAt(0) === 0xFEFF;
+    const body = hadBom ? raw.slice(1) : raw;
+    const project = await this.parser.parseStringPromise(body);
+    if (!project?.Project) throw new Error('Invalid .rnrproj file structure');
+
+    const updated = edit(body, detectEol(body));
+    if (updated === null || updated === body) return false;
+    await retryWhileLocked(() => fs.writeFile(projectPath, hadBom ? '﻿' + updated : updated, 'utf-8'));
+    return true;
+  }
+
   private async _addToProjectLocked(
     projectPath: string,
     objectType: string,
     objectName: string
   ): Promise<boolean> {
-    // Read project file (with retry for transient VS file locks)
-    let projectXml = '';
-    for (let attempt = 0; attempt < 5; attempt++) {
-      try {
-        projectXml = await fs.readFile(projectPath, 'utf-8');
-        break;
-      } catch (err: any) {
-        if ((err.code === 'EBUSY' || err.code === 'EPERM' || err.code === 'EACCES') && attempt < 4) {
-          await new Promise(r => setTimeout(r, 300 * (attempt + 1)));
-          continue;
-        }
-        throw err;
-      }
-    }
-    // Strip UTF-8 BOM if present (VS writes BOM; Node fs.readFile keeps it)
-    let hadBom = false;
-    if (projectXml.charCodeAt(0) === 0xFEFF) {
-      projectXml = projectXml.slice(1);
-      hadBom = true;
-    }
-    const project = await this.parser.parseStringPromise(projectXml);
-
-    // Ensure project structure exists
-    if (!project.Project) {
-      throw new Error('Invalid .rnrproj file structure');
-    }
-
-    // Initialize ItemGroup if not exists — insert BEFORE Import elements
-    // so MSBuild/VS sees items before targets (xml2js preserves JS key order)
-    if (!project.Project.ItemGroup) {
-      const { Import, ...rest } = project.Project;
-      project.Project = { ...rest, ItemGroup: [{ Folder: [] }, { Content: [] }] };
-      if (Import) {
-        project.Project.Import = Import;
-      }
-    }
-
-    // Convert to array if single ItemGroup
-    if (!Array.isArray(project.Project.ItemGroup)) {
-      project.Project.ItemGroup = [project.Project.ItemGroup];
-    }
-
-    // Find or create Folder ItemGroup
-    let folderGroup = project.Project.ItemGroup.find(
-      (group: any) => group.Folder !== undefined
-    );
-    if (!folderGroup) {
-      folderGroup = { Folder: [] };
-      project.Project.ItemGroup.push(folderGroup);
-    }
-
-    // Find or create Content ItemGroup
-    let contentGroup = project.Project.ItemGroup.find(
-      (group: any) => group.Content !== undefined
-    );
-    if (!contentGroup) {
-      contentGroup = { Content: [] };
-      project.Project.ItemGroup.push(contentGroup);
-    }
-
-    // Ensure arrays
-    if (!Array.isArray(folderGroup.Folder)) {
-      folderGroup.Folder = folderGroup.Folder ? [folderGroup.Folder] : [];
-    }
-    if (!Array.isArray(contentGroup.Content)) {
-      contentGroup.Content = contentGroup.Content ? [contentGroup.Content] : [];
-    }
-
     // Get folder names for project organization
     const displayFolderName = this.getFolderName(objectType);
     const axFolderPrefix = this.getAxFolderPrefix(objectType);
-
-    // Add folder if not exists (uses friendly display name, e.g. "Classes\")
-    // A folder already there under another spelling must not be added again —
-    // and must not be recorded as ours, or the ledger would let a later remove
-    // prune an entry this session did not create.
-    const folderKey = normalizeInclude(`${displayFolderName}\\`);
-    const folderExists = folderGroup.Folder.some(
-      (folder: any) => normalizedInclude(folder) === folderKey
-    );
-    if (!folderExists) {
-      folderGroup.Folder.push({
-        $: { Include: `${displayFolderName}\\` },
-      });
-      // Only an entry WE added may be pruned again on undo — see the ledger.
-      recordCreatedProjectFolder(projectPath, displayFolderName);
-    }
 
     // D365FO .rnrproj standard:
     //   Content Include = AxClass\ObjectName  (Ax prefix, NO .xml extension)
@@ -444,55 +448,70 @@ export class ProjectFileManager {
     const contentInclude = `${axFolderPrefix}\\${objectName}`;
     const linkPath = `${displayFolderName}\\${objectName}`;
 
-    // Check if file already in project. Case-insensitively and `.xml`-tolerantly:
-    // VS resolves `AxForm\Foo`, `axform\foo` and `AxForm\Foo.xml` to one item, so
-    // an exact comparison here reads an existing entry as absent and writes a
-    // second one for the same element — a duplicate MSBuild fails the build over.
-    const contentKey = normalizeInclude(contentInclude);
-    const fileExists = contentGroup.Content.some(
-      (content: any) => normalizedInclude(content) === contentKey
-    );
-
-    if (fileExists) {
-      console.error(
-        `[ProjectFileManager] File ${objectName} is already in the project - skipping`
-      );
-      return false; // File already exists in project
-    }
-
-    // Add file reference
-    contentGroup.Content.push({
-      $: { Include: contentInclude },
-      SubType: 'Content',
-      Name: objectName,
-      Link: linkPath,
-    });
-
-    console.error(
-      `[ProjectFileManager] Added file reference to project, Content items: ${contentGroup.Content.length}`
-    );
-
-    // Write back to project file (with retry for transient VS file locks)
-    const updatedXml = this.builder.buildObject(project);
-    // Restore UTF-8 BOM if the original file had one (VS 2022 writes .rnrproj with BOM)
-    // VS writes .rnrproj with CRLF; xml2js emits LF, which would rewrite every line.
-    const eolXml = withEol(updatedXml, detectEol(projectXml));
-    const output = hadBom ? '\uFEFF' + eolXml : eolXml;
-    for (let attempt = 0; attempt < 5; attempt++) {
-      try {
-        await fs.writeFile(projectPath, output, 'utf-8');
-        break;
-      } catch (err: any) {
-        if ((err.code === 'EBUSY' || err.code === 'EPERM' || err.code === 'EACCES') && attempt < 4) {
-          await new Promise(r => setTimeout(r, 300 * (attempt + 1)));
-          continue;
-        }
-        throw err;
+    let folderAdded = false;
+    const written = await this.editProjectText(projectPath, (body, eol) => {
+      // Check if file already in project. Case-insensitively and `.xml`-tolerantly:
+      // VS resolves `AxForm\Foo`, `axform\foo` and `AxForm\Foo.xml` to one item, so
+      // an exact comparison here reads an existing entry as absent and writes a
+      // second one for the same element — a duplicate MSBuild fails the build over.
+      if (listProjectIncludes(body, 'Content').includes(normalizeInclude(contentInclude))) {
+        console.error(`[ProjectFileManager] File ${objectName} is already in the project - skipping`);
+        return null;
       }
-    }
 
-    console.error(`[ProjectFileManager] Project file saved successfully`);
+      // Add folder if not exists (uses friendly display name, e.g. "Classes\")
+      // A folder already there under another spelling must not be added again —
+      // and must not be recorded as ours, or the ledger would let a later remove
+      // prune an entry this session did not create.
+      let text = body;
+      const folderInclude = `${displayFolderName}\\`;
+      if (!hasFolder(text, folderInclude)) {
+        text = insertProjectItem(text, { type: 'Folder', include: folderInclude, metadata: [] }, eol);
+        folderAdded = true;
+      }
+
+      return insertProjectItem(text, {
+        type: 'Content',
+        include: contentInclude,
+        metadata: [['SubType', 'Content'], ['Name', objectName], ['Link', linkPath]],
+      }, eol);
+    });
+    if (!written) return false;
+
+    // Only an entry WE added may be pruned again on undo — see the ledger.
+    if (folderAdded) recordCreatedProjectFolder(projectPath, displayFolderName);
+    console.error(`[ProjectFileManager] Added ${contentInclude} to ${path.basename(projectPath)}`);
     return true; // File successfully added
+  }
+
+  /**
+   * Add `<Reference Include="<assembly>" />` — a .NET assembly reference such as
+   * `System.Security` — to the project. A reference is identified by its simple
+   * name (what precedes the first comma of a full assembly name), compared
+   * case-insensitively: `System.Security` is already there when the project
+   * lists `System.Security, Version=4.0.0.0, …`. Returns false when it is.
+   */
+  async addReferenceToProject(projectPath: string, assembly: string): Promise<boolean> {
+    await this.assertWithinRoots(projectPath);
+    return withFileLock(projectPath, async () => {
+      const key = assemblySimpleName(assembly);
+      return this.editProjectText(projectPath, (body, eol) =>
+        listProjectIncludes(body, 'Reference').some(inc => assemblySimpleName(inc) === key)
+          ? null
+          : insertProjectItem(body, { type: 'Reference', include: assembly, metadata: [] }, eol));
+    });
+  }
+
+  /** Reverse of {@link addReferenceToProject}: every `<Reference>` of that simple name. False when none. */
+  async removeReferenceFromProject(projectPath: string, assembly: string): Promise<boolean> {
+    await this.assertWithinRoots(projectPath);
+    return withFileLock(projectPath, async () => {
+      const key = assemblySimpleName(assembly);
+      return this.editProjectText(projectPath, (body) => {
+        const r = removeProjectItems(body, 'Reference', inc => assemblySimpleName(inc) === key);
+        return r.removed === 0 ? null : r.text;
+      });
+    });
   }
 
   /**
@@ -517,31 +536,6 @@ export class ProjectFileManager {
     objectType: string,
     objectName: string,
   ): Promise<boolean> {
-    let projectXml = '';
-    for (let attempt = 0; attempt < 5; attempt++) {
-      try {
-        projectXml = await fs.readFile(projectPath, 'utf-8');
-        break;
-      } catch (err: any) {
-        if ((err.code === 'EBUSY' || err.code === 'EPERM' || err.code === 'EACCES') && attempt < 4) {
-          await new Promise(r => setTimeout(r, 300 * (attempt + 1)));
-          continue;
-        }
-        throw err;
-      }
-    }
-    let hadBom = false;
-    if (projectXml.charCodeAt(0) === 0xFEFF) {
-      projectXml = projectXml.slice(1);
-      hadBom = true;
-    }
-    const project = await this.parser.parseStringPromise(projectXml);
-    if (!project.Project || !project.Project.ItemGroup) return false;
-
-    const itemGroups = Array.isArray(project.Project.ItemGroup)
-      ? project.Project.ItemGroup
-      : [project.Project.ItemGroup];
-
     const displayFolderName = this.getFolderName(objectType);
     const axFolderPrefix = this.getAxFolderPrefix(objectType);
     // Compared through includeKey, NOT as a literal string. resolveMembership
@@ -555,59 +549,104 @@ export class ProjectFileManager {
     // neither may we.
     const wantedKey = includeKey(axFolderPrefix, objectName);
 
-    let removed = false;
-    for (const group of itemGroups) {
-      if (group.Content === undefined) continue;
-      const contents = Array.isArray(group.Content) ? group.Content : [group.Content];
-      const kept = contents.filter((c: any) => normalizedInclude(c) !== wantedKey);
-      if (kept.length !== contents.length) {
-        removed = true;
-        group.Content = kept;
-      }
-    }
+    const written = await this.editProjectText(projectPath, (body) => {
+      const content = removeProjectItems(body, 'Content', inc => inc === wantedKey);
+      if (content.removed === 0) return null;
 
-    if (!removed) return false;
-
-    // Drop the "<Type>\" folder entry only when THIS session added it and no
-    // remaining Content of this AOT type references it. Both conditions matter:
-    // the second protects folders still hosting siblings, the first protects
-    // orphan entries that were in the project before we touched it.
-    const weAddedFolder = takeCreatedProjectFolder(projectPath, displayFolderName);
-    const stillUsesFolder = itemGroups.some((group: any) => {
-      if (group.Content === undefined) return false;
-      const contents = Array.isArray(group.Content) ? group.Content : [group.Content];
+      // Drop the "<Type>\" folder entry only when THIS session added it and no
+      // remaining Content of this AOT type references it. Both conditions matter:
+      // the second protects folders still hosting siblings, the first protects
+      // orphan entries that were in the project before we touched it.
+      const weAddedFolder = takeCreatedProjectFolder(projectPath, displayFolderName);
       // Same normalisation as the removal above: a sibling spelled `axform\Other`
       // still occupies the folder, and pruning the folder entry out from under it
       // is the same silent breakage one level up.
-      return contents.some((c: any) => normalizedInclude(c).startsWith(`${axFolderPrefix.toLowerCase()}\\`));
+      const stillUsesFolder = listProjectIncludes(content.text, 'Content')
+        .some(inc => inc.startsWith(`${axFolderPrefix.toLowerCase()}\\`));
+      if (!weAddedFolder || stillUsesFolder) return content.text;
+      const wantedFolder = folderKey(displayFolderName);
+      return removeProjectItems(content.text, 'Folder', inc => folderKey(inc) === wantedFolder).text;
     });
-    if (weAddedFolder && !stillUsesFolder) {
-      for (const group of itemGroups) {
-        if (group.Folder === undefined) continue;
-        const folders = Array.isArray(group.Folder) ? group.Folder : [group.Folder];
-        const folderKey = normalizeInclude(`${displayFolderName}\\`);
-        group.Folder = folders.filter((f: any) => normalizedInclude(f) !== folderKey);
-      }
-    }
+    if (written) console.error(`[ProjectFileManager] Removed '${objectName}' from project ${path.basename(projectPath)}`);
+    return written;
+  }
 
-    const updatedXml = this.builder.buildObject(project);
-    // VS writes .rnrproj with CRLF; xml2js emits LF, which would rewrite every line.
-    const eolXml = withEol(updatedXml, detectEol(projectXml));
-    const output = hadBom ? '\uFEFF' + eolXml : eolXml;
-    for (let attempt = 0; attempt < 5; attempt++) {
-      try {
-        await fs.writeFile(projectPath, output, 'utf-8');
-        break;
-      } catch (err: any) {
-        if ((err.code === 'EBUSY' || err.code === 'EPERM' || err.code === 'EACCES') && attempt < 4) {
-          await new Promise(r => setTimeout(r, 300 * (attempt + 1)));
-          continue;
+  /**
+   * Remove the Content entry whose Include is exactly `include` (compared like every
+   * other include, see normalizeInclude). For entries that are not `<AOT folder>\<name>`
+   * — a label file's `AxLabelFile\<File>_<lang>` descriptor and its
+   * `<File>.<lang>.label.txt` resource — which removeFromProject cannot address.
+   * Folder entries are left alone. Returns true when an entry was removed.
+   */
+  async removeIncludeFromProject(projectPath: string, include: string): Promise<boolean> {
+    await this.assertWithinRoots(projectPath);
+    return withFileLock(projectPath, async () => {
+      const wanted = normalizeInclude(include);
+      const written = await this.editProjectText(projectPath, (body) => {
+        const result = removeProjectItems(body, 'Content', inc => inc === wanted);
+        return result.removed === 0 ? null : result.text;
+      });
+      if (written) console.error(`[ProjectFileManager] Removed '${include}' from project ${path.basename(projectPath)}`);
+      return written;
+    });
+  }
+
+  /**
+   * Reverse of {@link addLabelToProject}: remove, per language, the
+   * `AxLabelFile\{id}_{lang}` descriptor entry and its `{id}.{lang}.label.txt`
+   * resource entry (matched by name or by a DependentUpon on a removed
+   * descriptor). `languages` limits it to those languages (any case); without it
+   * every language the project lists goes. The "Label Files\" folder entry and
+   * the files on disk are left alone. Returns the languages removed, as spelled
+   * in the project.
+   */
+  async removeLabelFromProject(projectPath: string, labelFileId: string, languages?: string[]): Promise<string[]> {
+    await this.assertWithinRoots(projectPath);
+    return withFileLock(projectPath, async () => {
+      const only = languages?.length ? new Set(languages.map(l => l.toLowerCase())) : undefined;
+      const wantedLang = (lang: string) => !only || only.has(lang.toLowerCase());
+      // `<id>.<lang>.label.txt`, the id compared literally and the language captured.
+      const resourceLang = (include: string): string | undefined => {
+        const fileName = include.split(/[\\/]/).pop() ?? '';
+        const prefix = `${labelFileId}.`.toLowerCase();
+        const suffix = '.label.txt';
+        const lower = fileName.toLowerCase();
+        if (!lower.startsWith(prefix) || !lower.endsWith(suffix)) return undefined;
+        const lang = fileName.slice(prefix.length, -suffix.length);
+        return lang && !/[.\\/]/.test(lang) ? lang : undefined;
+      };
+      // Languages as spelled in the project, keyed by lower case.
+      const langs = new Map<string, string>();
+      const note = (lang: string) => { if (!langs.has(lang.toLowerCase())) langs.set(lang.toLowerCase(), lang); };
+
+      const written = await this.editProjectText(projectPath, (body) => {
+        // Includes come back normalised (lower case), so the language is spelled by
+        // the project's own include, read from the raw attribute below.
+        let text = body;
+        for (const raw of listRawProjectIncludes(body, 'Content')) {
+          const descriptor = labelLanguagesInIncludes([raw], labelFileId)[0];
+          if (descriptor && wantedLang(descriptor)) note(descriptor);
+          else {
+            const resource = resourceLang(raw);
+            if (resource && wantedLang(resource)) note(resource);
+          }
         }
-        throw err;
-      }
-    }
-    console.error(`[ProjectFileManager] Removed '${objectName}' from project ${path.basename(projectPath)}`);
-    return true;
+        const descriptorWanted = (inc: string) => {
+          const lang = labelLanguagesInIncludes([inc], labelFileId)[0];
+          return !!lang && wantedLang(lang);
+        };
+        text = removeProjectItems(text, 'Content', inc => descriptorWanted(inc)).text;
+        const resources = removeProjectItems(text, 'Content', inc => {
+          const lang = resourceLang(inc);
+          return !!lang && wantedLang(lang);
+        });
+        return resources.text === body ? null : resources.text;
+      });
+      if (!written) return [];
+      console.error(`[ProjectFileManager] Removed label file '${labelFileId}' (${[...langs.values()].join(', ')}) ` +
+        `from project ${path.basename(projectPath)}`);
+      return [...langs.values()];
+    });
   }
 
   /**
@@ -615,7 +654,7 @@ export class ProjectFileManager {
    * Each language needs TWO entries:
    *   1. AxLabelFile descriptor:   Include="AxLabelFile\{id}_{lang}"  Link="Label Files\{id}_{lang}"
    *   2. LabelResources .label.txt: Include="{id}.{lang}.label.txt"  DependentUpon="AxLabelFile\{id}_{lang}"
-   * Both are added inside a single file-lock + parse/write cycle for efficiency.
+   * Both are added inside a single file-lock + read/write cycle for efficiency.
    * Returns the list of descriptor names that were newly added.
    */
   async addLabelToProject(
@@ -633,120 +672,58 @@ export class ProjectFileManager {
     labelFileId: string,
     languages: string[],
   ): Promise<string[]> {
-    // Read project file (with retry for transient VS file locks)
-    let projectXml = '';
-    for (let attempt = 0; attempt < 5; attempt++) {
-      try {
-        projectXml = await fs.readFile(projectPath, 'utf-8');
-        break;
-      } catch (err: any) {
-        if ((err.code === 'EBUSY' || err.code === 'EPERM' || err.code === 'EACCES') && attempt < 4) {
-          await new Promise(r => setTimeout(r, 300 * (attempt + 1)));
-          continue;
-        }
-        throw err;
-      }
-    }
-    let hadBom = false;
-    if (projectXml.charCodeAt(0) === 0xFEFF) {
-      projectXml = projectXml.slice(1);
-      hadBom = true;
-    }
-    const project = await this.parser.parseStringPromise(projectXml);
-    if (!project.Project) throw new Error('Invalid .rnrproj file structure');
-
-    // Ensure ItemGroup structure
-    if (!project.Project.ItemGroup) {
-      const { Import, ...rest } = project.Project;
-      project.Project = { ...rest, ItemGroup: [{ Folder: [] }, { Content: [] }] };
-      if (Import) project.Project.Import = Import;
-    }
-    if (!Array.isArray(project.Project.ItemGroup)) {
-      project.Project.ItemGroup = [project.Project.ItemGroup];
-    }
-
-    let folderGroup = project.Project.ItemGroup.find((g: any) => g.Folder !== undefined);
-    if (!folderGroup) { folderGroup = { Folder: [] }; project.Project.ItemGroup.push(folderGroup); }
-
-    let contentGroup = project.Project.ItemGroup.find((g: any) => g.Content !== undefined);
-    if (!contentGroup) { contentGroup = { Content: [] }; project.Project.ItemGroup.push(contentGroup); }
-
-    if (!Array.isArray(folderGroup.Folder)) folderGroup.Folder = folderGroup.Folder ? [folderGroup.Folder] : [];
-    if (!Array.isArray(contentGroup.Content)) contentGroup.Content = contentGroup.Content ? [contentGroup.Content] : [];
-
-    // Ensure "Label Files\" folder entry
-    const labelFolderKey = normalizeInclude('Label Files\\');
-    const folderExists = folderGroup.Folder.some(
-      (f: any) => normalizedInclude(f) === labelFolderKey
-    );
-    if (!folderExists) {
-      folderGroup.Folder.push({ $: { Include: 'Label Files\\' } });
-    }
-
     const added: string[] = [];
-    let newEntries = 0;
-    // Keyed like every other include comparison: a label file whose descriptor is
-    // already listed as `AxLabelFile\Foo_EN-US` must not get a second entry under
-    // `AxLabelFile\Foo_en-US`. Language tags are exactly where casing drifts.
-    const existingIncludes = new Set<string>(
-      contentGroup.Content.map((c: any) => normalizedInclude(c)).filter(Boolean)
-    );
+    const written = await this.editProjectText(projectPath, (body, eol) => {
+      // Keyed like every other include comparison: a label file whose descriptor is
+      // already listed as `AxLabelFile\Foo_EN-US` must not get a second entry under
+      // `AxLabelFile\Foo_en-US`. Language tags are exactly where casing drifts.
+      const existingIncludes = new Set<string>(listProjectIncludes(body, 'Content'));
+      const entries: ProjectItemSpec[] = [];
 
-    for (const lang of languages) {
-      const descriptorName = `${labelFileId}_${lang}`;
-      const descriptorInclude = `AxLabelFile\\${descriptorName}`;
-      const resourceFileName = `${labelFileId}.${lang}.label.txt`;
+      for (const lang of languages) {
+        const descriptorName = `${labelFileId}_${lang}`;
+        const descriptorInclude = `AxLabelFile\\${descriptorName}`;
+        const resourceFileName = `${labelFileId}.${lang}.label.txt`;
 
-      // 1. AxLabelFile descriptor entry
-      if (!existingIncludes.has(normalizeInclude(descriptorInclude))) {
-        contentGroup.Content.push({
-          $: { Include: descriptorInclude },
-          SubType: 'Content',
-          Name: descriptorName,
-          Link: `Label Files\\${descriptorName}`,
-        });
-        existingIncludes.add(normalizeInclude(descriptorInclude));
-        added.push(descriptorName);
-        newEntries++;
-      }
-
-      // 2. LabelResources .label.txt entry with DependentUpon
-      if (!existingIncludes.has(normalizeInclude(resourceFileName))) {
-        contentGroup.Content.push({
-          $: { Include: resourceFileName },
-          SubType: 'Content',
-          Name: resourceFileName,
-          DependentUpon: descriptorInclude,
-        });
-        existingIncludes.add(normalizeInclude(resourceFileName));
-        newEntries++;
-      }
-    }
-
-    if (newEntries === 0) {
-      console.error(`[ProjectFileManager] All label entries already in project — skipping write`);
-      return added;
-    }
-
-    // Write back
-    const updatedXml = this.builder.buildObject(project);
-    // VS writes .rnrproj with CRLF; xml2js emits LF, which would rewrite every line.
-    const eolXml = withEol(updatedXml, detectEol(projectXml));
-    const output = hadBom ? '\uFEFF' + eolXml : eolXml;
-    for (let attempt = 0; attempt < 5; attempt++) {
-      try {
-        await fs.writeFile(projectPath, output, 'utf-8');
-        break;
-      } catch (err: any) {
-        if ((err.code === 'EBUSY' || err.code === 'EPERM' || err.code === 'EACCES') && attempt < 4) {
-          await new Promise(r => setTimeout(r, 300 * (attempt + 1)));
-          continue;
+        // 1. AxLabelFile descriptor entry
+        if (!existingIncludes.has(normalizeInclude(descriptorInclude))) {
+          entries.push({
+            type: 'Content',
+            include: descriptorInclude,
+            metadata: [['SubType', 'Content'], ['Name', descriptorName], ['Link', `Label Files\\${descriptorName}`]],
+          });
+          existingIncludes.add(normalizeInclude(descriptorInclude));
+          added.push(descriptorName);
         }
-        throw err;
-      }
-    }
 
-    console.error(`[ProjectFileManager] Added ${added.length} label descriptor(s) + resource entries to project`);
+        // 2. LabelResources .label.txt entry with DependentUpon
+        if (!existingIncludes.has(normalizeInclude(resourceFileName))) {
+          entries.push({
+            type: 'Content',
+            include: resourceFileName,
+            metadata: [['SubType', 'Content'], ['Name', resourceFileName], ['DependentUpon', descriptorInclude]],
+          });
+          existingIncludes.add(normalizeInclude(resourceFileName));
+        }
+      }
+
+      if (entries.length === 0) {
+        console.error(`[ProjectFileManager] All label entries already in project — skipping write`);
+        return null;
+      }
+
+      // Ensure "Label Files\" folder entry
+      let text = body;
+      if (!hasFolder(text, 'Label Files\\')) {
+        text = insertProjectItem(text, { type: 'Folder', include: 'Label Files\\', metadata: [] }, eol);
+      }
+      for (const entry of entries) text = insertProjectItem(text, entry, eol);
+      return text;
+    });
+
+    if (written) {
+      console.error(`[ProjectFileManager] Added ${added.length} label descriptor(s) + resource entries to project`);
+    }
     return added;
   }
 

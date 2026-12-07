@@ -57,6 +57,8 @@ PowerShell / any terminal command **WILL HANG** in VS 2022 / VS 2026 MCP integra
 2. **`d365fo_file` (action=create/modify) applies immediately** (no dry-run / preview). Describe the change in chat and wait for explicit user confirmation ("apply", "ok", "yes") before calling. Revert with `d365fo_file(action="undo")` (or pass `createBackup=true` to keep a `.bak`).
 3. **Never** use `replace_string_in_file`, `edit_file`, `apply_patch`, or any built-in file-write tool on `.xml` or `.xpp` files — **not even as a fallback** when `d365fo_file(action="modify")` fails. These bypass `IMetadataProvider` and corrupt VS 2022's in-memory model. If `d365fo_file(action="modify")` errors, STOP and report the error verbatim.
 
+4. **Tags (free-text label, e.g. a ticket key or a project name):** never hand-edit `<Tags>`. `properties.tags` on create, `tags` on add-*/modify-field/modify-enum-value, `modify-property propertyPath="Tags"` on an existing object (`tagsMode`=add|remove, empty value removes). `D365FO_DEFAULT_TAG` in the instance `.env` is applied to creates/adds without `tags`; `tags=""` opts out for one call.
+
 ### Build automation
 
 4. Never run `build_d365fo_project()` automatically — only on explicit user request ("build", "compile", "check errors"). On UDE, a request to run a test whose code changed since the last deployment counts: tests run against deployed code, so build with `deploy: true` first. Say so before a full sync (`dbSync: true`).
@@ -82,6 +84,13 @@ PowerShell / any terminal command **WILL HANG** in VS 2022 / VS 2026 MCP integra
 10. **Reuse before creating** — `prepare(mode="change")` lists existing CoC wrappers and event handlers. If an extension or handler class in the custom model already owns the target, add the new method there. Never create a parallel feature-named class (`<Target>_<Feature>_Extension`, `<Form>_<Feature>_EH`) unless the user explicitly asks for a separate class. The suffix comes from `EXTENSION_NAMING_STYLE` / existing artifacts — never from feature, ticket, or customer names; if it cannot be derived, ask.
 11. **The post-write diff must be additive or narrowly targeted** — verify via `get_workspace_info(changes=true)` (or re-read with `get_object_info`) that no unrelated XML nodes (`<DataSources>`, `<Controls>`, methods, pattern metadata) disappeared. If they did, the edit failed: `d365fo_file(action="undo")`.
 12. **An example form named by the user is a pattern contract** — keep its pattern family and required scaffolding (datasources, ActionPane/Tab/grid/QuickFilter); missing pattern elements are a failed generation even if the XML is well-formed.
+
+### Scope discipline
+
+- **Surface ambiguity, do not pick silently.** If the request has several plausible readings (which object, which extension mechanism, which model), name them and ask; state any assumption you do make.
+- **Smallest change that does what was asked.** No extra fields, methods, parameters, classes or abstractions "for later". Match the style of the surrounding X++.
+- **Touch only what the request needs.** Do not reformat, rename or "improve" adjacent code. Unrelated problems you notice (dead code, BP warnings in other objects) — mention them, do not fix them unasked. Clean up only what your own change made unused.
+- **Define "done" before writing.** Say how it will be verified (`validate_code` clean, build clean, `run_systest_class` for the new behaviour) and check it before reporting success; if a check was skipped or failed, say so.
 
 ### Spending tool calls
 

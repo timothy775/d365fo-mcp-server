@@ -7,6 +7,7 @@ import type { XppSymbol } from '../../metadata/types.js';
 import { renderMethodSignature } from '../../metadata/xppDeclaration.js';
 import { bridgeRefreshProvider } from '../../bridge/index.js';
 import { getLastRefreshStartedAt } from '../../bridge/debouncedRefresh.js';
+import { assertReadRootAllowed } from '../../utils/pathContainment.js';
 
 // Tool registration (name, description, inputSchema) lives in
 // src/server/toolSchemas/updateSymbolIndex.ts — the single source of truth for tool
@@ -221,6 +222,27 @@ async function refreshBridgeForBatch(
   }
 }
 
+/**
+ * update_symbol_index as a client calls it: every filePath must be under a configured
+ * package root, because the file is read into the index and later reads answer from it.
+ * The server's own callers use updateSymbolIndexTool with paths they have checked.
+ */
+export const updateSymbolIndexRequest = async (params: any, context: XppServerContext) => {
+  for (const filePath of normalizeFilePaths(params?.filePath)) {
+    const allowed = await assertReadRootAllowed(filePath);
+    if (!allowed.ok) {
+      return {
+        content: [{
+          type: 'text',
+          text: `❌ update_symbol_index: filePath rejected, nothing was indexed.\n${allowed.reason}`,
+        }],
+        isError: true,
+      };
+    }
+  }
+  return updateSymbolIndexTool(params, context);
+};
+
 export const updateSymbolIndexTool = async (params: any, context: XppServerContext) => {
   const filePaths = normalizeFilePaths(params?.filePath);
   const model = typeof params?.model === 'string' ? params.model.trim() : '';
@@ -366,6 +388,19 @@ function recordIndexed(filePath: string, model: string, symbolIndex: XppServerCo
   } catch { /* vanished after indexing — the next pass sees it as deleted */ }
 }
 
+/**
+ * The name the index stored for the object a file declares.
+ *
+ * COLLATE NOCASE like every other comparison of symbols.file_path: these are
+ * Windows paths, removeSymbolsByFile() has just deleted the file's rows on the
+ * same terms, and it is the only collation symbols.file_path is indexed under —
+ * a BINARY comparison here would scan the table.
+ *
+ * Exported so the plan can be pinned by a test.
+ */
+export const INDEXED_ROW_NAME_SQL =
+  'SELECT name FROM symbols WHERE file_path = ? COLLATE NOCASE AND type = ? AND parent_name IS NULL LIMIT 1';
+
 export async function indexOneFile(
   filePath: string,
   context: XppServerContext,
@@ -402,6 +437,13 @@ export async function indexOneFile(
         (objectType === 'class'
           ? (symbolIndex.removeExtensionMetadata?.(objectName, 'class-extension', deletedModel) ?? 0)
           : 0);
+
+      // 2c. Service operations and group membership are keyed by name + model too.
+      if (objectType === 'service') {
+        symbolIndex.db.prepare('DELETE FROM service_operations WHERE service_name = ? AND model = ?').run(objectName, deletedModel);
+      } else if (objectType === 'service-group') {
+        symbolIndex.db.prepare('DELETE FROM service_group_members WHERE group_name = ? AND model = ?').run(objectName, deletedModel);
+      }
 
       // The bridge refresh that stops it seeing the deleted file is the caller's
       // per-batch one.
@@ -786,6 +828,57 @@ export async function indexOneFile(
       } else {
         tx();
       }
+    } else if (objectType === 'service') {
+      // Mirrors indexServices (the full build): the backing class rides in signature, the
+      // external name in description, and the operations fill service_operations.
+      const result = await parser.parseServiceFile(filePath);
+      if (result.success && result.data) {
+        const svc = result.data;
+        const name = svc.name || objectName;
+        symbolIndex.addSymbol({
+          name,
+          type: 'service',
+          filePath,
+          model,
+          signature: svc.serviceClass || undefined,
+          description: svc.externalName || undefined,
+        });
+        insertedCount++;
+        symbolIndex.db.prepare('DELETE FROM service_operations WHERE service_name = ? AND model = ?').run(name, model);
+        const insertOp = symbolIndex.db.prepare(
+          'INSERT INTO service_operations (service_name, operation_name, method_name, idempotent, model) VALUES (?, ?, ?, ?, ?)',
+        );
+        for (const op of svc.operations) {
+          insertOp.run(name, op.name, op.method || op.name, op.idempotent ? 1 : 0, model);
+          insertedCount++;
+        }
+      } else {
+        tx();
+      }
+    } else if (objectType === 'service-group') {
+      const result = await parser.parseServiceGroupFile(filePath);
+      if (result.success && result.data) {
+        const grp = result.data;
+        const name = grp.name || objectName;
+        symbolIndex.addSymbol({
+          name,
+          type: 'service-group',
+          filePath,
+          model,
+          description: grp.description || undefined,
+        });
+        insertedCount++;
+        symbolIndex.db.prepare('DELETE FROM service_group_members WHERE group_name = ? AND model = ?').run(name, model);
+        const insertMember = symbolIndex.db.prepare(
+          'INSERT INTO service_group_members (group_name, service_name, model) VALUES (?, ?, ?)',
+        );
+        for (const svc of grp.services) {
+          insertMember.run(name, svc, model);
+          insertedCount++;
+        }
+      } else {
+        tx();
+      }
     } else if (objectType === 'security-privilege') {
       // Populate security_privilege_entries so security_info(coverage) can see
       // this privilege's entry points.
@@ -916,9 +1009,7 @@ export async function indexOneFile(
     // The stored copy follows the file, as in the full build (writeFormSymbols stores forms).
     // Keyed by the indexed row's name, as the build keys it, not the file name's casing.
     if (objectType !== 'form' && insertedCount > 0 && symbolIndex.writeObjectSource) {
-      const row = symbolIndex.db.prepare(
-        'SELECT name FROM symbols WHERE file_path = ? AND type = ? AND parent_name IS NULL LIMIT 1'
-      ).get(filePath, objectType) as { name?: string } | undefined;
+      const row = symbolIndex.db.prepare(INDEXED_ROW_NAME_SQL).get(filePath, objectType) as { name?: string } | undefined;
       symbolIndex.writeObjectSource(objectType, row?.name ?? objectName, model, sourceXml);
     }
 

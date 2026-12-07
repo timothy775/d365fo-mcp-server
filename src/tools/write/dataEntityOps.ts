@@ -7,10 +7,15 @@
 import * as fs from 'fs/promises';
 import {
   directXmlAddDataEntityDataSource, directXmlAddDataEntityField, directXmlSetTableFieldProperties,
-  directXmlMakeEntityFieldComputed, viaXmlFallback,
+  directXmlMakeEntityFieldComputed, directXmlRemoveDataEntityField, directXmlAddDataEntityUnmappedField, viaXmlFallback,
+  directXmlAddDataEntityRelation, directXmlRemoveDataEntityRelation,
 } from './directXmlWriters.js';
+import * as path from 'path';
+import { entityFieldNames } from '../xml/dataEntityRelationEdit.js';
 import { renderOpSpec } from '../specs/d365foFileOpSpecs.js';
 import { z } from 'zod';
+import { normalizeFieldBaseType, type AxFieldBaseType } from '../../utils/axFieldTypes.js';
+import { resolveEdtBaseType } from '../smart/generateSmartTable.js';
 import { bridgeModifyField } from '../../bridge/index.js';
 import { findBaseObjectXml } from '../../utils/baseObjectXml.js';
 import { xppMethodSourceForXml } from '../../utils/xppFormat.js';
@@ -21,6 +26,52 @@ import {
 
 type Args = Record<string, any>;
 export type OpResult = { success: boolean; message: string; viaXmlFallback?: boolean } | null;
+
+/** remove-field on a data-entity: the field plus the data-source field entry it reads (only in dataSourceName, if given). */
+export async function entityRemoveField(filePath: string, args: Args): Promise<OpResult> {
+  if (!args.fieldName) return null;
+  const r = await directXmlRemoveDataEntityField(filePath, args.fieldName, args.dataSourceName);
+  return r ? viaXmlFallback(r) : null;
+}
+
+/** Fields of a related entity: the file next to this one first (a new, unindexed entity), then the index / packages. */
+async function relatedEntityFields(filePath: string, name: string, symbolIndex?: any): Promise<string[] | null> {
+  let xml: string | null = null;
+  try { xml = await fs.readFile(path.join(path.dirname(filePath), `${name}.xml`), 'utf-8'); } catch { /* not beside it */ }
+  if (!xml) xml = await findBaseObjectXml('data-entity', name, symbolIndex).catch(() => null);
+  return xml && /<AxDataEntityView[\s>]/.test(xml) ? entityFieldNames(xml) : null;
+}
+
+/** add-relation on a data-entity: relatedTable names the related ENTITY. Returns null when the call has no relationName / relatedTable. */
+export async function entityAddRelation(filePath: string, objectName: string, args: Args, symbolIndex?: any): Promise<OpResult> {
+  if (!args.relationName || !args.relatedTable) return null;
+  const related = String(args.relatedTable);
+  const fields = related.toLowerCase() === objectName.toLowerCase()
+    ? (own: string) => entityFieldNames(own)
+    : await relatedEntityFields(filePath, related, symbolIndex);
+  const constraints = Array.isArray(args.relationConstraints)
+    ? args.relationConstraints.map((c: any) => ({ field: String(c?.field ?? c?.fieldName ?? ''), relatedField: String(c?.relatedField ?? c?.relatedFieldName ?? '') }))
+    : [];
+  const r = await directXmlAddDataEntityRelation(filePath, {
+    name: String(args.relationName), relatedEntity: related, constraints,
+    cardinality: args.relationCardinality, relatedCardinality: args.relatedTableCardinality,
+    relationshipType: args.relationshipType, role: args.role, relatedEntityRole: args.relatedEntityRole,
+    useDefaultRoleNames: args.useDefaultRoleNames, validate: args.validate,
+  }, fields);
+  const type = String(args.relationshipType ?? '').toLowerCase();
+  if (r.success && type === 'composition' && !args.role) {
+    r.message += '\nNote: no role given, so the related entity gets a default navigation property name. For OData $expand from a parent to its lines put the Composition on the CHILD entity and pass role = the collection navigation property name on the parent.';
+  }
+  if (r.success && args.relationOnDelete) {
+    r.message += '\n⚠️ Not applied: relationOnDelete — a data entity relation has no OnDelete.';
+  }
+  return viaXmlFallback(r);
+}
+
+/** remove-relation on a data-entity. */
+export async function entityRemoveRelation(filePath: string, args: Args): Promise<OpResult> {
+  return args.relationName ? viaXmlFallback(await directXmlRemoveDataEntityRelation(filePath, String(args.relationName))) : null;
+}
 
 /** add-data-source on a data-entity: an embedded, joined query datasource. */
 export async function entityAddDataSource(filePath: string, args: Args): Promise<OpResult> {
@@ -41,6 +92,49 @@ export async function entityAddDataSource(filePath: string, args: Args): Promise
   return r ? viaXmlFallback(r) : null;
 }
 
+/**
+ * add-field on a data-entity(-extension): true when an UNMAPPED field is meant — only on an explicit
+ * `unmapped: true` (or a computedFieldMethod). A bare fieldType never selects it: a caller who types
+ * a table-style add-field would otherwise get an empty field that builds clean. `unmapped: true`
+ * together with a dataField/dataSource binding is routed here and refused.
+ */
+export function isUnmappedEntityField(args: Args): boolean {
+  if (args.unmapped === false) return false;
+  if (args.unmapped === true) return true;
+  return !!args.computedFieldMethod && !args.dataField && !args.dataSource;
+}
+
+/** add-field, unmapped: one AxDataEntityViewUnmappedField<Type> in the entity's / extension's <Fields>. */
+export async function entityAddUnmappedField(filePath: string, args: Args, symbolIndex?: any): Promise<OpResult> {
+  if (args.dataField || args.dataSource) {
+    return { success: false, message: '❌ add-field: unmapped=true cannot be combined with dataField/dataSource (a mapped field) — nothing was written.' };
+  }
+  if (args.fieldGroupName) {
+    return { success: false, message: '❌ add-field: fieldGroupName does not apply to an unmapped field (field groups hold mapped fields) — nothing was written.' };
+  }
+  let db: any;
+  try { db = symbolIndex?.getReadDb?.(); } catch { db = undefined; }
+  const resolveEdtBase = (edt: string): AxFieldBaseType | undefined => {
+    try { return normalizeFieldBaseType(resolveEdtBaseType(edt, db)); } catch { return undefined; }
+  };
+  const method = args.computedFieldMethod ? String(args.computedFieldMethod).trim() : undefined;
+  const r = await directXmlAddDataEntityUnmappedField(filePath, {
+    name: args.fieldName,
+    edt: args.fieldType ? String(args.fieldType) : undefined,
+    baseType: args.fieldBaseType ? String(args.fieldBaseType) : undefined,
+    enumType: args.fieldEnumType ? String(args.fieldEnumType) : undefined,
+    stringSize: args.fieldStringSize,
+    label: args.fieldLabel,
+    helpText: args.fieldHelpText,
+    mandatory: args.fieldMandatory,
+    computedFieldMethod: method,
+  }, {
+    resolveEdtBase,
+    methodSource: method && args.sourceCode ? xppMethodSourceForXml(ensureXppDocComment(String(args.sourceCode))) : null,
+  });
+  return r ? viaXmlFallback(r) : null;
+}
+
 /** add-field on a data-entity: the refusal text when the binding is half-given, else null. */
 export function entityAddFieldBindingError(args: Args): string | null {
   if (args.dataField && args.dataSource) return null;
@@ -48,7 +142,8 @@ export function entityAddFieldBindingError(args: Args): string | null {
     `❌ add-field on a data-entity needs BOTH dataField and dataSource — nothing was written.\n` +
     `An entity field is a mapped field: fieldName is the entity-facing name, dataField the ` +
     `field on dataSource, which must be a datasource of the entity's own query ` +
-    `(add it first with add-data-source).\n\n${renderOpSpec('add-field')}`
+    `(add it first with add-data-source). For an UNMAPPED field (own type, filled in code) pass ` +
+    `unmapped=true plus fieldType and/or fieldBaseType, and no dataField.\n\n${renderOpSpec('add-field')}`
   );
 }
 
@@ -174,6 +269,11 @@ export const ENTITY_AND_FIELD_ZOD_PARAMS = {
   fieldIgnoreEdtRelation: z.boolean().optional().describe('modify-field: true writes <IgnoreEDTRelation>Yes</IgnoreEDTRelation> (EDT with a relation; clears BPErrorEDTNotMigrated).'),
   joinField: z.string().optional().describe('add-data-source on a data-entity: field of the JOIN (parent) datasource the relation starts from. Required with relatedField.'),
   relatedField: z.string().optional().describe("add-data-source on a data-entity: field of the NEW datasource's table it joins to. Required with joinField."),
-  computedFieldMethod: z.string().optional().describe('modify-field on a data-entity: turn the mapped field into a computed field whose ComputedFieldMethod is this static method (sourceCode, an existing method, or a generated SysComputedColumn::returnField).'),
+  computedFieldMethod: z.string().optional().describe('modify-field on a data-entity: turn the mapped field into a computed field whose ComputedFieldMethod is this static method; on add-field it makes the new unmapped field computed (add-field never generates the method: sourceCode or an existing one is required; on modify-field sourceCode, an existing method, or a generated SysComputedColumn::returnField).'),
+  unmapped: z.boolean().optional().describe('add-field on a data-entity(-extension): write an UNMAPPED field (own type via fieldType/fieldBaseType/fieldEnumType, no dataField/dataSource) instead of a mapped one. Required to select an unmapped field; a bare fieldType does not.'),
+  role: z.string().optional().describe('add-relation on a data-entity: <Role>, the name of the navigation property the relation adds to the RELATED entity. For an OData parent with expandable child lines, put a Composition on the CHILD entity and set role to the collection navigation property name on the parent.'),
+  relatedEntityRole: z.string().optional().describe('add-relation on a data-entity: <RelatedDataEntityRole>, the navigation property name the relation adds to THIS entity (default: relationName when role is set).'),
+  validate: z.boolean().optional().describe('add-relation on a data-entity: write <Validate>. Not written when omitted (platform default).'),
+  useDefaultRoleNames: z.boolean().optional().describe('add-relation on a data-entity: write <UseDefaultRoleNames>. Default No when role / relatedEntityRole is given, else not written.'),
   dataSourceReadOnly: z.boolean().optional().describe('add-data-source on a data-entity: write IsReadOnly=Yes on the new datasource.'),
 };

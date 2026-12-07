@@ -40,6 +40,9 @@ import {
   type FieldTypeSlot, type ProvisionResult,
 } from './write/fieldTypeProvisioning.js';
 import { writeFile } from 'fs/promises';
+import {
+  isModelDescriptorType, handleCreateModel, handleDeleteModel, handleModelProperty, moduleReferenceCycleNote,
+} from './write/modelLifecycle.js';
 
 export const D365_FILE_ACTIONS = ['generate', 'create', 'project', 'modify', 'delete', 'undo'] as const;
 export type D365FileAction = (typeof D365_FILE_ACTIONS)[number];
@@ -49,7 +52,7 @@ const D365FileArgsSchema = z
     action: z.enum(D365_FILE_ACTIONS).describe(
       'generate → XML text only (no file written, Azure/Linux fallback); ' +
       'create → write a NEW object file (Windows); modify → edit an EXISTING object (Windows); ' +
-      'project → VS project ops via params.operation: create | delete | add-object | remove-object (Windows); ' +
+      'project → VS project ops via params.operation: create | delete | add-to-solution | add-object | remove-object (Windows); ' +
       'delete → remove an object file and its project registration (Windows); ' +
       'undo → roll a file back to HEAD, or delete it when untracked; outside git, delete only a file ' +
       'created this session (Windows).',
@@ -192,7 +195,16 @@ async function modifyWithExtensionAutoCreate(
   context: XppServerContext,
   outcome: ModifyOutcome,
 ): Promise<any> {
+  // A descriptor's scalar properties are not an AOT write — see write/modelLifecycle.ts.
+  if (isModelDescriptorType(args.objectType) && args.operation === 'modify-property') {
+    return handleModelProperty(args);
+  }
   const first = await modifyD365FileTool(subRequest('modify_d365fo_file', args), context, outcome);
+  if (isModelDescriptorType(args.objectType) && args.operation === 'add-module-reference' &&
+      !first?.isError && args.internalsVisibleTo === undefined && (args as any).params?.internalsVisibleTo === undefined) {
+    return appendToResult(first, await moduleReferenceCycleNote(
+      (args.modelName ?? args.objectName) as string | undefined, args.packagePath as string | undefined));
+  }
   const pending = outcome.createExtensionFirst;
   if (!pending) return first;
   outcome.createExtensionFirst = undefined;
@@ -521,17 +533,20 @@ async function runModifyBatch(
         ),
       ),
     );
-    trailerLines.push(
-      (written.size > 1 ? `\n${target.objectName ?? target.filePath}:` : '') + verifyNote + indexNote,
-    );
+    // Both notes are '' for a clean write, so a file only gets a line when
+    // something about it needs the agent's attention.
+    const note = verifyNote + indexNote;
+    if (note) {
+      trailerLines.push((written.size > 1 ? `\n${target.objectName ?? target.filePath}:` : '') + note);
+    }
   }
-  // No batch-edit hint here: this call already IS the batch, and telling a caller
-  // that just sent operations[] to send operations[] is the same defect the
-  // per-operation suppression exists to avoid.
-  const trailer = trailerLines.length
-    ? `\n${trailerLines.join('')}` +
-      `\n\nNext: build_d365fo_project(bpCheck:true) — builds and runs the best-practice check in one call.`
-    : '';
+  // No batch-edit hint here: this call already IS the batch. The Next line stays
+  // (once per batch): it is what turned build → run_bp_check → verify into one
+  // call (see the modify tail in modifyD365File.ts).
+  const trailer = (trailerLines.length ? `\n${trailerLines.join('')}` : '') +
+    (written.size > 0
+      ? `\n\nNext: build_d365fo_project(bpCheck:true) — builds and runs the best-practice check in one call.`
+      : '');
 
   return {
     content: [{ type: 'text', text: head + body + tail + trailer }],
@@ -576,6 +591,10 @@ export async function d365foFileTool(request: CallToolRequest, context: XppServe
   if (action === 'project') {
     return handleProject(rest);
   }
+
+  // A model is not an AOT object: no prefixing, grounding, bridge or .rnrproj entry.
+  if (isModelDescriptorType(rest.objectType) && action === 'create') return handleCreateModel(rest, context);
+  if (isModelDescriptorType(rest.objectType) && action === 'delete') return handleDeleteModel(rest, context);
 
   if (action === 'create') {
     // 16 of the create -> modify sequences in the sampled sessions targeted the
@@ -661,8 +680,8 @@ export async function d365foFileTool(request: CallToolRequest, context: XppServe
   if (action === 'delete') {
     return handleDeleteD365File(subRequest('delete_d365fo_file', rest), context);
   }
-  // generate: handler takes the request only (no context).
-  return handleGenerateD365Xml(subRequest('generate_d365fo_xml', rest));
+  // generate: the symbol index lets it infer an extension's base, as create does.
+  return handleGenerateD365Xml(subRequest('generate_d365fo_xml', rest), context);
 }
 
 // Tool registration (name, description, inputSchema) lives in

@@ -19,16 +19,24 @@ import { normalizeD365Xml } from '../../utils/d365XmlNormalizer.js';
 import { validateFormPatternXml } from '../../validation/formPatternValidator.js';
 import {
   countFormControls,
+  countFormDataSources,
   findControlElementOrderViolations,
   formatElementOrderViolations,
 } from '../../validation/formControlElementOrder.js';
 import { resolvePattern } from '../../knowledge/formPatterns/index.js';
-import { expandPatternToXml, canExpandPattern } from '../../utils/formControlExpander.js';
+import { expandPatternToXml } from '../../utils/formControlExpander.js';
+import { chooseFormPattern, type FormPatternChoice } from '../../knowledge/formPatterns/choice.js';
 import { cloneFormXml } from '../../utils/formCloner.js';
 import { methodStubsForPattern, injectMethodStubs } from '../../knowledge/formPatterns/methodStubs.js';
-import { findBaseFormXml } from '../../utils/baseObjectXml.js';
+import { findBaseFormXml, findBaseObjectXml } from '../../utils/baseObjectXml.js';
+import { fitScaffoldGridColumns } from '../../utils/gridColumnDisplayHeight.js';
+import { applyReadOnlyDataSources, parentFormInitStub, removeFormLevelInit, systemFieldExists, relationToParent } from '../../utils/parentChildForm.js';
 import { getFieldControlMap, getTableTitleField, type FieldControlMap } from '../../utils/fieldControlTypes.js';
+import {
+  candidatePrefix, matchTablesToFormName, noTableReason, templateNeedsTable,
+} from '../../utils/formTableFromName.js';
 import { lookupSymbolNocase } from '../../utils/symbolLookup.js';
+import { findTablesRelatedTo, pickLinesTable } from '../../utils/formLinesTable.js';
 import { scaffoldWriteRefusalResult } from '../write/writeAnchorGuard.js';
 import { upsertWrittenFileIntoIndex } from '../write/inlineIndexUpsert.js';
 import { recordCreatedArtifact } from '../../workspace/createdArtifactLedger.js';
@@ -46,6 +54,21 @@ interface GenerateSmartFormArgs {
   dataSource?: string;
   linesTable?: string;
   linesDataSource?: string;
+  /** Child table of a parent/child form; same as linesTable (dataSource is the parent table). */
+  childDataSource?: string;
+  /** Field of the child table that points at the parent: checked, and reported when it does not. */
+  childJoinField?: string;
+  /** Label ids for the first tab page of the parent and of the child. */
+  parentCaption?: string;
+  childCaption?: string;
+  /** AllowCreate / AllowEdit / AllowDelete = No on every data source. */
+  readOnly?: boolean;
+  /** Field of the parent table the list is sorted by (an init() on the parent data source). */
+  sortField?: string;
+  /** Sort descending (with sortField). */
+  sortDescending?: boolean;
+  /** Parent field that holds the RecId of the record the form is opened from: init() adds a range on it. */
+  callerRangeField?: string;
   formPattern?: string;
   copyFrom?: string;
   cloneFrom?: string;
@@ -77,7 +100,7 @@ export const generateSmartFormTool: Tool = {
       },
       dataSource: {
         type: 'string',
-        description: 'Optional: Table name for primary datasource. Tool will auto-generate grid with fields.',
+        description: 'Primary datasource table (grid fields come from it). Omitted: taken from the form name, else refused.',
       },
       linesTable: {
         type: 'string',
@@ -114,7 +137,7 @@ export const generateSmartFormTool: Tool = {
       includeMethodStubs: {
         type: 'boolean',
         description: 'If true, inject pattern-appropriate lifecycle method stubs ' +
-          '(form init/executeQuery/closeOk, datasource initValue/active/validateWrite) with TODO markers.',
+          '(form init/closeOk, datasource initValue/active/validateWrite/executeQuery) with TODO markers.',
       },
       generateControls: {
         type: 'boolean',
@@ -249,6 +272,26 @@ export function checkTableMappingCoverage(
   return { unknownTargets: [...new Set(unknownTargets)], poorOverlap };
 }
 
+/** Tables, or failing them views, that fit a form's name. */
+function findTablesForFormName(db: any, formNames: string[]): string[] {
+  const exact = formNames.map(n => lookupSymbolNocase(db, n, DATASOURCE_TYPES)?.name).find(Boolean);
+  if (exact) return [exact];
+  for (const type of DATASOURCE_TYPES) {
+    // A name range, which idx_type_name serves; LIKE … NOCASE would scan the whole table.
+    const names = formNames.flatMap(n => {
+      const from = candidatePrefix(n);
+      const to = from.slice(0, -1) + String.fromCharCode(from.charCodeAt(from.length - 1) + 1);
+      const rows = db
+        .prepare(`SELECT name FROM symbols WHERE type = ? AND name >= ? AND name < ?`)
+        .all(type, from, to) as Array<{ name: string }>;
+      return rows.map(r => r.name);
+    });
+    const found = matchTablesToFormName(formNames, names);
+    if (found.length > 0) return found;
+  }
+  return [];
+}
+
 export async function handleGenerateSmartForm(
   args: GenerateSmartFormArgs,
   symbolIndex: XppSymbolIndex
@@ -258,8 +301,14 @@ export async function handleGenerateSmartForm(
     label,
     caption,
     dataSource,
-    linesTable,
     linesDataSource,
+    childJoinField,
+    parentCaption,
+    childCaption,
+    readOnly,
+    sortField,
+    sortDescending,
+    callerRangeField,
     formPattern,
     copyFrom,
     cloneFrom,
@@ -270,6 +319,18 @@ export async function handleGenerateSmartForm(
     projectPath,
     solutionPath,
   } = args;
+  // A pattern nothing can write is refused here, never swapped for another. A clone takes
+  // its structure from the source form, so there the name only has to exist.
+  let choice: FormPatternChoice | undefined;
+  if (formPattern && !(cloneFrom && resolvePattern(formPattern))) {
+    try {
+      choice = chooseFormPattern(formPattern);
+    } catch (error) {
+      return { content: [{ type: 'text', text: `❌ ${(error as Error).message} Nothing was written.` }], isError: true };
+    }
+  }
+  // childDataSource is the parent/child name for the same thing: the table of the child (lines) grid.
+  const linesTable = args.linesTable ?? args.childDataSource;
 
   console.log(`[generateSmartForm] Generating form: ${name}, dataSource=${dataSource}, pattern=${formPattern}, copyFrom=${copyFrom}, cloneFrom=${cloneFrom}`);
 
@@ -417,6 +478,10 @@ export async function handleGenerateSmartForm(
   let linesFields: string[] = [];
   let linesFieldTypes: FieldControlMap | undefined;
 
+  // A parent/child list shows every field of both tables; the other patterns keep a narrow grid.
+  const isParentChild = !!formPattern && resolvePattern(formPattern)?.xmlName === 'TaskParentChild';
+  const gridFieldCap = isParentChild ? 30 : 8;
+
   // Table fields minus system fields, capped for a sensible grid width.
   const collectGridFields = (db: any, table: string): string[] => {
     // Canonicalize first — `parent_name = ? COLLATE NOCASE` cannot use
@@ -429,8 +494,8 @@ export async function handleGenerateSmartForm(
     `).all(canonical) as Array<{ name: string }>;
     return dbFields
       .map((f) => f.name)
-      .filter((n) => !['RecId', 'RecVersion', 'DataAreaId', 'Partition'].includes(n))
-      .slice(0, 8);
+      .filter((n) => !['RecId', 'RecVersion', 'DataAreaId', 'Partition', 'TableId'].includes(n))
+      .slice(0, gridFieldCap);
   };
 
   // May differ from the input after fuzzy resolution above.
@@ -643,6 +708,60 @@ export async function handleGenerateSmartForm(
 
   console.log(`[generateSmartForm] Using model: ${resolvedModel ?? '(none — no prefix)'}`);
 
+  // Without an explicit pattern, default to the majority pattern mined from
+  // standard models (property_stats), falling back to SimpleList.
+  const normalizedPattern = formPattern
+    ? FormPatternTemplates.normalizePattern(formPattern)
+    : builder.defaultFormPattern();
+
+  // A DetailsTransaction form needs a lines table. When the caller named none, take the table
+  // that has a relation to the header — or stop. The template used to invent one from the
+  // header's name and write the form on it, and the build failed on that table.
+  if (!cloneFrom && normalizedPattern === 'DetailsTransaction' && !linesTableResolved && dataSources[0]) {
+    const header = dataSources[0].table;
+    let picked: ReturnType<typeof pickLinesTable> = { why: 'none' };
+    try {
+      const db = symbolIndex.getReadDb();
+      const modelTableDir = resolvedModel
+        ? path.join(packagePath, resolvedModel, resolvedModel, 'AxTable')
+        : undefined;
+      picked = pickLinesTable(header, findTablesRelatedTo(db, header, modelTableDir));
+    } catch {
+      /* index unavailable — treated as no evidence, which refuses below */
+    }
+    if (!picked.table) {
+      const reason = picked.why === 'ambiguous'
+        ? `Several tables have a relation to "${header}": ${picked.candidates.slice(0, 10).join(', ')}${picked.candidates.length > 10 ? ', …' : ''}.`
+        : `No table with a relation to "${header}" was found in the index or among the tables of ${resolvedModel ?? 'the model'}.`;
+      return {
+        content: [{
+          type: 'text',
+          text:
+            `❌ A DetailsTransaction form needs a lines table, and none was given or could be told from "${header}". ` +
+            `Nothing was written.\n\n${reason}\n\n` +
+            `Pass it: generate_object(mode="scaffold", objectType="form", name="${name}", params={formPattern:"DetailsTransaction", ` +
+            `dataSource:"${header}", linesTable:"<the lines table>"}). The lines table must exist and carry a relation to "${header}" — ` +
+            `that relation is what the lines data source joins on. Create it first if it does not exist yet.`,
+        }],
+        isError: true,
+      };
+    }
+    linesTableResolved = picked.table;
+    linesDsNameResolved = picked.table;
+    linesTableNote +=
+      picked.why === 'only-related'
+        ? `\n   🔍 linesTable not given — "${picked.table}" is the only table with a relation to "${header}", so the lines data source uses it. Pass linesTable to choose another.`
+        : `\n   🔍 linesTable not given — "${picked.table}" follows the lines-table naming of "${header}" among several related tables, so the lines data source uses it. Pass linesTable to choose another.`;
+    dataSources.push({ name: picked.table, table: picked.table, allowEdit: true, allowCreate: true, allowDelete: true });
+    try {
+      const db = symbolIndex.getReadDb();
+      linesFields = collectGridFields(db, picked.table);
+      linesFieldTypes = getFieldControlMap(db, picked.table);
+    } catch (error) {
+      console.warn(`[generateSmartForm] Failed to collect lines fields:`, error);
+    }
+  }
+
   // Apply extension prefix to form name (skip when model unknown)
   const objectPrefix = resolvedModel ? resolveObjectPrefix(resolvedModel) : '';
   let finalName = objectPrefix ? applyObjectPrefix(name, objectPrefix, resolvedModel ?? undefined) : name;
@@ -650,6 +769,41 @@ export async function handleGenerateSmartForm(
   finalName = applyObjectSuffix(finalName, objectSuffix);
   if (finalName !== name) {
     console.log(`[generateSmartForm] Applied naming: ${name} → ${finalName}`);
+  }
+
+  // No table named, and the pattern cannot do without one: take it from the form's name,
+  // or write nothing.
+  const takesTableFromName = !dataSource && !cloneFrom && !(copyFrom && dataSources.length > 0);
+  if (takesTableFromName && (choice?.needsTable ?? templateNeedsTable(normalizedPattern))) {
+    const patternName = choice?.spec.xmlName ?? normalizedPattern;
+    const names = [name, finalName];
+    let found: string[] = [];
+    try {
+      found = findTablesForFormName(symbolIndex.getReadDb(), names);
+    } catch {
+      /* index unavailable — treated as no match, which refuses below */
+    }
+    if (found.length !== 1) {
+      return {
+        content: [{
+          type: 'text',
+          text:
+            `❌ A ${patternName} form needs a table and no dataSource was given. Nothing was written.\n\n` +
+            `${noTableReason(name, found)}\n\n` +
+            `Pass it: generate_object(mode="scaffold", objectType="form", name="${name}", ` +
+            `params={formPattern:"${patternName}", dataSource:"<the table>"}). If the table was just created, ` +
+            `call update_symbol_index first.`,
+        }],
+        isError: true,
+      };
+    }
+    const result = await handleGenerateSmartForm({ ...args, dataSource: found[0] }, symbolIndex);
+    if (result?.content?.[0]?.text && !result.isError) {
+      result.content[0].text +=
+        `\n\n🔍 dataSource not given — "${found[0]}" was taken from the form name. If that is the wrong table, ` +
+        `pass dataSource.`;
+    }
+    return result;
   }
 
   // See generateSmartTable: the resolved model follows the ACTIVE project, the
@@ -662,11 +816,6 @@ export async function handleGenerateSmartForm(
   if (anchorRefusal) return anchorRefusal;
 
   // Generate XML: clone an existing form (preferred) or build from a template.
-  // Without an explicit pattern, default to the majority pattern mined from
-  // standard models (property_stats), falling back to SimpleList.
-  const normalizedPattern = formPattern
-    ? FormPatternTemplates.normalizePattern(formPattern)
-    : builder.defaultFormPattern();
   const primaryDs = dataSources[0];
   let xml: string;
   let cloneNotes = linesTableNote + viewDataSourceNote;
@@ -877,54 +1026,36 @@ export async function handleGenerateSmartForm(
       linesDsTable: linesTableResolved || undefined,
       linesFields: emitFieldControls ? linesFields : [],
       linesFieldTypes,
+      // Tab page captions of a parent/child form: the caller's label ids, else each table's own label.
+      tabCaptions: [
+        parentCaption ?? lookupTableLabel(symbolIndex, primaryDs?.table),
+        childCaption ?? lookupTableLabel(symbolIndex, linesTableResolved || undefined),
+      ].map(c => (c && c.startsWith('@') ? c : '')),
     };
-
-    // Patterns FormPatternTemplates has a dedicated, hand-tuned builder for.
-    // Anything else previously degraded silently to SimpleList; we now expand it
-    // deterministically from the catalog instead (single source of truth).
-    const TEMPLATED_PATTERNS = new Set([
-      'SimpleList', 'SimpleListDetails', 'DetailsMaster', 'DetailsTransaction',
-      'Dialog', 'TableOfContents', 'Lookup', 'ListPage', 'Workspace',
-    ]);
-    const intendedSpec = formPattern ? resolvePattern(formPattern) : undefined;
-
-    let expanded: string | undefined;
-    if (intendedSpec && !TEMPLATED_PATTERNS.has(intendedSpec.xmlName) && canExpandPattern(intendedSpec)) {
-      // Deterministic catalog expansion. Self-test it: only adopt the result when
-      // it is structurally error-free — otherwise fall through to the proven
-      // template path so we can never regress.
-      const candidate = expandPatternToXml(intendedSpec, templateOpts);
-      const candidateReport = await validateFormPatternXml(candidate);
-      if (!candidateReport.violations.some(v => v.severity === 'error')) {
-        expanded = candidate;
-        cloneNotes += `\n   ✅ Generated deterministically from the form-pattern catalog (pattern "${intendedSpec.xmlName}", no clone needed).`;
-      } else {
-        console.warn(`[generateSmartForm] Expander output for "${intendedSpec.xmlName}" failed self-test — falling back to template.`);
+    for (const [param, value] of [['parentCaption', parentCaption], ['childCaption', childCaption]] as const) {
+      if (value && !value.startsWith('@')) {
+        cloneNotes += `\n   ⚠️ ${param} "${value}" is plain text and was not used: tab captions take a label id (@Model:Key). Create the label first (labels tool).`;
       }
     }
 
-    if (expanded) {
-      xml = expanded;
-    } else {
-      xml = FormPatternTemplates.build(normalizedPattern, templateOpts);
-
-      // Warn when the requested pattern has no dedicated template and silently
-      // degraded to another base (or to SimpleList). The emitted <Pattern> reflects
-      // the template, not the request, and the self-test validates only the emitted
-      // pattern — so this mismatch would otherwise pass unnoticed.
-      const degradedPattern = xml.match(/<Pattern xmlns="">([^<]+)<\/Pattern>/)?.[1];
-      if (formPattern && degradedPattern) {
-        const intended = resolvePattern(formPattern);
-        if (intended && intended.xmlName.toLowerCase() !== degradedPattern.toLowerCase()) {
-          const ref = intended.referenceForms?.[0];
-          cloneNotes +=
-            `\n   ⚠️ No dedicated template for pattern "${intended.xmlName}" — generated a "${degradedPattern}" form instead.` +
-            (ref
-              ? ` For a true "${intended.xmlName}", clone a reference form: ` +
-                `generate_object(mode="scaffold", objectType="form", name="${name}", cloneFrom="${ref}", tableMapping={...}).`
-              : ` Clone a reference form for that pattern via cloneFrom=.`);
-        }
+    if (choice && !choice.template) {
+      // Deterministic catalog expansion, adopted only when structurally error-free.
+      xml = expandPatternToXml(choice.spec, templateOpts);
+      const errors = (await validateFormPatternXml(xml)).violations.filter(v => v.severity === 'error');
+      if (errors.length > 0) {
+        return {
+          content: [{
+            type: 'text',
+            text:
+              `❌ The generated "${choice.spec.xmlName}" form does not match its own pattern, so nothing was written: ` +
+              `${errors.map(v => v.excerpt).slice(0, 3).join('; ')}\n\nClone a reference form instead (cloneFrom).`,
+          }],
+          isError: true,
+        };
       }
+      cloneNotes += `\n   ✅ Generated deterministically from the form-pattern catalog (pattern "${choice.spec.xmlName}", no clone needed).`;
+    } else {
+      xml = FormPatternTemplates.build(choice?.template ?? normalizedPattern, templateOpts);
     }
 
     // Align the Design-level PatternVersion with the version this environment uses
@@ -964,6 +1095,74 @@ export async function handleGenerateSmartForm(
     }
   }
 
+  // One-line rows: String columns on an EDT with a large DisplayHeight would make every grid row tall.
+  try {
+    const fit = await fitScaffoldGridColumns(xml, symbolIndex);
+    xml = fit.xml;
+    if (fit.note) cloneNotes += `\n   ↕️ ${fit.note}`;
+  } catch {
+    /* advice only: a form without the adjustment is still valid */
+  }
+
+  // Read-only list, parent sort and the relation check for a parent/child form.
+  if (readOnly) {
+    xml = applyReadOnlyDataSources(xml);
+    cloneNotes += `\n   🔒 readOnly: AllowCreate / AllowEdit / AllowDelete = No on every data source.`;
+  }
+  if ((sortField || callerRangeField) && primaryDs?.name) {
+    const parentTable = primaryDs.table;
+    const parentXml = await findBaseObjectXml('table', parentTable, symbolIndex).catch(() => null);
+    const fields = getFieldControlMap(symbolIndex.getReadDb(), parentTable);
+    const exists = (f: string): boolean => fields.has(f.toLowerCase()) || systemFieldExists(parentXml, f) === true;
+    const sort = sortField && exists(sortField) ? sortField : undefined;
+    const range = callerRangeField && exists(callerRangeField) ? callerRangeField : undefined;
+    for (const [param, value, ok] of [['sortField', sortField, sort], ['callerRangeField', callerRangeField, range]] as const) {
+      if (value && !ok) cloneNotes += `\n   ⚠️ ${param} "${value}" is not a field of ${parentTable} — it was left out of init().`;
+    }
+    if (range && fields.size > 0) {
+      // The range value is a RecId: any other field type compiles but filters wrongly.
+      const t = fields.get(range.toLowerCase())?.typeValue;
+      if (t && t !== 'Int64') {
+        cloneNotes += `\n   ⚠️ callerRangeField "${range}" is ${t}, not Int64 (RefRecId): the range on the caller's RecId will not match. Use a field that holds a RecId.`;
+      }
+    }
+    // The form's own init(): replace a stub of the same name rather than declare it twice.
+    const removed = sort || range ? removeFormLevelInit(xml) : { xml, existing: 'none' as const };
+    if (removed.existing === 'custom') {
+      cloneNotes += `\n   ⚠️ The form already has an init() with its own code: sortField/callerRangeField were not written. Add them to it by hand.`;
+    } else if (sort || range) {
+      xml = removed.xml;
+      xml = injectMethodStubs(
+        xml,
+        { formMethods: [parentFormInitStub(primaryDs.name, parentTable, { sortField: sort, descending: sortDescending, callerRangeField: range })], dataSourceMethods: [] },
+        primaryDs.name,
+      ).xml;
+      cloneNotes +=
+        `\n   ↕️ The form's init() ` +
+        [range && `ranges ${primaryDs.name}.${range} on the record the form was opened from`,
+          sort && `sorts the list by ${sort}${sortDescending ? ' (descending)' : ''}`].filter(Boolean).join(' and ') + '.';
+    }
+  }
+  if (linesTableResolved && primaryDs?.table) {
+    try {
+      const childXml = await findBaseObjectXml('table', linesTableResolved, symbolIndex);
+      if (childXml) {
+        const relation = relationToParent(childXml, primaryDs.table);
+        if (!relation) {
+          cloneNotes +=
+            `\n   ⚠️ ${linesTableResolved} has no relation to ${primaryDs.table}: the Delayed link between the two ` +
+            `data sources is built from that relation, so the child grid would show every line. Add the relation ` +
+            `(d365fo_file modify, objectType="table", operation="add-relation") or set DataSourceLinks by hand.`;
+        }
+        if (childJoinField && !getFieldControlMap(symbolIndex.getReadDb(), linesTableResolved).has(childJoinField.toLowerCase())) {
+          cloneNotes += `\n   ⚠️ childJoinField "${childJoinField}" is not a field of ${linesTableResolved}.`;
+        }
+      }
+    } catch {
+      /* index unavailable — the relation check is advice only */
+    }
+  }
+
   // Several patterns (SimpleList's Grid, and the FieldsFieldGroups Group control
   // on SimpleListDetails/DetailsMaster) bind <DataGroup>Overview</DataGroup> —
   // this ONLY builds if the datasource table has a matching AxTableFieldGroup
@@ -998,6 +1197,7 @@ export async function handleGenerateSmartForm(
   // form that held 16 — and an agent reading "Controls: 0" reasonably concluded
   // it had to add the controls itself, duplicating ones already there (#978).
   const controlsWritten = countFormControls(xml);
+  const dataSourcesWritten = countFormDataSources(xml);
 
   // Self-test: generated XML must conform to its declared pattern.
   //  - Template path: errors mean template/catalog drift → hard-fail.
@@ -1072,6 +1272,8 @@ export async function handleGenerateSmartForm(
   // no file on disk — a build failure with no warning here. Verify the indexed
   // file_path still exists before trusting a hit; a stale row is treated the same as
   // "not found".
+  // Set when a data source points at a table that is not there: the form is written, but it is not done.
+  let unresolvedTable = false;
   try {
     const db = symbolIndex.getReadDb();
     const seenTables = new Set<string>();
@@ -1099,6 +1301,7 @@ export async function handleGenerateSmartForm(
       const alt = db.prepare(
         `SELECT name FROM symbols WHERE type = 'table' AND name LIKE ? COLLATE NOCASE ORDER BY LENGTH(name) ASC LIMIT 1`,
       ).get(`${stem}%`) as { name: string } | undefined;
+      unresolvedTable = true;
       cloneNotes +=
         `\n   ⚠️ Datasource table "${table}" ${stale ? 'is stale in the index (its file no longer exists on disk — run update_symbol_index)' : 'not found in the index'}` +
         (alt && alt.name.toLowerCase() !== table.toLowerCase() ? ` — did you mean "${alt.name}"?` : '') +
@@ -1134,7 +1337,7 @@ export async function handleGenerateSmartForm(
           text: [
             `✅ Form XML generated for **${finalName}**`,
             resolvedModel ? `   Model: ${resolvedModel}` : `   ℹ️  No model resolved — no prefix applied. Pass modelName to set prefix.`,
-            `   DataSources: ${dataSources.length}, Controls: ${controlsWritten}`,
+            `   DataSources: ${dataSourcesWritten}, Controls: ${controlsWritten}`,
             cloneNotes,
             noModelNote,
             ``,
@@ -1167,9 +1370,13 @@ export async function handleGenerateSmartForm(
   }
   const targetPath = path.join(packagePath, resolvedModel, resolvedModel, 'AxForm', `${finalName}.xml`);
   const normalizedPath = targetPath.replace(/\//g, '\\');
+  // normalizedPath is for the reply and the .rnrproj; the disk is reached through
+  // the native path. Same string on Windows; elsewhere a backslash is a file-name
+  // character, and writing to normalizedPath made one file in the working directory.
+  const diskPath = targetPath;
 
   // Verify drive/root exists
-  const driveOrRoot = path.parse(normalizedPath).root;
+  const driveOrRoot = path.parse(diskPath).root;
   if (driveOrRoot && !fs.existsSync(driveOrRoot)) {
     throw new Error(
       `❌ Drive or root path does not exist: ${driveOrRoot}\n\n` +
@@ -1178,20 +1385,20 @@ export async function handleGenerateSmartForm(
     );
   }
 
-  const dir = path.dirname(normalizedPath);
+  const dir = path.dirname(diskPath);
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true });
   }
 
   // Only a file this call brings into being may later be deleted by undo.
-  const existedBefore = fs.existsSync(normalizedPath);
-  fs.writeFileSync(normalizedPath, normalizeD365Xml(xml), 'utf-8');
+  const existedBefore = fs.existsSync(diskPath);
+  fs.writeFileSync(diskPath, normalizeD365Xml(xml), 'utf-8');
   console.log(`[generateSmartForm] Created file: ${normalizedPath}`);
 
   // Tell the index about it, the way every create/modify path does.
   // Without this the object is invisible to `search` — which is now answered
   // from the index for untyped queries — in the very session that created it.
-  await upsertWrittenFileIntoIndex(normalizedPath, { symbolIndex });
+  await upsertWrittenFileIntoIndex(diskPath, { symbolIndex });
 
   // Add to Visual Studio project if a projectPath is known
   let projectMessage = '';
@@ -1234,12 +1441,14 @@ export async function handleGenerateSmartForm(
           ``,
           `📁 File: ${normalizedPath}`,
           `📦 Model: ${resolvedModel}`,
-          `📊 DataSources: ${dataSources.length}, Controls: ${controlsWritten}`,
+          `📊 DataSources: ${dataSourcesWritten}, Controls: ${controlsWritten}`,
           cloneNotes,
           projectMessage,
           ``,
           `⛔ DO NOT call \`d365fo_file(action="create")\` — the file is already written to disk at the path above. Calling d365fo_file would create a DUPLICATE at a different path which causes build conflicts.`,
-          `⛔ DO NOT call \`generate\` again — task is COMPLETE.`,
+          unresolvedTable
+            ? `⚠️ NOT complete: a data source above points at a table that does not exist, so the form will not build. Create that table (or re-point the data source) first.`
+            : `⛔ DO NOT call \`generate\` again — task is COMPLETE.`,
           ``,
           `Next steps for the user:`,
           `1. Reload the project in Visual Studio (or close/reopen solution)`,

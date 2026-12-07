@@ -5,7 +5,7 @@ const {
   accessMock, writeFileMock, appendFileMock, unlinkMock, readFileMock, readdirMock, rmMock, statMock, spawnMock, execFileMock,
   cfgEnsureLoaded, cfgGetProjectPath, cfgGetPackagePath, cfgGetContext,
   cfgGetCustomPackagesPath, cfgGetMicrosoftPackagesPath,
-  cfgGetActiveXppConfig, cfgGetModelName, detectedRoots,
+  cfgGetActiveXppConfig, cfgGetModelName, cfgGetXrefDbServer, cfgGetXrefDbName, detectedRoots,
 } = vi.hoisted(() => {
   // Mutable stand-in for the AosService drive scan (src/utils/packagesRoot).
   const detectedRoots: string[] = [];
@@ -32,11 +32,13 @@ const {
   const cfgGetMicrosoftPackagesPath = vi.fn().mockResolvedValue(null);
   const cfgGetActiveXppConfig = vi.fn().mockResolvedValue(null);
   const cfgGetModelName = vi.fn().mockReturnValue(null);
+  const cfgGetXrefDbServer = vi.fn().mockResolvedValue(null);
+  const cfgGetXrefDbName = vi.fn().mockResolvedValue(null);
   return {
     accessMock, writeFileMock, appendFileMock, unlinkMock, readFileMock, readdirMock, rmMock, statMock, spawnMock, execFileMock,
     cfgEnsureLoaded, cfgGetProjectPath, cfgGetPackagePath, cfgGetContext,
     cfgGetCustomPackagesPath, cfgGetMicrosoftPackagesPath,
-    cfgGetActiveXppConfig, cfgGetModelName, detectedRoots,
+    cfgGetActiveXppConfig, cfgGetModelName, cfgGetXrefDbServer, cfgGetXrefDbName, detectedRoots,
   };
 });
 
@@ -65,6 +67,8 @@ vi.mock('../../src/utils/configManager.js', () => ({
     getMicrosoftPackagesPath: cfgGetMicrosoftPackagesPath,
     getActiveXppConfig: cfgGetActiveXppConfig,
     getModelName: cfgGetModelName,
+    getXrefDbServer: cfgGetXrefDbServer,
+    getXrefDbName: cfgGetXrefDbName,
   }),
 }));
 vi.mock('../../src/utils/operationLocks.js', () => ({
@@ -92,9 +96,21 @@ vi.mock('../../src/tools/sdlc/odataActionGuard.js', async () => ({
   ...(await vi.importActual<any>('../../src/tools/sdlc/odataActionGuard.js')),
   scanODataActions: scanMock,
 }));
+const { schemaScanMock } = vi.hoisted(() => ({ schemaScanMock: vi.fn() }));
+vi.mock('../../src/tools/sdlc/schemaChangeGuard.js', async () => ({
+  ...(await vi.importActual<any>('../../src/tools/sdlc/schemaChangeGuard.js')),
+  scanSchemaChanges: schemaScanMock,
+}));
+const { patternScanMock } = vi.hoisted(() => ({ patternScanMock: vi.fn() }));
+vi.mock('../../src/tools/sdlc/formPatternGuard.js', async () => ({
+  ...(await vi.importActual<any>('../../src/tools/sdlc/formPatternGuard.js')),
+  scanFormPatternErrors: patternScanMock,
+}));
 
 import path from 'path';
-import { buildProjectTool, readFullLog, renderFailureLog, trimSucceededLog } from '../../src/tools/sdlc/buildProject';
+import {
+  buildProjectTool, describeXrefPass, readFullLog, renderFailureLog, trimSucceededLog, xrefOnlyArgs,
+} from '../../src/tools/sdlc/buildProject';
 
 describe('trimSucceededLog', () => {
   const SUMMARY = ['Compilation completed', 'Errors: 0', 'Warnings: 2'];
@@ -194,6 +210,8 @@ describe('build_d365fo_project', () => {
     statMock.mockResolvedValue({ mtimeMs: 0 });
     pruneMock.mockResolvedValue({ stale: [], phantoms: [], skippedModels: [], errors: [], scanned: 0 });
     scanMock.mockResolvedValue(NO_ODATA_FINDINGS);
+    schemaScanMock.mockResolvedValue({ changed: [], errors: [] });
+    patternScanMock.mockResolvedValue({ errors: [], formsChecked: 0, unreadable: [] });
     cfgGetProjectPath.mockResolvedValue(PROJECT_PATH);
     cfgGetPackagePath.mockReturnValue(null);
     cfgGetContext.mockReturnValue({});
@@ -738,13 +756,59 @@ describe('build_d365fo_project', () => {
       expect(args).toContain('-incremental');
       // Once before xppc (recompile + deployed file), once after it (deployed file only).
       expect(scanMock.mock.calls.map(c => c[3])).toEqual([undefined, { checkRecompile: false }]);
+      expect(schemaScanMock).toHaveBeenCalledTimes(1);
       expect(text).toContain('✅ Build succeeded (xppc.exe, incremental');
+    });
+
+    it('runs a full build when a table or an EDT changed since the last build', async () => {
+      const changed = ['AxTable/ContosoRentEquipmentTable', 'AxTable/ContosoRentOrderTable', 'AxEdt/ContosoRentEquipmentId'];
+      schemaScanMock.mockResolvedValueOnce({ changed, errors: [] });
+      const { started, state, args, text } = await build();
+      expect(args).not.toContain('-incremental');
+      expect(pruneMock).not.toHaveBeenCalled();
+      expect(schemaScanMock).toHaveBeenCalledTimes(1);
+      expect(schemaScanMock.mock.calls[0][2]).toBe(MODEL_NAME);
+      expect(started.content[0].text).toContain('Full build started');
+      expect(state).toMatchObject({ fullBuild: true, autoFullBuild: { recompiled: [], missing: [], schemaChanged: changed } });
+      expect(text).toContain('✅ Build succeeded (xppc.exe, full build, switched from incremental');
+      expect(text).toContain(
+        '2 tables, 1 EDT changed since the last build: ContosoRentEquipmentTable, ContosoRentOrderTable, ContosoRentEquipmentId.',
+      );
+      expect(text).toContain('can report 0 errors where a full build fails');
+      // The OData explanation belongs to the OData reason only.
+      expect(text).not.toContain('ODataExtends.runtime');
+    });
+
+    it('gives both reasons when an entity with actions and an enum changed', async () => {
+      scanMock.mockResolvedValueOnce({ ...NO_ODATA_FINDINGS, recompiled: ['AxDataEntityView/ProbeEntity'] });
+      schemaScanMock.mockResolvedValueOnce({ changed: ['AxEnum/ContosoRentStatus'], errors: [] });
+      const { args, text } = await build();
+      expect(args).not.toContain('-incremental');
+      expect(text).toContain(
+        'changed elements with OData actions: AxDataEntityView/ProbeEntity; 1 enum changed since the last build: ContosoRentStatus.',
+      );
+      expect(text).toContain('ODataExtends.runtime');
+    });
+
+    it('does not treat fullBuild: false as an opt-out, like the OData switch', async () => {
+      schemaScanMock.mockResolvedValueOnce({ changed: ['AxTable/ContosoRentEquipmentTable'], errors: [] });
+      const { args, state } = await build({ fullBuild: false });
+      expect(args).not.toContain('-incremental');
+      expect(state.autoFullBuild.schemaChanged).toEqual(['AxTable/ContosoRentEquipmentTable']);
+    });
+
+    it('stays incremental when the table, EDT and enum scan fails', async () => {
+      schemaScanMock.mockRejectedValueOnce(new Error('boom'));
+      const { args, state } = await build();
+      expect(args).toContain('-incremental');
+      expect(state.autoFullBuild).toBeUndefined();
     });
 
     it('does not run the pre-build scan for a requested full build', async () => {
       const { args, state } = await build({ fullBuild: true });
       expect(args).not.toContain('-incremental');
       expect(scanMock.mock.calls.map(c => c[3])).toEqual([{ checkRecompile: false }]);
+      expect(schemaScanMock).not.toHaveBeenCalled();
       expect(state.autoFullBuild).toBeUndefined();
     });
 
@@ -757,6 +821,218 @@ describe('build_d365fo_project', () => {
       expect(text).not.toContain('✅ Build succeeded');
       expect(text).toContain('ProbeEntity (NewAction)');
       expect(text).toContain('fullBuild: true');
+    });
+  });
+
+  describe('form patterns, which a pipeline build checks on every form of the package', () => {
+    const lastState = () => writeFileMock.mock.calls.filter((c: any[]) => c[0].includes('d365build_state')).at(-1)![1];
+    const build = async (params: Record<string, unknown> = {}) => {
+      let closeCallback: ((code: number | null) => Promise<void>) | undefined;
+      spawnMock.mockReturnValue({
+        pid: 42,
+        unref: vi.fn(),
+        on: vi.fn().mockImplementation((event: string, cb: any) => { if (event === 'close') closeCallback = cb; }),
+      });
+      allowPaths([XPPC, PKG]);
+      await buildProjectTool({ modelName: MODEL_NAME, wait: false, ...params }, {});
+      readFileMock.mockImplementation(async (p: string) => {
+        if (p.includes('d365build_state')) return lastState();
+        if (p.includes('d365build_log')) return 'Build complete.';
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      });
+      await closeCallback!(0);
+      const state = JSON.parse(lastState());
+      readdirMock.mockResolvedValue([]);
+      const collected = await buildProjectTool({ modelName: MODEL_NAME }, {});
+      return { state, collected, text: collected.content[0].text };
+    };
+    const COLUMNS_MODE = {
+      form: 'ContosoRentEquipment', rule: 'FP011', path: 'Design/Group[HeaderGroup]',
+      excerpt: 'sub-pattern FieldsFieldGroups 1.1: ColumnsMode must be "Fill", is "Fixed" (default)',
+    };
+
+    it('fails a compiled build whose forms break their pattern, naming form, control and property', async () => {
+      patternScanMock.mockResolvedValue({ errors: [COLUMNS_MODE], formsChecked: 3, unreadable: [] });
+      const { state, collected, text } = await build();
+      // The third argument is the symbol index, for the DataMethod check (none in this context).
+      expect(patternScanMock).toHaveBeenCalledWith(PKG, MODEL_NAME, undefined);
+      expect(state.formPatternErrors).toEqual([COLUMNS_MODE]);
+      expect(collected.isError).toBe(true);
+      expect(text).toContain('❌ Compiled; form pattern errors a pipeline build rejects');
+      expect(text).not.toContain('✅ Build succeeded');
+      expect(text).toContain('AxForm/ContosoRentEquipment: Design/Group[HeaderGroup]: sub-pattern FieldsFieldGroups 1.1: ColumnsMode must be "Fill"');
+    });
+
+    it('stays green when every form follows its pattern', async () => {
+      const { state, collected, text } = await build();
+      expect(patternScanMock).toHaveBeenCalledTimes(1);
+      expect(state.formPatternErrors).toBeUndefined();
+      expect(collected.isError).toBeFalsy();
+      expect(text).toContain('✅ Build succeeded');
+    });
+
+    it('reports without failing the build when FORM_PATTERN_ENFORCE is off', async () => {
+      vi.stubEnv('FORM_PATTERN_ENFORCE', 'false');
+      try {
+        patternScanMock.mockResolvedValue({ errors: [COLUMNS_MODE], formsChecked: 1, unreadable: [] });
+        const { collected, text } = await build();
+        expect(collected.isError).toBeFalsy();
+        expect(text).toContain('⚠️ Build succeeded; form pattern errors');
+        expect(text).toContain('FORM_PATTERN_ENFORCE is off');
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('keeps the build green when the check itself fails', async () => {
+      patternScanMock.mockRejectedValue(new Error('disk gone'));
+      const { collected, text } = await build();
+      expect(collected.isError).toBeFalsy();
+      expect(text).toContain('✅ Build succeeded');
+    });
+  });
+
+  // xref: true — find_references reads the cross-reference database, and no build refilled it:
+  // after a platform update it stayed empty until someone built with -xref by hand, and every
+  // "who calls this" was answered with "no callers".
+  describe('xref: true, the cross-reference refresh', () => {
+    const XREF_SERVER = '(LocalDB)\\MSSQLLocalDB';
+    const XREF_DB = 'XRef_contoso-dev011002645169';
+    const lastState = () => writeFileMock.mock.calls.filter((c: any[]) => c[0].includes('d365build_state')).at(-1)![1];
+    const closingChild = (pid: number, code: number) => ({
+      pid,
+      unref: vi.fn(),
+      kill: vi.fn(),
+      on: vi.fn().mockImplementation((event: string, cb: any) => { if (event === 'close') queueMicrotask(() => cb(code)); }),
+    });
+    const build = async (
+      params: Record<string, unknown> = {},
+      opts: { buildExit?: number; buildLog?: string; xrefExit?: number; xrefOut?: string; xrefErr?: string } = {},
+    ) => {
+      let closeCallback: ((code: number | null) => Promise<void>) | undefined;
+      spawnMock
+        .mockReturnValueOnce({
+          pid: 42,
+          unref: vi.fn(),
+          on: vi.fn().mockImplementation((event: string, cb: any) => { if (event === 'close') closeCallback = cb; }),
+        })
+        .mockReturnValueOnce(closingChild(43, opts.xrefExit ?? 0));
+      allowPaths([XPPC, PKG]);
+      await buildProjectTool({ modelName: MODEL_NAME, wait: false, ...params }, {});
+      readFileMock.mockImplementation(async (p: string) => {
+        if (p.includes('d365build_state')) return lastState();
+        if (p.endsWith('.xref.err')) return opts.xrefErr ?? '';
+        if (p.endsWith('.xref.log')) return opts.xrefOut ?? 'Cross reference update completed.';
+        if (p.endsWith('.xppc.err')) return opts.buildLog ?? '';
+        if (p.includes('d365build_log')) return 'Build complete.';
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      });
+      await closeCallback!(opts.buildExit ?? 0);
+      const state = JSON.parse(lastState());
+      readdirMock.mockResolvedValue([]);
+      const collected = await buildProjectTool({ modelName: MODEL_NAME }, {});
+      return { state, collected, text: collected.content[0].text as string };
+    };
+
+    beforeEach(() => {
+      cfgGetXrefDbServer.mockResolvedValue(XREF_SERVER);
+      cfgGetXrefDbName.mockResolvedValue(XREF_DB);
+    });
+
+    it('runs a separate -xrefonly pass of the whole model against the configured database after the compile', async () => {
+      const { state, collected, text } = await build({ xref: true });
+
+      expect(spawnMock).toHaveBeenCalledTimes(2);
+      const [compileExe, compileArgs] = spawnMock.mock.calls[0];
+      const [xrefExe, xrefArgs] = spawnMock.mock.calls[1];
+      // The compile itself is untouched: an xref problem must never fail it.
+      expect(compileArgs.some((a: string) => a.startsWith('-xref'))).toBe(false);
+      expect(xrefExe).toBe(compileExe);
+      expect(xrefArgs).toContain('-xrefonly');
+      expect(xrefArgs).toContain(`-xrefSqlServer=${XREF_SERVER}`);
+      expect(xrefArgs).toContain(`-xrefDbName=${XREF_DB}`);
+      expect(xrefArgs).toContain(`-modelmodule=${MODEL_NAME}`);
+      expect(xrefArgs).toContain(`-metadata=${PKG}`);
+      // The compiler replaces a module's references as a whole, so the pass reads all of it.
+      expect(xrefArgs).not.toContain('-incremental');
+      expect(compileArgs).toContain('-incremental');
+      expect(xrefArgs.find((a: string) => a.startsWith('-log='))).toMatch(/\.xref\.err$/);
+
+      expect(state.status).toBe('succeeded');
+      expect(state.xref).toMatchObject({ server: XREF_SERVER, database: XREF_DB, result: { status: 'updated' } });
+      expect(collected.isError).toBeFalsy();
+      expect(text).toContain('✅ Build succeeded');
+      expect(text).toContain(`✅ ${XREF_DB} on ${XREF_SERVER} refreshed for ${MODEL_NAME}`);
+    });
+
+    // The pass can outlast FINALIZING_GRACE_MS on a large model; a waiter that saw only
+    // 'finalizing' with no live process would call the build orphaned while it still ran.
+    it('records the pass as a live process while it runs, and drops it from the final state', async () => {
+      const { state } = await build({ xref: true });
+      const states = writeFileMock.mock.calls
+        .filter((c: any[]) => c[0].includes('d365build_state'))
+        .map((c: any[]) => JSON.parse(c[1]));
+      expect(states.some(s => s.status === 'running' && s.phase === 'finalizing' && s.xrefPid === 43)).toBe(true);
+      expect(state.status).toBe('succeeded');
+      expect(state.xrefPid).toBeUndefined();
+    });
+
+    it('does nothing extra without xref: true', async () => {
+      const { state, text } = await build();
+      expect(spawnMock).toHaveBeenCalledTimes(1);
+      expect(cfgGetXrefDbName).not.toHaveBeenCalled();
+      expect(state.xref).toBeUndefined();
+      expect(text).not.toContain('Cross-references');
+    });
+
+    it('leaves server and database to xppc when nothing configures them', async () => {
+      cfgGetXrefDbServer.mockResolvedValue(null);
+      cfgGetXrefDbName.mockResolvedValue(null);
+      const { text } = await build({ xref: true });
+      const xrefArgs: string[] = spawnMock.mock.calls[1][1];
+      expect(xrefArgs).toContain('-xrefonly');
+      expect(xrefArgs.some(a => a.startsWith('-xrefSqlServer=') || a.startsWith('-xrefDbName='))).toBe(false);
+      expect(text).toContain('DYNAMICSXREFDB (xppc default) on the local SQL Server (xppc default) refreshed');
+    });
+
+    it('keeps the build green and warns when the pass fails', async () => {
+      const { state, collected, text } = await build({ xref: true }, {
+        xrefExit: 1,
+        xrefOut: 'Cannot open database "XRef_contoso-dev011002645169" requested by the login. The login failed.',
+      });
+      expect(state.status).toBe('succeeded');
+      expect(state.xref.result).toMatchObject({ status: 'failed' });
+      expect(collected.isError).toBeFalsy();
+      expect(text).toContain('⚠️ Build succeeded; cross-references not refreshed');
+      expect(text).not.toContain('✅ Build succeeded');
+      expect(text).toContain('Cross-reference refresh FAILED');
+      expect(text).toContain('exit code 1');
+      expect(text).toContain('Cannot open database');
+      expect(text).toContain('D365FO_XREF_DB_SERVER / D365FO_XREF_DB_NAME');
+    });
+
+    it('counts errors xppc reports even when it exits 0', async () => {
+      const { state } = await build({ xref: true }, { xrefErr: 'Errors: 1' });
+      expect(state.xref.result.status).toBe('failed');
+    });
+
+    it('skips the pass when the compile failed', async () => {
+      const { state, text } = await build({ xref: true }, {
+        buildExit: 1,
+        buildLog: 'Compile Error: dynamics://Class/ContosoRentProbe/Method/run: [(3,5),(3,9)]: Variable x not declared.\nErrors: 1',
+      });
+      expect(spawnMock).toHaveBeenCalledTimes(1);
+      expect(state.status).toBe('failed');
+      expect(text).toContain('the build failed, so the xref pass did not run');
+    });
+
+    it('refuses a server name that could break out of the command line', async () => {
+      cfgGetXrefDbServer.mockResolvedValue('localhost & del *');
+      const { state, text } = await build({ xref: true });
+      expect(spawnMock).toHaveBeenCalledTimes(1);
+      expect(state.status).toBe('succeeded');
+      expect(state.xref.result.status).toBe('failed');
+      expect(text).toContain('dangerous characters');
     });
   });
 
@@ -1148,5 +1424,20 @@ describe('renderFailureLog', () => {
     // 41 lines of tail + one header line, whatever the log's length.
     expect(trimmed.split('\n').length).toBeLessThanOrEqual(42);
     expect(trimmed.length).toBeLessThan(full.length);
+  });
+});
+
+describe('xrefOnlyArgs', () => {
+  it('adds -xrefonly, the target and the log to the model arguments, in that order', () => {
+    expect(xrefOnlyArgs(['-modelmodule=ContosoExt'], { server: 'SQL01', database: 'XRefDb' }, 'C:\\t\\x.err')).toEqual([
+      '-modelmodule=ContosoExt', '-xrefonly', '-xrefSqlServer=SQL01', '-xrefDbName=XRefDb', '-log=C:\\t\\x.err',
+    ]);
+  });
+});
+
+describe('describeXrefPass', () => {
+  it('says so when the collected build was started without xref: true', () => {
+    expect(describeXrefPass(undefined, true, true, 'ContosoExt')).toContain('Cross-references NOT refreshed');
+    expect(describeXrefPass(undefined, false, true, 'ContosoExt')).toBe('');
   });
 });

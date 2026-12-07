@@ -16,6 +16,20 @@ export const TABLE_FIELD_PAGE_SIZE = 50;
 /** Controls rendered before the tree is cut. A platform form can carry >1000. */
 export const DEFAULT_MAX_CONTROLS = 150;
 
+/**
+ * Form methods per page — the class page size. The bridge prints up to 400 chars of
+ * source per form method, and SalesTable has more than 60: the method list alone was
+ * the largest part of a form read once the control tree was capped.
+ */
+export const FORM_METHOD_PAGE_SIZE = 15;
+
+/** '' when nothing follows this page; otherwise the line naming the next methodOffset. */
+export function moreMethodsNote(offset: number, total: number, pageSize: number): string {
+  const rest = total - offset - pageSize;
+  if (offset >= total || rest <= 0) return '';
+  return `> ⚠️ **${rest} more methods.** Call again with \`methodOffset: ${offset + pageSize}\`.\n`;
+}
+
 export interface FieldPage<T> {
   visible: T[];
   /** Fields on the object, before filtering. */
@@ -75,6 +89,31 @@ export function fieldsFooter<T>(page: FieldPage<T>): string {
   const hidden = page.matched - page.offset - page.pageSize;
   return `\n> ⚠️ **${hidden} more fields.** Call again with \`fieldsOffset: ${page.offset + page.pageSize}\`` +
     `, or narrow with \`fieldFilter: "<substring>"\` instead of paging through them.\n`;
+}
+
+/**
+ * The `, showing a–b` part of a method list heading, or '' when `offset` is past the last
+ * method. It used to be computed regardless, so `methodOffset: 999` on 14 methods printed
+ * "showing 1000–14"; {@link methodOffsetPastEndNote} says what happened instead.
+ */
+export function methodRangeText(offset: number, total: number, pageSize: number): string {
+  if (offset >= total) return '';
+  return `, showing ${offset + 1}–${Math.min(offset + pageSize, total)}`;
+}
+
+/**
+ * '' while `offset` lands on a method; otherwise one line saying it is past the end, how many
+ * methods there are, and which offsets to call with instead. Silent for an object with no
+ * methods, whose heading already says "0 total".
+ */
+export function methodOffsetPastEndNote(offset: number, total: number, pageSize: number): string {
+  if (total === 0 || offset < total) return '';
+  const lastPage = Math.floor((total - 1) / pageSize) * pageSize;
+  const count = total === 1 ? 'is 1 method (offset 0)' : `are ${total} methods (offsets 0–${total - 1})`;
+  const next = lastPage > 0
+    ? `\`methodOffset: 0\` for the first page or \`methodOffset: ${lastPage}\` for the last`
+    : '`methodOffset: 0`';
+  return `> ⚠️ \`methodOffset: ${offset}\` is past the end: there ${count}. Call again with ${next}.\n\n`;
 }
 
 /** Mutable render budget threaded through a recursive control-tree walk. */

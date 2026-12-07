@@ -63,6 +63,7 @@ export function buildProgressMessage(toolName: string, args: Record<string, any>
           const obj = `${a.objectType ?? 'object'} ${objName ?? ''}`.trim();
           switch (op) {
             case 'add-module-reference':
+              if (p.internalsVisibleTo) return `🔗 Making model ${a.modelName ?? objName ?? ''} visible to "${p.internalsVisibleTo}"`;
               return `🔗 Referencing module "${p.moduleReference ?? ''}" from model ${a.modelName ?? objName ?? ''}`.trim();
             case 'remove-module-reference':
               return `🔗 Removing module reference "${p.moduleReference ?? ''}" from model ${a.modelName ?? objName ?? ''}`.trim();
@@ -146,6 +147,8 @@ export function buildProgressMessage(toolName: string, args: Record<string, any>
           return `🏷️ Creating label ${a.labelId ?? ''}`;
         case 'rename':
           return `🏷️ Renaming label ${a.oldLabelId ?? ''} → ${a.newLabelId ?? ''}`;
+        case 'delete':
+          return `🏷️ Deleting label ${a.labelId ?? ''}`;
         default:
           return `🏷️ Label operation${action ? ` (${action})` : ''}`;
       }

@@ -1,6 +1,6 @@
 /**
  * d365fo_file(action="project") — VS project operations, discriminated by `operation`:
- * create | delete | add-object | remove-object.
+ * create | delete | add-to-solution | add-object | remove-object.
  */
 
 import * as fs from 'fs/promises';
@@ -13,10 +13,13 @@ import { extractModelNameFromProject } from '../../utils/workspaceDetector.js';
 import { assertProjectPathAllowed } from '../../utils/pathContainment.js';
 import { ProjectFileManager } from '../../workspace/projectFile.js';
 import { solutionsListingProject, solutionMateProjects } from '../../workspace/projectScaffold.js';
-import { axFolderForObjectType, hasAxFolder, resolveMembership } from '../../workspace/projectMembership.js';
-import { handleCreateProject, handleDeleteProject } from './createProject.js';
+import {
+  axFolderForObjectType, hasAxFolder, labelLanguagesInIncludes, readProjectIncludes, resolveMembership,
+} from '../../workspace/projectMembership.js';
+import { isValidAssemblyReference } from '../../workspace/projectFile.js';
+import { handleCreateProject, handleDeleteProject, handleAddToSolution } from './createProject.js';
 
-export const PROJECT_OPERATIONS = ['create', 'delete', 'add-object', 'remove-object'] as const;
+export const PROJECT_OPERATIONS = ['create', 'delete', 'add-to-solution', 'add-object', 'remove-object'] as const;
 const MAX_OBJECTS = 20;
 
 const text = (t: string, isError = false) => ({ content: [{ type: 'text', text: t }], ...(isError ? { isError: true } : {}) });
@@ -37,6 +40,7 @@ export async function handleProject(args: Record<string, unknown>) {
   switch (op) {
     case 'create': return handleCreateProject(args);
     case 'delete': return handleDeleteProject(args);
+    case 'add-to-solution': return handleAddToSolution(args);
     case 'add-object':
     case 'remove-object': return handleMembership(op, args);
     default:
@@ -101,8 +105,12 @@ async function handleMembership(op: 'add-object' | 'remove-object', args: Record
     const id = `${objectType} ${objectName}`;
     const fail = (why: string) => { failed++; rows.push(`❌ ${id}: ${why}`); };
     if (objectType === 'label-file') {
-      if (op === 'remove-object') { fail('label-file removal is not supported.'); continue; }
       try {
+        if (op === 'remove-object') {
+          const r = await removeLabelFile(mgr, projectPath, objectName, siblings, a.languages, a.allowOrphan);
+          if (r.refused) fail(r.refused); else rows.push(`${r.icon} ${id}: ${r.note}`);
+          continue;
+        }
         const onDisk = await labelLanguages(cfg, modelName, objectName, a.packagePath);
         if (!onDisk.length) { fail('no label descriptor files (<name>_<lang>.xml) found in the model — check the label file name.'); continue; }
         // An explicit list is checked against the files too: an entry for a language
@@ -118,6 +126,25 @@ async function handleMembership(op: 'add-object' | 'remove-object', args: Record
         }
         const added = await mgr.addLabelToProject(projectPath, objectName, langs);
         rows.push(added.length ? `✅ ${id}: added (${langs.join(', ')}).` : `ℹ️ ${id}: already in the project.`);
+      } catch (e) { fail((e as Error)?.message ?? String(e)); }
+      continue;
+    }
+    if (objectType === 'reference') {
+      // A .NET assembly reference (objectName = System.Security), not an AOT object: no
+      // file on disk to find, no other project to leave it orphaned from.
+      const assembly = objectName.trim();
+      if (!isValidAssemblyReference(assembly)) {
+        fail('objectName must be an assembly name such as System.Security (or its full name, ' +
+          'Name, Version=…, Culture=…, PublicKeyToken=…).');
+        continue;
+      }
+      try {
+        const done = op === 'add-object'
+          ? await mgr.addReferenceToProject(projectPath, assembly)
+          : await mgr.removeReferenceFromProject(projectPath, assembly);
+        rows.push(done
+          ? `✅ ${id}: ${op === 'add-object' ? 'added' : 'removed'}.`
+          : `ℹ️ ${id}: ${op === 'add-object' ? 'already in the project' : 'not in the project'}.`);
       } catch (e) { fail((e as Error)?.message ?? String(e)); }
       continue;
     }
@@ -147,6 +174,38 @@ async function handleMembership(op: 'add-object' | 'remove-object', args: Record
 
   const head = `${failed ? '⚠️' : '✅'} ${label} on ${path.basename(projectPath)} — ${objects.length - failed}/${objects.length} ok`;
   return text(`${head}\n${rows.join('\n')}\nReload the project in Visual Studio if it is open.`, failed > 0);
+}
+
+/**
+ * remove-object for a label file: the reverse of add-object, under the same rules
+ * as every other object type. The languages are the ones the project lists
+ * (narrowed by `languages`), the files on disk are not looked at or touched, and
+ * a language no other project of the model lists needs allowOrphan.
+ */
+async function removeLabelFile(
+  mgr: ProjectFileManager, projectPath: string, labelFileId: string, siblings: readonly string[],
+  languages: string[] | undefined, allowOrphan: boolean | undefined,
+): Promise<{ refused?: string; icon?: string; note?: string }> {
+  const listed = labelLanguagesInIncludes(await readProjectIncludes(projectPath), labelFileId);
+  const wanted = languages?.length
+    ? listed.filter(l => languages.some(w => w.toLowerCase() === l.toLowerCase()))
+    : listed;
+  if (!wanted.length) return { icon: 'ℹ️', note: 'not in the project.' };
+  if (!allowOrphan) {
+    const lonely: string[] = [];
+    for (const lang of wanted) {
+      const m = await resolveMembership('AxLabelFile', `${labelFileId}_${lang}`, projectPath, siblings);
+      if (m.owners.length < 2) lonely.push(lang);
+    }
+    if (lonely.length) {
+      return { refused: `the only project referencing it (${lonely.join(', ')}) — it would leave Visual Studio ` +
+        '(allowOrphan=true to remove anyway).' };
+    }
+  }
+  const removed = await mgr.removeLabelFromProject(projectPath, labelFileId, wanted);
+  return removed.length
+    ? { icon: '✅', note: `removed (${removed.join(', ')}, files untouched).` }
+    : { icon: 'ℹ️', note: 'not in the project.' };
 }
 
 /** Languages a label file has on disk: the `<id>_<lang>.xml` descriptors in the model's AxLabelFile folder. */

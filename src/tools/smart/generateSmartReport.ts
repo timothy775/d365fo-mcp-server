@@ -1242,25 +1242,29 @@ export async function handleGenerateSmartReport(
   for (const obj of generatedObjects) {
     const targetPath = path.join(pkgPath, resolvedModel!, resolvedModel!, obj.aotFolder, `${obj.objectName}.xml`);
     const normalizedPath = targetPath.replace(/\//g, '\\');
+    // normalizedPath is for the reply and the .rnrproj; the disk is reached through
+    // the native path. Same string on Windows; elsewhere a backslash is a file-name
+    // character, and writing to normalizedPath made one file in the working directory.
+    const diskPath = targetPath;
 
-    const dir = path.dirname(normalizedPath);
+    const dir = path.dirname(diskPath);
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
 
     // Guard: refuse to overwrite existing table files (would destroy existing methods, fields, etc.)
-    if (obj.objectType === 'table' && fs.existsSync(normalizedPath)) {
+    if (obj.objectType === 'table' && fs.existsSync(diskPath)) {
       results.push(`⚠️ ${obj.objectType}: ${normalizedPath} — SKIPPED (file already exists, would destroy existing content). Use \`d365fo_file(action="modify")\` to modify existing tables.`);
       log(`Skipped existing table: ${normalizedPath}`);
       continue;
     }
 
     // Only a file this call brings into being may later be deleted by undo.
-    const existedBefore = fs.existsSync(normalizedPath);
-    fs.writeFileSync(normalizedPath, normalizeD365Xml(obj.content), 'utf-8');
+    const existedBefore = fs.existsSync(diskPath);
+    fs.writeFileSync(diskPath, normalizeD365Xml(obj.content), 'utf-8');
     // Same reason as the other generators: an object the index never hears
     // about is missing from the untyped `search` that now answers from it.
-    await upsertWrittenFileIntoIndex(normalizedPath, { symbolIndex });
+    await upsertWrittenFileIntoIndex(diskPath, { symbolIndex });
 
     let projectMsg = '';
     let addedToProject: string | undefined;
@@ -1320,7 +1324,11 @@ export async function handleGenerateSmartReport(
  * into every ReportSection inside the AxReport XML (CDATA-embedded RDL).
  * The header is placed before the closing </ReportSection> tag.
  */
-function injectRdlPageHeader(axReportXml: string, caption: string): string {
+export function injectRdlPageHeader(axReportXml: string, caption: string): string {
+  // A label id is only resolved inside =Labels!@Id; a bare @Id renders literally.
+  const titleValue = /^@[A-Za-z_]\w*(?::[A-Za-z_]\w*)?$/.test(caption)
+    ? `=Labels!${caption}`
+    : caption.replace(/[<>&"]/g, c => c === '<' ? '&lt;' : c === '>' ? '&gt;' : c === '&' ? '&amp;' : '&quot;');
   const pageHeaderXml = [
     `      <PageHeader>`,
     `        <PrintOnFirstPage>true</PrintOnFirstPage>`,
@@ -1335,7 +1343,7 @@ function injectRdlPageHeader(axReportXml: string, caption: string): string {
     `          </Textbox>`,
     `          <Textbox Name="ReportTitle">`,
     `            <CanGrow>true</CanGrow>`,
-    `            <Value>${caption.replace(/[<>&"]/g, c => c === '<' ? '&lt;' : c === '>' ? '&gt;' : c === '&' ? '&amp;' : '&quot;')}</Value>`,
+    `            <Value>${titleValue}</Value>`,
     `            <Style><FontSize>9pt</FontSize></Style>`,
     `            <Top>0.25in</Top><Left>0in</Left><Width>4in</Width><Height>0.25in</Height>`,
     `          </Textbox>`,

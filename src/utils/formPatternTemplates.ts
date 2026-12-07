@@ -97,6 +97,8 @@ export const CAPTION_LABELS = {
   summary: '@SYS15560',
   // The related-links section caption shipped workspaces use most.
   relatedLinks: '@SYS72248',
+  // "List": the default workspace list section when the caller names none.
+  list: '@SYS6188',
 } as const;
 
 /**
@@ -903,8 +905,18 @@ ${gridPanelFieldControls}\t\t\t\t\t\t\t\t</Controls>
     const linesDsFields = dsFieldList(linesFields);
 
     // DetailsTransaction v1.4 carries the title in a DetailTitleContainer header
-    // (HeaderInfo) bound to the record's identifying field.
-    const titleField = gridFields[0];
+    // (HeaderInfo) bound to the record's identifying field. The pattern requires its
+    // HeaderTitle String even when no field is known yet (the platform's
+    // PatternAnalyzer rejects the form without it), so it is then written unbound,
+    // as DetailsMaster does with its TitleField. The table's own TitleField1 is the field to bind;
+    // the first grid field is alphabetical and only right by accident (ContosoEvalRentHeader's title
+    // is RentId, and CustAccount sorts before it).
+    // The pattern fixes HeaderTitle to a String control, and a String control over a date,
+    // number or enum field fails the build ("Data type mismatch"): such a title stays unbound.
+    const titleCandidate = opt.titleField ?? gridFields[0];
+    const titleField = titleCandidate && controlForField(titleCandidate, opt.fieldTypes).typeValue === 'String'
+      ? titleCandidate
+      : undefined;
 
     return `<?xml version="1.0" encoding="utf-8"?>
 <AxForm xmlns:i="http://www.w3.org/2001/XMLSchema-instance" xmlns="Microsoft.Dynamics.AX.Metadata.V6">
@@ -1046,7 +1058,7 @@ ${navListColumns}\t\t\t\t\t\t</Controls>
 \t\t\t\t\t\t\t\t<FormControlExtension
 \t\t\t\t\t\t\t\t\ti:nil="true" />
 \t\t\t\t\t\t\t\t<Controls>
-${titleField ? `\t\t\t\t\t\t\t\t\t<AxFormControl xmlns=""
+\t\t\t\t\t\t\t\t\t<AxFormControl xmlns=""
 \t\t\t\t\t\t\t\t\t\t\ti:type="AxFormStringControl">
 \t\t\t\t\t\t\t\t\t\t<Name>HeaderTitle</Name>
 \t\t\t\t\t\t\t\t\t\t<Skip>Yes</Skip>
@@ -1054,11 +1066,12 @@ ${titleField ? `\t\t\t\t\t\t\t\t\t<AxFormControl xmlns=""
 \t\t\t\t\t\t\t\t\t\t<WidthMode>SizeToAvailable</WidthMode>
 \t\t\t\t\t\t\t\t\t\t<FormControlExtension
 \t\t\t\t\t\t\t\t\t\t\ti:nil="true" />
-\t\t\t\t\t\t\t\t\t\t<DataField>${titleField}</DataField>
+${titleField ? `\t\t\t\t\t\t\t\t\t\t<DataField>${titleField}</DataField>
 \t\t\t\t\t\t\t\t\t\t<DataSource>${dsName}</DataSource>
-\t\t\t\t\t\t\t\t\t\t<ShowLabel>No</ShowLabel>
+` : ''}\t\t\t\t\t\t\t\t\t\t<ShowLabel>No</ShowLabel>
 \t\t\t\t\t\t\t\t\t\t<Style>TitleField</Style>
-\t\t\t\t\t\t\t\t\t</AxFormControl>\n` : ''}\t\t\t\t\t\t\t\t</Controls>
+\t\t\t\t\t\t\t\t\t</AxFormControl>
+\t\t\t\t\t\t\t\t</Controls>
 \t\t\t\t\t\t\t\t<ArrangeMethod>HorizontalLeft</ArrangeMethod>
 \t\t\t\t\t\t\t\t<FrameType>None</FrameType>
 \t\t\t\t\t\t\t\t<Style>DetailTitleContainer</Style>
@@ -1212,7 +1225,6 @@ ${lineDetailControls}\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t</Controls>
 \t\t\t\t\t\t\t\t\t\t\t\t\t\t\t</AxFormControl>
 \t\t\t\t\t\t\t\t\t\t\t\t\t\t</Controls>
 \t\t\t\t\t\t\t\t\t\t\t\t\t\t<Caption>${CAPTION_LABELS.lineDetails}</Caption>
-\t\t\t\t\t\t\t\t\t\t\t\t\t\t<DataSource>${linesDsName}</DataSource>
 \t\t\t\t\t\t\t\t\t\t\t\t\t\t<FastTabExpanded>No</FastTabExpanded>
 \t\t\t\t\t\t\t\t\t\t\t\t\t</AxFormControl>
 \t\t\t\t\t\t\t\t\t\t\t\t</Controls>
@@ -1369,15 +1381,17 @@ ${gridPanelColumns}\t\t\t\t\t\t\t\t</Controls>
       ? `\t\t<Caption xmlns="">${caption}</Caption>\n`
       : '';
 
-    // Body fields: from gridFields or empty
+    // Body fields: from gridFields or empty. Without a data source there is nothing to
+    // bind to, so those stay plain strings.
     const bodyFieldControls = gridFields.map(f =>
-      `\t\t\t\t\t<AxFormControl xmlns=""\n` +
-      `\t\t\t\t\t\t\ti:type="AxFormStringControl">\n` +
-      `\t\t\t\t\t\t<Name>${f}</Name>\n` +
-      `\t\t\t\t\t\t<Type>String</Type>\n` +
-      `\t\t\t\t\t\t<FormControlExtension\n\t\t\t\t\t\t\ti:nil="true" />\n` +
-      (dsName ? `\t\t\t\t\t\t<DataField>${f}</DataField>\n\t\t\t\t\t\t<DataSource>${dsName}</DataSource>\n` : '') +
-      `\t\t\t\t\t</AxFormControl>\n`
+      dsName
+        ? FormPatternTemplates.fieldControl(f, dsName, '\t\t\t\t\t', '', opt.fieldTypes)
+        : `\t\t\t\t\t<AxFormControl xmlns=""\n` +
+          `\t\t\t\t\t\t\ti:type="AxFormStringControl">\n` +
+          `\t\t\t\t\t\t<Name>${f}</Name>\n` +
+          `\t\t\t\t\t\t<Type>String</Type>\n` +
+          `\t\t\t\t\t\t<FormControlExtension\n\t\t\t\t\t\t\ti:nil="true" />\n` +
+          `\t\t\t\t\t</AxFormControl>\n`
     ).join('');
 
     const dsXml = dsName && dsTable
@@ -1670,14 +1684,7 @@ ${tabPageControls}\t\t\t\t</Controls>
       : '';
 
     const fieldControls = gridFields.map(f =>
-      `\t\t\t\t\t<AxFormControl xmlns=""\n` +
-      `\t\t\t\t\t\t\ti:type="AxFormStringControl">\n` +
-      `\t\t\t\t\t\t<Name>Grid_${f}</Name>\n` +
-      `\t\t\t\t\t\t<Type>String</Type>\n` +
-      `\t\t\t\t\t\t<FormControlExtension\n\t\t\t\t\t\t\ti:nil="true" />\n` +
-      `\t\t\t\t\t\t<DataField>${f}</DataField>\n` +
-      `\t\t\t\t\t\t<DataSource>${dsName}</DataSource>\n` +
-      `\t\t\t\t\t</AxFormControl>\n`
+      FormPatternTemplates.fieldControl(f, dsName, '\t\t\t\t\t', 'Grid_', opt.fieldTypes)
     ).join('');
 
     return `<?xml version="1.0" encoding="utf-8"?>
@@ -1759,14 +1766,7 @@ ${fieldControls}\t\t\t\t</Controls>
     const defaultCol = gridFields.length > 0 ? `Grid_${gridFields[0]}` : `Grid_${dsName}`;
 
     const fieldControls = gridFields.map(f =>
-      `\t\t\t\t\t<AxFormControl xmlns=""\n` +
-      `\t\t\t\t\t\t\ti:type="AxFormStringControl">\n` +
-      `\t\t\t\t\t\t<Name>Grid_${f}</Name>\n` +
-      `\t\t\t\t\t\t<Type>String</Type>\n` +
-      `\t\t\t\t\t\t<FormControlExtension\n\t\t\t\t\t\t\ti:nil="true" />\n` +
-      `\t\t\t\t\t\t<DataField>${f}</DataField>\n` +
-      `\t\t\t\t\t\t<DataSource>${dsName}</DataSource>\n` +
-      `\t\t\t\t\t</AxFormControl>\n`
+      FormPatternTemplates.fieldControl(f, dsName, '\t\t\t\t\t', 'Grid_', opt.fieldTypes)
     ).join('');
 
     return `<?xml version="1.0" encoding="utf-8"?>
@@ -1796,8 +1796,8 @@ public class ${formName} extends FormRun
 \t\t\t<Fields />
 \t\t\t<ReferencedDataSources />
 \t\t\t<AllowCreate>No</AllowCreate>
-\t\t\t<AllowEdit>No</AllowEdit>
 \t\t\t<AllowDelete>No</AllowDelete>
+\t\t\t<AllowEdit>No</AllowEdit>
 \t\t\t<InsertIfEmpty>No</InsertIfEmpty>
 \t\t\t<DataSourceLinks />
 \t\t\t<DerivedDataSources />
@@ -1924,12 +1924,17 @@ ${fieldControls}\t\t\t\t</Controls>
   //              ListSection(s) (TabPage) → CustomFilterGroup + Grid per section
   // ---------------------------------------------------------------------------
   static buildWorkspace(opt: FormTemplateOptions): string {
-    const { formName, dsName = formName, dsTable = dsName, caption, sections = [] } = opt;
+    const { formName, dsName = formName, dsTable = dsName, caption } = opt;
     const captionXml = caption
       ? `\t\t<Caption xmlns="">${caption}</Caption>\n`
       : '';
 
-    // Generate extra panorama list sections from the `sections` option
+    // The panorama list sections, from the `sections` option. WorkspaceOperational
+    // 1.1 requires at least one (its SectionTabbedList part has no 0..1 count):
+    // without one the platform's PatternAnalyzer pairs RelatedLinksSection with that
+    // part and reports SectionRelatedLinks missing, and a pipeline build rejects the
+    // form. So a caller that names none gets one list over the primary data source.
+    const sections = opt.sections?.length ? opt.sections : [{ name: 'List', caption: CAPTION_LABELS.list }];
     const listSections = sections.map((sec, idx) =>
       `\t\t\t\t\t<AxFormControl xmlns=""\n` +
       `\t\t\t\t\t\t\ti:type="AxFormTabPageControl">\n` +
@@ -1979,9 +1984,9 @@ ${fieldControls}\t\t\t\t</Controls>
       `\t\t\t\t\t\t\t\t<Style>Tabular</Style>\n` +
       `\t\t\t\t\t\t\t</AxFormControl>\n` +
       `\t\t\t\t\t\t</Controls>\n` +
-      `\t\t\t\t\t\t<FastTabExpanded>Yes</FastTabExpanded>\n` +
-      `\t\t\t\t\t\t<FrameType>None</FrameType>\n` +
+      // Caption before FastTabExpanded, or the deserializer drops it; a tab page has no FrameType.
       `\t\t\t\t\t\t<Caption>${sec.caption}</Caption>\n` +
+      `\t\t\t\t\t\t<FastTabExpanded>Yes</FastTabExpanded>\n` +
       `\t\t\t\t\t</AxFormControl>\n`
     ).join('');
 
@@ -2012,8 +2017,8 @@ public class ${formName} extends FormRun
 \t\t\t<Fields />
 \t\t\t<ReferencedDataSources />
 \t\t\t<AllowCreate>No</AllowCreate>
-\t\t\t<AllowEdit>No</AllowEdit>
 \t\t\t<AllowDelete>No</AllowDelete>
+\t\t\t<AllowEdit>No</AllowEdit>
 \t\t\t<InsertIfEmpty>No</InsertIfEmpty>
 \t\t\t<DataSourceLinks />
 \t\t\t<DerivedDataSources />

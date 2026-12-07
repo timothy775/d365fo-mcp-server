@@ -8,6 +8,7 @@ import { bridgeRefreshProvider } from '../../bridge/index.js';
 import { isFileUnderRoot } from '../../utils/pathContainment.js';
 import { lookupCreatedArtifact, forgetCreatedArtifact, type CreatedArtifact } from '../../workspace/createdArtifactLedger.js';
 import { removeCompilerMetadataFor } from './compilerMetadataPrune.js';
+import { tfvcPendingChange, tfvcUndoFile } from './tfvcTool.js';
 
 /** The line an undo appends when it also removed the element's compiler-metadata copy. */
 function compilerCopyNote(removed: string | null): string {
@@ -95,11 +96,15 @@ export const undoLastModificationTool = async (params: any, context: XppServerCo
       // Not inside a git repository — e.g. the D365FO sandbox
       // K:\AosService\PackagesLocalDirectory. The git-based revert/delete cannot
       // help here. Fall back to the create-artifact ledger: undo may delete a file
-      // ONLY when d365fo_file(action="create") recorded creating it (genuinely new)
+      // ONLY when a create tool recorded creating it (genuinely new)
       // in THIS server session. Anything not in the ledger keeps the original
       // "not inside a git repository" error — the non-git path never deletes an
       // arbitrary or pre-existing file.
       // (Corpus: eval/corpus/runs/2026-07-21T__L3-custom-service-basic__a2a4131.json.)
+      // A model under TFVC (a local workspace on PackagesLocalDirectory) is not in git either:
+      // a file with a pending TFVC change is reverted with tf vc undo, when the tfvc tool is enabled.
+      const tfvcResult = await undoViaTfvc(absolutePath, context);
+      if (tfvcResult) return tfvcResult;
       const ledgerResult = await undoViaLedger(absolutePath, context);
       if (ledgerResult) return ledgerResult;
       return {
@@ -187,13 +192,14 @@ export const undoLastModificationTool = async (params: any, context: XppServerCo
       };
     }
 
+    const createdEntry = lookupCreatedArtifact(absolutePath);
     fs.unlinkSync(absolutePath);
     // The create registered this file in a .rnrproj; deleting it without that
     // entry leaves a <Content Include> pointing at nothing, which nothing else in
     // the session removes and only VS reports. A model directory under source
     // control takes this path, not the ledger one below.
     const projectNote = await removeFromProjectAndForget(absolutePath);
-    const metaNote = compilerCopyNote(await removeCompilerMetadataFor(absolutePath));
+    const metaNote = compilerCopyNote(await removeCompilerMetadataFor(absolutePath)) + await modelTidyNote(createdEntry);
     await cleanupIndexAfterUndo(context, absolutePath, 'deleted');
     return {
       content: [{ type: 'text', text: 'Successfully undid file creation (deleted untracked file): ' + absolutePath + projectNote + metaNote + '\nStale index entries cleaned up.' }],
@@ -207,8 +213,51 @@ export const undoLastModificationTool = async (params: any, context: XppServerCo
 };
 
 /**
- * Non-git undo path. Safe by construction: it acts ONLY on a file that
- * d365fo_file(action="create") recorded creating (genuinely new) in this session.
+ * TFVC undo path: the file has a pending change in a TFVC workspace (only looked up when the tfvc
+ * tool is enabled). An edit or delete goes back to the server version — like git checkout, that
+ * drops every uncommitted change in the file. A pending add is un-pended; the file itself is then
+ * deleted only if this session created it (the ledger rule), otherwise it stays as a detected add.
+ * Returns null when TFVC does not apply, so the caller falls back to the ledger.
+ */
+async function undoViaTfvc(
+  absolutePath: string,
+  context: XppServerContext,
+): Promise<{ content: Array<{ type: string; text: string }>; isError?: boolean } | null> {
+  const pending = await tfvcPendingChange(absolutePath);
+  if (!pending) return null;
+  if (!pending.inScope) {
+    // A file this session created is still the ledger's to remove, as without TFVC.
+    if (lookupCreatedArtifact(absolutePath)) return null;
+    return {
+      content: [{ type: 'text', text: 'Refusing to undo ' + absolutePath + ': it has a pending TFVC change, but it is outside the TFVC scope ' +
+        '(the active model folder, its descriptor, the active project folder and tfvc.extraPaths). Nothing was changed.' }],
+      isError: true,
+    };
+  }
+  const res = await tfvcUndoFile(pending.tf, pending.config, absolutePath);
+  if (res.code !== 0) {
+    return {
+      content: [{ type: 'text', text: 'tf vc undo failed for ' + absolutePath + ' (exit ' + res.code + '):\n' + (res.stdout + '\n' + res.stderr).trim().slice(0, 1500) }],
+      isError: true,
+    };
+  }
+  const changes = pending.change.changes.join(' ');
+  if (pending.change.changes.some(c => /^add$/i.test(c))) {
+    const ledger = await undoViaLedger(absolutePath, context);
+    if (ledger) return { ...ledger, content: [{ type: 'text', text: 'Undid the pending TFVC add (tf vc undo). ' + ledger.content[0].text }] };
+    return {
+      content: [{ type: 'text', text: 'Undid the pending TFVC add of ' + absolutePath + ' (tf vc undo). The file is still on disk, now a detected change outside version control; this session did not create it, so it was not deleted.' }],
+    };
+  }
+  await cleanupIndexAfterUndo(context, absolutePath, fs.existsSync(absolutePath) ? 'reverted' : 'deleted');
+  return {
+    content: [{ type: 'text', text: 'Reverted ' + absolutePath + ' to its TFVC server version (tf vc undo of pending ' + changes + '). Every uncommitted change in the file is gone.\nSymbol index updated to reflect the reverted state.' }],
+  };
+}
+
+/**
+ * Non-git undo path. Safe by construction: it acts ONLY on a file that a
+ * create tool recorded creating (genuinely new) in this session.
  * Returns null when the path is not in the ledger, so the caller can fall back to
  * the original "not inside a git repository" error. Deletes the created file and
  * cleans its .rnrproj entry (when the create recorded a project) plus the index.
@@ -240,12 +289,27 @@ async function undoViaLedger(
 
   fs.unlinkSync(absolutePath);
   const projectNote = await removeFromProjectAndForget(absolutePath);
-  const metaNote = compilerCopyNote(await removeCompilerMetadataFor(absolutePath));
+  const metaNote = compilerCopyNote(await removeCompilerMetadataFor(absolutePath)) + await modelTidyNote(entry);
   await cleanupIndexAfterUndo(context, absolutePath, 'deleted');
 
   return {
     content: [{ type: 'text', text: 'Successfully undid file creation (deleted session-created file outside git): ' + absolutePath + projectNote + metaNote + '\nStale index entries cleaned up.' }],
   };
+}
+
+/**
+ * A model descriptor this session created leaves more behind than its file: the
+ * folders made for it and its configuration entries. Dynamic import for the same
+ * reason as removeFromProjectSafe below.
+ */
+async function modelTidyNote(entry: CreatedArtifact | undefined): Promise<string> {
+  if (entry?.objectType !== 'model-descriptor') return '';
+  try {
+    const { tidyAfterModelUndo } = await import('../write/modelLifecycle.js');
+    return await tidyAfterModelUndo(entry.filePath, entry.addedConfigKeys ?? []);
+  } catch {
+    return '';
+  }
 }
 
 /**
@@ -272,10 +336,13 @@ async function removeFromProjectAndForget(absolutePath: string): Promise<string>
  * Uses a dynamic import to avoid a static dependency cycle with createD365File.ts.
  */
 async function removeFromProjectSafe(entry: CreatedArtifact): Promise<void> {
-  if (!entry.projectPath || !entry.objectType || !entry.objectName) return;
+  if (!entry.projectPath) return;
+  if (!entry.projectInclude && (!entry.objectType || !entry.objectName)) return;
   try {
     const { ProjectFileManager } = await import('../../workspace/projectFile.js');
-    await new ProjectFileManager().removeFromProject(entry.projectPath, entry.objectType, entry.objectName);
+    const pfm = new ProjectFileManager();
+    if (entry.projectInclude) await pfm.removeIncludeFromProject(entry.projectPath, entry.projectInclude);
+    else await pfm.removeFromProject(entry.projectPath, entry.objectType!, entry.objectName!);
   } catch (e) {
     console.error(`[undo] Non-git project cleanup failed (non-fatal): ${e}`);
   }

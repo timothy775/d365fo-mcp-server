@@ -10,7 +10,8 @@ import { findDescriptorPath } from '../metadata/modelDescriptor.js';
 import * as os from 'os';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { autoDetectD365Project, detectD365Project, scanAllD365Projects, extractModelNameFromProject, detectGitBranch, isMicrosoftDemoModel, distinctCustomModels, type D365ProjectInfo } from './workspaceDetector.js';
-import { registerCustomModel, getCustomModels } from './modelClassifier.js';
+import { registerCustomModel } from './modelClassifier.js';
+import { scanDescriptors } from '../metadata/modelInventory.js';
 import { XppConfigProvider, type XppEnvironmentConfig } from './xppConfigProvider.js';
 import { FALLBACK_PACKAGES_ROOT, findPackagesRoot, warmPackagesRoots } from './packagesRoot.js';
 import { debugLog } from './logger.js';
@@ -915,10 +916,10 @@ class ConfigManager {
     // loop. Resolves immediately once warm, which it is after the first call.
     await warmPackagesRoots();
 
-    // Register the explicitly-configured custom models exactly once. The target
+    // Register the explicitly-configured target model exactly once. The target
     // model resolved from configuration (D365FO_MODEL_NAME env var or a modelName
-    // key in .mcp.json) is custom by definition, as are any CUSTOM_MODELS entries.
-    // Registering them here makes isCustomModel() deterministic regardless of call
+    // key in .mcp.json) is custom by definition.
+    // Registering it here makes isCustomModel() deterministic regardless of call
     // ordering — without it, a long model name whose ISV prefix is only an
     // abbreviation (e.g. prefix "CR" for "ContosoRobotics") is misclassified as a
     // Microsoft standard model until some later operation happens to register it.
@@ -930,13 +931,10 @@ class ConfigManager {
         registerCustomModel(configuredModel);
       }
 
-      // CUSTOM_MODELS literals (wildcard patterns are matched directly by
-      // isCustomModel, so they don't need to be registered as exact names).
-      for (const entry of getCustomModels()) {
-        if (!entry.includes('*')) {
-          registerCustomModel(entry);
-        }
-      }
+      // CUSTOM_MODELS entries are deliberately NOT registered. isCustomModel()
+      // matches the live list itself (literals and wildcards, case-insensitive),
+      // and the registry is add-only: a literal copied into it here would stay
+      // custom after the user took it off the list (see reloadCustomModels).
     }
   }
 
@@ -1779,7 +1777,22 @@ class ConfigManager {
       console.error(`[ConfigManager] XPP config loaded: ${this.xppConfig.configName} v${this.xppConfig.version}`);
       console.error(`   Custom packages: ${this.xppConfig.customPackagesPath}`);
       console.error(`   Microsoft packages: ${this.xppConfig.microsoftPackagesPath}`);
+      this.registerCustomRootModels(this.xppConfig.customPackagesPath);
     }
+  }
+
+  /**
+   * UDE: classify by path, the way the metadata extract does. With no hand-written
+   * CUSTOM_MODELS list, every model whose descriptor sits under the custom packages root is
+   * custom — including one created by this server in an earlier session, whose name matches
+   * neither EXTENSION_PREFIX nor the configured model. A non-empty list stays the user's
+   * deliberate choice and is left alone.
+   */
+  private registerCustomRootModels(customRoot: string | null | undefined): void {
+    if (!customRoot || process.env.CUSTOM_MODELS?.split(',').some(m => m.trim())) return;
+    try {
+      for (const model of scanDescriptors([customRoot]).models) registerCustomModel(model.name);
+    } catch { /* classification falls back to the name-based sources */ }
   }
 }
 

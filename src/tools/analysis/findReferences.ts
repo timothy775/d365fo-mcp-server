@@ -21,6 +21,7 @@ import {
   type XrefSourceContext,
 } from '../../xref/xrefSource.js';
 import * as fs from 'fs';
+import { findMenuItemPlacements, renderPlacements } from '../readers/menuPlacement.js';
 import { readIndexedMethodSources } from '../../utils/indexedMethodSource.js';
 
 export const FindReferencesArgsSchema = z.object({
@@ -432,10 +433,39 @@ interface Reference {
   caller?: string;
 }
 
+/**
+ * A menu item's where-used from the xref DB leaves out the menus that hold it (a
+ * menu extension's element names the item in <MenuItemName>, and where-used came
+ * back 0 although one did), so a menu-item lookup also reports its placements,
+ * read from the AxMenu / AxMenuExtension files.
+ */
 export async function findReferencesTool(
   request: CallToolRequest,
   context: XppServerContext,
   mode: ServerMode = SERVER_MODE,
+) {
+  const result: any = await findReferencesCore(request, context, mode);
+  const parsed = FindReferencesArgsSchema.safeParse(request.params.arguments);
+  if (!parsed.success || parsed.data.targetType !== 'menu-item') return result;
+  const target = (parsed.data.targetName ?? parsed.data.name)!.trim();
+  if (!target || target.startsWith('/')) return result;
+  try {
+    const found = await findMenuItemPlacements(target, context.symbolIndex);
+    const first = result?.content?.[0];
+    if (first?.type === 'text' && !(result.isError && found.placements.length === 0)) {
+      // A placement is a reference the xref DB did not count: do not leave "0" standing alone.
+      const note = '\n> ℹ️ The cross-reference database does not record where a menu holds an item; the ' +
+        'placements below are read from the AxMenu / AxMenuExtension files.\n';
+      first.text = `${first.text}${note}\n${renderPlacements(target, found).join('\n')}\n`;
+    }
+  } catch { /* the placement scan is an addition, never the reason a where-used fails */ }
+  return result;
+}
+
+async function findReferencesCore(
+  request: CallToolRequest,
+  context: XppServerContext,
+  mode: ServerMode,
 ) {
   try {
     const args = FindReferencesArgsSchema.parse(request.params.arguments);
@@ -1009,6 +1039,51 @@ function findMethodReferences(symbolIndex: any, methodName: string, _scope: stri
   return references;
 }
 
+/**
+ * "Which classes implement this interface", for the name-based fallback.
+ *
+ * `LIKE '%X%'` cannot seek, and LIMIT only ends the scan once enough rows matched —
+ * so for a class, which nothing implements, the plain form reads every class row
+ * on every call. The partial index idx_symbols_implements holds only the rows that
+ * implement anything, and `implements_interfaces IS NOT NULL` (which changes no
+ * result: NULL never matches LIKE) is the term that makes it usable.
+ *
+ * INDEXED BY rather than left to the planner: with `type = 'class'` in the query
+ * it prefers the idx_type_name seek, which is exactly the walk over every class
+ * row this exists to avoid.
+ *
+ * Exported so the plan can be pinned by a test.
+ */
+export const CLASS_IMPLEMENTS_SQL = `
+    SELECT name, file_path, model, implements_interfaces
+    FROM symbols INDEXED BY idx_symbols_implements
+    WHERE type = 'class'
+      AND implements_interfaces IS NOT NULL
+      AND implements_interfaces LIKE ?
+    LIMIT ?
+  `;
+
+/**
+ * The same lookup for a database that does not have the index yet. It is built in
+ * the background on an existing database, and INDEXED BY fails to prepare until
+ * it lands — so this is the statement the server ran before, and as fast.
+ */
+export const CLASS_IMPLEMENTS_SQL_NO_INDEX = `
+    SELECT name, file_path, model, implements_interfaces
+    FROM symbols
+    WHERE type = 'class'
+      AND implements_interfaces LIKE ?
+    LIMIT ?
+  `;
+
+function prepareClassImplements(rdb: any): any {
+  try {
+    return rdb.prepare(CLASS_IMPLEMENTS_SQL);
+  } catch {
+    return rdb.prepare(CLASS_IMPLEMENTS_SQL_NO_INDEX);
+  }
+}
+
 /** Find class references (extends, implements, instantiations) */
 function findClassReferences(symbolIndex: any, className: string, _scope: string, limit: number): Reference[] {
   const references: Reference[] = [];
@@ -1035,13 +1110,7 @@ function findClassReferences(symbolIndex: any, className: string, _scope: string
   }
 
   // 2. Find classes that implement this interface
-  const implementsStmt = rdb.prepare(`
-    SELECT name, file_path, model, implements_interfaces
-    FROM symbols
-    WHERE type = 'class'
-      AND implements_interfaces LIKE ?
-    LIMIT ?
-  `);
+  const implementsStmt = prepareClassImplements(rdb);
 
   const implRows = implementsStmt.all(`%${className}%`, limit);
   for (const row of implRows) {
@@ -1074,7 +1143,8 @@ function findClassReferences(symbolIndex: any, className: string, _scope: string
 
   // 4. Find general type references (classStr(), variable declarations, static calls)
   // FTS5: a single indexed lookup replaces three LIKE full-table scans
-  const typeRefRows = ftsMethodSearch(rdb, className, limit);
+  // Same rows as step 3 — the search is identical, only the filter differs.
+  const typeRefRows = instRows;
   const existingCallers = new Set(references.map(r => r.caller));
   for (const row of typeRefRows) {
     const caller = row.parent_name ? `${row.parent_name}.${row.name}` : row.name;

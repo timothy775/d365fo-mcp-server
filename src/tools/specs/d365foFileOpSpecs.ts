@@ -69,7 +69,24 @@ export const D365FO_FILE_PARAM_SPECS: Record<string, { type: string; description
       'DMFPublishedEntity), but the reverse ships too (AxKPITable names a relation on itself). ' +
       'Read the related table with get_object_info(options:{relations:true}) and use the name you ' +
       'find. Optional \u2014 without it xppbp reports BPUpgradeMetadataDeleteAction ("has no ' +
-      'explicit relation set").',
+      'explicit relation set"). A relation named here must NOT carry its own OnDelete: xppc fails ' +
+      'the table ("The delete action is specified in both the DeleAction node, and the OnDelete ' +
+      'property of the relation") for Restricted, Cascade and CascadeRestricted alike, and the ' +
+      'create default is Restricted. The call is refused with the fix when it finds one; a ' +
+      'relation created with onDelete:"None" (or cleared with add-relation relationOnDelete:"None") ' +
+      'is accepted.',
+  },
+  // tags
+  tags: {
+    type: 'string | string[]',
+    description:
+      'Tag label (any text: ticket key, project, feature) written as <Tags> on the element an add-* adds or ' +
+      'modify-field / modify-enum-value edits. "A, B" or ["A","B"]. Omitted: D365FO_DEFAULT_TAG applies to an ' +
+      'add, never over an existing tag; "" = none (on a modify: removes). Object: modify-property propertyPath="Tags".',
+  },
+  tagsMode: {
+    type: 'string (replace | add | remove)',
+    description: 'With an explicit tags: replace (default), add to, or remove from the existing tags.',
   },
   // table fields
   fieldName: { type: 'string', description: 'Field name.' },
@@ -134,6 +151,13 @@ export const D365FO_FILE_PARAM_SPECS: Record<string, { type: string; description
       '(e.g. "MyField"). Entities: required alongside dataSource. Views: defaults to fieldName. Used ' +
       'instead of fieldType/fieldBaseType — neither a mapped field nor a view field has an EDT of its own.',
   },
+  unmapped: {
+    type: 'boolean',
+    description:
+      'add-field on a data-entity(-extension): add an UNMAPPED field (AxDataEntityViewUnmappedField<Type>; own type via ' +
+      'fieldType / fieldBaseType / fieldEnumType, no dataField/dataSource, filled in code). Required: a bare fieldType does not ' +
+      'select it. The staging table needs the same field.',
+  },
   dataSource: {
     type: 'string',
     description:
@@ -156,7 +180,9 @@ export const D365FO_FILE_PARAM_SPECS: Record<string, { type: string; description
       'ClusteredIndex, PrimaryIndex, SaveDataPerCompany, Label, HelpText, Extends, SystemTable.\n' +
       '    table-extension (stored as <AxPropertyModification>): the table names above plus ' +
       'ModifiedDateTime, CreatedDateTime, ModifiedBy, CreatedBy (Yes/No), CountryRegionCodes ("CZ,SK").\n' +
-      '    edt: Extends, StringSize, Label, HelpText, ReferenceTable, ReferenceField.\n' +
+      '    edt: Extends, StringSize, Label, HelpText, ReferenceTable, ReferenceField (the related field ' +
+      'of the EDT\'s table reference: "AccountNum" once ReferenceTable is set, or "CustTable.AccountNum" ' +
+      'to set table and field in one call).\n' +
       '    class: Extends, Abstract, Final, Label.\n' +
       '    form: any single text element (Caption, Pattern) via XML fallback.\n' +
       '    Example: propertyPath="TableGroup" propertyValue="Group".',
@@ -188,10 +214,30 @@ export const D365FO_FILE_PARAM_SPECS: Record<string, { type: string; description
     type: 'string',
     description:
       'String (default), Integer, Real, CheckBox (NoYes/boolean), ComboBox (enums), Date, DateTime, ' +
-      'Int64, Group, Button, CommandButton, MenuFunctionButton. Auto-picked from the EDT base type ' +
-      'when controlDataField is provided.',
+      'Int64, Group, TabPage (parent must be a Tab control), Button, CommandButton, MenuFunctionButton, ReferenceGroup (controlDataField becomes its ' +
+      'ReferenceField). Auto-picked from the EDT base type when controlDataField is provided, and ' +
+      'ReferenceGroup for a surrogate foreign key, as the form designer does. Any other type is refused.',
   },
-  controlLabel: { type: 'string', description: 'Optional label for the new control.' },
+  controlLabel: { type: 'string', description: 'Optional label (caption) for the new control — a label id such as "@MyModel:MyCaption".' },
+  controlPattern: {
+    type: 'string',
+    description:
+      'form-extension: <Pattern> of a new Group or TabPage, e.g. "FieldsFieldGroups". A TabPage defaults to ' +
+      'FieldsFieldGroups 1.1 (what the form designer writes); "none" writes no pattern.',
+  },
+  controlPatternVersion: {
+    type: 'string',
+    description: 'form-extension: <PatternVersion> to go with controlPattern. Defaults to "1.1" for FieldsFieldGroups.',
+  },
+  controlChildren: {
+    type: 'array of { controlName, controlType?, controlDataSource?, controlDataField?, controlLabel?, controlPattern?, controlPatternVersion?, controlChildren? }',
+    description:
+      'form-extension: controls to create INSIDE the new one in the same write, nested the way the designer ' +
+      'nests them. controlName is required on every entry (an explicit, meaningful name, never FormGroupControl1). ' +
+      'An entry with controlChildren and no controlType is a Group; one with only a controlDataField gets the ' +
+      'control type of that field.',
+  },
+  newControlName: { type: 'string', description: 'rename-control: the new name of the control (controlName is the current one).' },
   positionType: {
     type: 'string',
     description:
@@ -242,7 +288,7 @@ export const D365FO_FILE_PARAM_SPECS: Record<string, { type: string; description
   indexValidTimeStateMode: { type: 'string', description: '"Gap" or "NoGap" — the valid-time-state mode of that key index.' },
   // relations
   relationName: { type: 'string', description: 'Relation name.' },
-  relatedTable: { type: 'string', description: 'Related (foreign key) table name.' },
+  relatedTable: { type: 'string', description: 'Related (foreign key) table name. On a data-entity: the related ENTITY name.' },
   relationConstraints: {
     type: 'array of { fieldName, relatedFieldName }',
     description: 'Field constraints (local field = related field pairs).',
@@ -262,6 +308,25 @@ export const D365FO_FILE_PARAM_SPECS: Record<string, { type: string; description
     type: 'string',
     description:
       'Association | Composition | Aggregation | Link | Specialization | NotSpecified (default: Association).',
+  },
+  role: {
+    type: 'string',
+    description:
+      'add-relation on a data-entity: <Role>, the name of the navigation property the relation adds to the RELATED entity. ' +
+      'For OData $expand from a parent to its lines: Composition on the CHILD entity, role = the collection navigation ' +
+      'property name on the parent.',
+  },
+  relatedEntityRole: {
+    type: 'string',
+    description: 'add-relation on a data-entity: <RelatedDataEntityRole>, the navigation property name added to THIS entity (default: relationName when role is set).',
+  },
+  useDefaultRoleNames: {
+    type: 'boolean',
+    description: 'add-relation on a data-entity: <UseDefaultRoleNames>. Default false (No) when role / relatedEntityRole is given, else not written.',
+  },
+  validate: {
+    type: 'boolean',
+    description: 'add-relation on a data-entity: <Validate>Yes|No</Validate>. Not written when omitted (platform default).',
   },
   relationOnDelete: {
     type: 'string',
@@ -337,11 +402,11 @@ export const D365FO_FILE_PARAM_SPECS: Record<string, { type: string; description
       'Only ever matched against other ranges of the SAME data source.',
   },
   reportAction: {
-    type: '"refresh-dataset" | "add-parameter"',
+    type: '"refresh-dataset" | "add-parameter" | "fix-labels" | "add-column"',
     description:
-      'report-design: which half to do. "refresh-dataset" copies the temp table fields into the dataset; ' +
-      '"add-parameter" declares a report parameter and binds it to the dataset. There is deliberately no ' +
-      '"add-column" — placing a column edits the RDL, whose failures surface only in the SSRS renderer.',
+      'report-design: "refresh-dataset" copies temp table fields into the dataset; "add-parameter" declares ' +
+      'a parameter and binds it; "fix-labels" rewrites bare @label ids in RDL textboxes to =Labels!; ' +
+      '"add-column" appends a dataset field (fieldName) to the tablix.',
   },
   tableName: {
     type: 'string',
@@ -518,7 +583,16 @@ export const D365FO_FILE_PARAM_SPECS: Record<string, { type: string; description
       'add-module-reference / remove-module-reference: REQUIRED — the module to add to or remove from the ' +
       'descriptor\'s <ModuleReferences>, spelled exactly as the PACKAGE FOLDER is (e.g. "ApplicationSuite", ' +
       '"Ledger", "ApplicationFoundation", or an ISV package name). Matched case-insensitively against what ' +
-      'is already there, so a re-run is a reported duplicate rather than a second entry.',
+      'is already there, so a re-run is a reported duplicate rather than a second entry. Pass this OR ' +
+      'internalsVisibleTo.',
+  },
+  internalsVisibleTo: {
+    type: 'string',
+    description:
+      'add-module-reference / remove-module-reference, instead of moduleReference: the MODEL — in practice ' +
+      'the test model — to add to or remove from the <InternalsVisibleTo> of the descriptor, which lets that model ' +
+      'see the internal members of this model. Spelled as the model is; matched case-insensitively. A descriptor ' +
+      'with no <InternalsVisibleTo> element is reported, not given one. Needs a FULL build.',
   },
   // Alias spellings (see OP_PARAM_ALIASES). They never appear as their own line
   // in a rendered spec - renderOpSpec walks required/optional only - but every
@@ -619,12 +693,21 @@ export function canonicalParamForAlias(operation: string, key: string): string |
 export const D365FO_FILE_OP_SPECS: Record<string, D365FileOpSpec> = {
   'add-method': {
     required: ['methodName', 'sourceCode'],
-    optional: ['methodModifiers', 'methodReturnType', 'methodParameters'],
+    optional: ['methodModifiers', 'methodReturnType', 'methodParameters', 'tags', 'tagsMode'],
     note:
       'Adds OR updates in place when the method name exists (position preserved). methodName is derived ' +
-      'from the source signature when omitted. sourceCode may carry several methods at once.',
+      'from the source signature when omitted. sourceCode may carry several methods at once. ' +
+      'Forms: methodName="DataSource.method", "DataSource.Field.method" or "Control.method" adds that override; ' +
+      'one that exists already (LineDs.init, OkButton.clicked) has its source replaced in place.',
   },
-  'remove-method': { required: ['methodName'], optional: [] },
+  'remove-method': {
+    required: ['methodName'],
+    optional: [],
+    note:
+      'Forms: methodName="DataSource.method" or "Control.method" removes that data source or control method ' +
+      '(the last override of a control also removes its holder; a data source keeps an empty <Methods />). ' +
+      'A data source FIELD method ("DS.Field.method") is refused: change it with replace-code.',
+  },
   'replace-code': {
     required: ['oldCode', 'newCode'],
     optional: ['methodName'],
@@ -634,8 +717,8 @@ export const D365FO_FILE_OP_SPECS: Record<string, D365FileOpSpec> = {
   },
   'add-field': {
     required: ['fieldName'],
-    optional: ['fieldType', 'fieldBaseType', 'fieldEnumType', 'fieldEnumValues', 'fieldStringSize', 'fieldMandatory', 'fieldLabel', 'dataField', 'dataSource', 'fieldGroupName', 'autoCorrect'],
-    mutationOneOf: ['fieldType', 'fieldEnumType', 'dataField', 'dataSource', 'fieldBaseType'],
+    optional: ['fieldType', 'fieldBaseType', 'fieldEnumType', 'fieldEnumValues', 'fieldStringSize', 'fieldMandatory', 'fieldLabel', 'fieldHelpText', 'dataField', 'dataSource', 'fieldGroupName', 'autoCorrect', 'unmapped', 'computedFieldMethod', 'sourceCode', 'tags', 'tagsMode'],
+    mutationOneOf: ['fieldType', 'fieldEnumType', 'dataField', 'dataSource', 'fieldBaseType', 'unmapped'],
     note:
       'Table/table-extension: a fieldType EDT or fieldEnumType enum that does not exist is created first ' +
       '(fieldBaseType, fieldStringSize, fieldLabel and fieldEnumValues shape it), and fieldBaseType alone gets ' +
@@ -654,12 +737,28 @@ export const D365FO_FILE_OP_SPECS: Record<string, D365FileOpSpec> = {
       'add-data-source, e.g. a DisplayValue field from an outer-joined DimensionSetEntity). ' +
       'view: pass dataSource (a data source of the view, not necessarily its table name) and dataField ' +
       '(defaults to fieldName) — writes an AxViewFieldBound, which has no EDT; fieldType does not apply. ' +
-      'fieldLabel is optional.',
+      'fieldLabel is optional. ' +
+      'UNMAPPED FIELD (data-entity AND data-entity-extension): a field with its own type that is filled in code ' +
+      '(a virtual Base64/content column set in postLoad, a derived value) instead of reading a datasource field. ' +
+      'Pass unmapped=true, NO dataField/dataSource and a type: fieldType (EDT) and/or fieldBaseType ' +
+      '(String|Integer|Int64|Real|Date|Time|UtcDateTime|Enum|Container|Guid) or fieldEnumType (a bare fieldType without unmapped=true is NOT enough). ' +
+      'Writes AxDataEntityViewUnmappedField<Type> with <ExtendedDataType>/<EnumType> and ' +
+      '<IsComputedField>No</IsComputedField> at the end of <Fields>; no datasource is needed, the query, keys, ' +
+      'public names and staging reference are untouched. A String needs an EDT or fieldStringSize; the base type ' +
+      'of an EDT comes from the index when fieldBaseType is not given (else the call asks for it); fieldStringSize is a positive integer; fieldGroupName does not apply. ' +
+      'fieldLabel/fieldHelpText/fieldMandatory apply. COMPUTED (data-entity only): computedFieldMethod=<static ' +
+      'method> makes it a SQL computed column; pass sourceCode (the method, returning SysComputedColumn SQL) or ' +
+      'have the method already on the entity; to compute an existing MAPPED field use modify-field ' +
+      'computedFieldMethod. ⚠ DMF staging: an unmapped field is NOT copied to the entity staging table ' +
+      'automatically by add-field (create with dataManagementEnabled does include them) — add the same field ' +
+      '(name, EDT/type) to the <Entity>Staging table with add-field on that table, or import/export of the ' +
+      'column fails. Example: d365fo_file(action="modify", objectType="data-entity", objectName="ContosoMyEntity", ' +
+      'operation="add-field", fieldName="ContentBase64", fieldType="Notes", unmapped=true).',
   },
   'modify-field': {
     required: ['fieldName'],
-    optional: ['fieldType', 'fieldMandatory', 'fieldLabel', 'fieldHelpText', 'fieldEnumType', 'fieldStringSize', 'fieldAllowEdit', 'fieldIgnoreEdtRelation', 'computedFieldMethod', 'sourceCode'],
-    mutationOneOf: ['fieldType', 'fieldMandatory', 'fieldLabel', 'fieldHelpText', 'fieldEnumType', 'fieldStringSize', 'fieldAllowEdit', 'fieldIgnoreEdtRelation', 'computedFieldMethod'],
+    optional: ['fieldType', 'fieldMandatory', 'fieldLabel', 'fieldHelpText', 'fieldEnumType', 'fieldStringSize', 'fieldAllowEdit', 'fieldIgnoreEdtRelation', 'computedFieldMethod', 'sourceCode', 'tags', 'tagsMode'],
+    mutationOneOf: ['fieldType', 'fieldMandatory', 'fieldLabel', 'fieldHelpText', 'fieldEnumType', 'fieldStringSize', 'fieldAllowEdit', 'fieldIgnoreEdtRelation', 'computedFieldMethod', 'tags'],
     note:
       'DATA-ENTITY: computedFieldMethod turns the entity\'s own mapped field into a computed (unmapped) ' +
       'field of the source field\'s type and EDT (fieldType overrides the EDT), in one write with its ' +
@@ -678,7 +777,11 @@ export const D365FO_FILE_OP_SPECS: Record<string, D365FileOpSpec> = {
     optional: [],
     note: 'Also fixes index DataField refs and TitleField1/2.',
   },
-  'remove-field': { required: ['fieldName'], optional: [] },
+  'remove-field': {
+    required: ['fieldName'],
+    optional: ['dataSourceName'],
+    note: 'data-entity: also removes the field entry it reads in the view data-source field list (only in dataSourceName, if given).',
+  },
   'replace-all-fields': {
     required: ['fields'],
     optional: [],
@@ -686,21 +789,21 @@ export const D365FO_FILE_OP_SPECS: Record<string, D365FileOpSpec> = {
   },
   'add-display-method': {
     required: ['methodName', 'sourceCode'],
-    optional: ['displayMethodReturnEdt'],
+    optional: ['displayMethodReturnEdt', 'tags', 'tagsMode'],
     note:
       'Display method with [SysClientCacheDataMethodAttribute]. Pass methodName + displayMethodReturnEdt ' +
       'to auto-generate a stub INSTEAD of sourceCode, or methodName + sourceCode for a custom body.',
   },
   'add-table-method': {
     required: ['methodName', 'sourceCode'],
-    optional: ['tableMethodType', 'tableKeyField'],
+    optional: ['tableMethodType', 'tableKeyField', 'tags', 'tagsMode'],
     note:
       'Canonical find/exist/findByRecId/validateWrite/validateDelete/initValue boilerplate. Pass ' +
       'tableMethodType (+ tableKeyField for find/exist) to auto-generate INSTEAD of methodName+sourceCode.',
   },
   'add-index': {
     required: ['indexName', 'indexFields'],
-    optional: ['indexAllowDuplicates', 'indexAlternateKey', 'indexEnabled', 'indexValidTimeStateKey', 'indexValidTimeStateMode'],
+    optional: ['indexAllowDuplicates', 'indexAlternateKey', 'indexEnabled', 'indexValidTimeStateKey', 'indexValidTimeStateMode', 'tags', 'tagsMode'],
   },
   'remove-index': { required: ['indexName'], optional: [] },
   'add-full-text-index': {
@@ -717,29 +820,58 @@ export const D365FO_FILE_OP_SPECS: Record<string, D365FileOpSpec> = {
   'remove-table-mapping': { required: ['mapName'], optional: [] },
   'add-relation': {
     required: ['relationName', 'relatedTable'],
-    optional: ['relationConstraints', 'relationCardinality', 'relatedTableCardinality', 'relationshipType', 'relationOnDelete'],
+    optional: ['relationConstraints', 'relationCardinality', 'relatedTableCardinality', 'relationshipType', 'relationOnDelete', 'role', 'relatedEntityRole', 'useDefaultRoleNames', 'validate', 'tags', 'tagsMode'],
     note:
-      'relationOnDelete (None | Restricted | Cascade | CascadeRestricted) writes <OnDelete> on the relation, ' +
+      'DATA ENTITY (objectType="data-entity"): writes an AxDataEntityViewRelation into <Relations>. relatedTable is the ' +
+      'related ENTITY, relationConstraints [{fieldName, relatedFieldName}] are REQUIRED (fieldName is a field of this ' +
+      'entity, relatedFieldName of the related entity; both are checked, as is that the related entity exists), ' +
+      'relationshipType is Association (default) | Composition | Aggregation | Link | Specialization | ForeignKey ' +
+      '(ForeignKey writes i:type AxDataEntityViewRelationForeignKey with RelationshipType Association), cardinalities ' +
+      'relationCardinality ZeroMore | ZeroOne | ExactlyOne | OneMore, relatedTableCardinality ZeroOne | ExactlyOne ' +
+      '(defaults ZeroMore / ExactlyOne). role / relatedEntityRole / ' +
+      'useDefaultRoleNames / validate are entity-only. A relation of the same name with the same definition (tags ignored) is a no-op ' +
+      'and its tags are left alone, with a different definition it is refused. tags / tagsMode write <Tags> on the ' +
+      'relation and on each constraint it creates, like on a table; relationOnDelete does not apply to an entity relation. ' +
+      'ODATA $expand: to expose child lines under a parent entity, put a Composition relation on the CHILD entity ' +
+      '(relatedTable = the parent, relatedTableCardinality=ExactlyOne, constraints = the key fields linking child to ' +
+      'parent) and set role to the name of the collection navigation property that appears on the PARENT ' +
+      '(e.g. "SalesOrderHeaderCharges"); relatedEntityRole names the single-valued property on the child. The parent ' +
+      'entity needs no change. TABLE / TABLE-EXTENSION: '
+      + 'relationOnDelete (None | Restricted | Cascade | CascadeRestricted) writes <OnDelete> on the relation, ' +
       'the fix for BPCheckMissingDeleteActions. When the table or table-extension ALREADY has a relation ' +
       'named relationName, only its OnDelete is set (relatedTable not needed, nothing else changes), in the ' +
       'element order shipped metadata uses (after Cardinality, before RelatedTable). An existing value is ' +
       'replaced.',
   },
-  'remove-relation': { required: ['relationName'], optional: [] },
+  'remove-relation': { required: ['relationName'], optional: [], note: 'Table, table-extension and data-entity (the entity relation is removed with its constraints).' },
   'add-delete-action': {
     required: ['deleteActionName'],
     optional: ['deleteActionTable', 'deleteActionType', 'deleteActionRelation'],
     note:
       'objectType="table" only. deleteActionTable defaults to deleteActionName; deleteActionType ' +
       'defaults to Restricted. Re-sending the same deleteActionName with a DIFFERENT deleteActionType ' +
-      'rewrites the entry in place — it is a repair path, not a no-op.',
+      'rewrites the entry in place — it is a repair path, not a no-op. The delete action and a relation\'s ' +
+      'OnDelete are two spellings of one rule: name a relation only when its OnDelete is None (see ' +
+      'deleteActionRelation); OnDelete on the relation alone needs no delete action.',
   },
   'remove-delete-action': { required: ['deleteActionName'], optional: [] },
   'add-field-group': {
     required: ['fieldGroupName'],
-    optional: ['fieldGroupFields', 'fieldGroupLabel'],
+    optional: ['fieldGroupFields', 'fieldGroupLabel', 'tags', 'tagsMode'],
   },
   'remove-field-group': { required: ['fieldGroupName'], optional: [] },
+  'remove-field-from-field-group': {
+    required: ['fieldGroupName', 'fieldName'],
+    optional: [],
+    note:
+      'objectType="table-extension" (or "table"). The undo of add-field-to-field-group for ONE field: works on a ' +
+      'group the extension owns (<FieldGroups>) and on a <FieldGroupExtensions> entry that extends a BASE-table group ' +
+      '(remove-field-group refuses those, correctly: the group belongs to the base table). When the removed field ' +
+      'was the last in a <FieldGroupExtensions> entry the whole entry is deleted, and an emptied ' +
+      '<FieldGroupExtensions> collapses to <FieldGroupExtensions />; an extension-owned group that becomes empty ' +
+      'stays (remove-field-group deletes it). A field that is not in the group is reported and nothing is written. ' +
+      'fieldName is the name as written in the group, prefix included.',
+  },
   'add-field-to-field-group': {
     required: ['fieldGroupName', 'fieldName'],
     optional: ['extendBaseFieldGroup', 'autoCorrect'],
@@ -771,19 +903,21 @@ export const D365FO_FILE_OP_SPECS: Record<string, D365FileOpSpec> = {
   },
   'report-design': {
     required: ['reportAction'],
-    optional: ['tableName', 'datasetName', 'parameterName', 'parameterDataType', 'parameterHidden', 'promptString'],
+    optional: ['tableName', 'datasetName', 'parameterName', 'parameterDataType', 'parameterHidden', 'promptString', 'fieldName'],
     note:
-      'objectType="report" only — the FIRST write path an AxReport has. Two actions, both metadata-only: ' +
+      'objectType="report" only. Metadata actions (never read the RDL, never remove anything): ' +
       'reportAction="refresh-dataset" (+ tableName, optional datasetName) copies the temp table\'s fields ' +
       'into the dataset, adding only what is missing; reportAction="add-parameter" (+ parameterName, ' +
       'optional parameterDataType [default System.String], parameterHidden, promptString, datasetName) ' +
       'declares a parameter AND binds it to the dataset, which are two elements in two collections that ' +
-      'must agree. ' +
-      'It NEVER touches the RDL in the <![CDATA[…]]> block and never removes anything: a dataset field the ' +
-      'design does not bind is inert, while removing one it does bind breaks the render — and a malformed ' +
-      'RDL fails in the SSRS renderer at run time, where no build and no test can see it. ' +
-      'For the same reason there is no "add-column": placing a column IS layout, and layout stays with the ' +
-      'Report Designer. Both actions are idempotent. ' +
+      'must agree. RDL actions: reportAction="fix-labels" rewrites textbox values that are a bare label id ' +
+      '(@SYS313987) to =Labels!@SYS313987, which is what renders; reportAction="add-column" (+ fieldName, ' +
+      'optional datasetName, promptString = header caption, a label id or text) appends a column bound to ' +
+      'a dataset field to the tablix (run refresh-dataset first for a new temp-table field). A malformed RDL ' +
+      'fails only in the SSRS renderer, so both RDL actions make targeted edits, statically validate the ' +
+      'result BEFORE writing (well-formed, Fields!/Parameters! resolve, names unique, tablix rows match ' +
+      'columns) and REFUSE a design they do not recognise — they never render it, so check the layout in ' +
+      'the Report Designer. All actions are idempotent. ' +
       'parameterHidden=true writes <UserVisibility>Hidden</UserVisibility>; leave it off for a VISIBLE ' +
       'parameter — across 1,057 shipped reports and 13,833 parameters there is no "Visible" value, a ' +
       'visible parameter simply omits the element, and an unknown one is dropped silently ' +
@@ -815,23 +949,57 @@ export const D365FO_FILE_OP_SPECS: Record<string, D365FileOpSpec> = {
     optional: [
       'controlDataSource', 'controlDataField', 'controlType', 'controlLabel',
       'positionType', 'previousSibling', 'baseFormName',
+      'controlPattern', 'controlPatternVersion', 'controlChildren',
     ],
     note: 'objectType="form": parentControl="Design" adds the control at the TOP LEVEL of the '
       + 'form design — use it for the first control on a form whose design is still empty. '
       + 'Otherwise pass the exact name of an existing container (Tab, TabPage, Group, Grid). '
       + 'objectType="form-extension": parentControl may name a base-form container OR a container '
       + 'the extension itself defines — the writer picks the right XML shape from which it is, so '
-      + 'just pass the name. A BASE-FORM parent bound to a table field group via <DataGroup> is '
-      + 'REFUSED: the compiler generates that group\'s members, so an explicit control collides — add '
-      + 'the field to the field group instead (add-field-to-field-group) and refresh the group in the '
-      + 'designer. On an EXTENSION-OWNED <DataGroup> parent the control IS written, with a warning: '
+      + 'just pass the name. Under a BASE-FORM parent bound to a table field group via <DataGroup>, a '
+      + 'field that group lists is REFUSED: the compiler generates the group\'s members, so an explicit '
+      + 'control collides — adding the field to the group is all it takes. A field outside the group is '
+      + 'written (still refused when the membership cannot be read). On an EXTENSION-OWNED <DataGroup> '
+      + 'parent the control IS written, with a warning: '
       + 'nothing tops that group up, so the explicit control is what puts the field on the form, and '
       + 'the field group entry is needed as well so a later designer Refresh does not discard it. '
       + 'previousSibling / positionType (Begin, End) place the control: on objectType="form" and under an '
       + 'extension-defined parent by its order among the children of the parent, under a base-form parent as '
       + '<PositionType>AfterItem</PositionType> + <PreviousSibling>. On a control the file ALREADY defines, '
       + 'add-control with previousSibling or positionType MOVES it there (same parent only; to change parent, '
-      + 'move-control) — the way to put a field next to another after creating it.',
+      + 'move-control) — the way to put a field next to another after creating it. '
+      + 'Without controlType, a surrogate foreign key (an Int64 field whose EDT derives from RefRecId, related '
+      + 'to RecId of a table that has a replacement key, e.g. SalesTable.WorkerSalesTaker) gets a reference group '
+      + 'bound by ReferenceField, the control the form designer adds; pass controlType="Int64" for a plain one. '
+      + 'Set a reference group\'s ReplacementFieldGroup afterwards with modify-property. '
+      + 'NEW TAB PAGE with a group and a bound field, with explicit names, in one call (form-extension): '
+      + 'parentControl = the Tab control (base form or extension), controlType="TabPage", controlName="<Prefix>FooTab", '
+      + 'controlLabel="@MyModel:Foo", controlChildren=[{controlName:"<Prefix>FooGroup", controlType:"Group", '
+      + 'controlChildren:[{controlName:"<Prefix>FooField", controlDataSource:"PurchTable", controlDataField:"<Prefix>Foo"}]}]. '
+      + 'The same structure can be built step by step in one operations[] batch: the TabPage first, then add-control '
+      + 'with parentControl set to the name of the page, then the field with parentControl set to the name of the group. '
+      + 'A TabPage is written as an AxFormExtensionControl envelope around an AxFormTabPageControl (Pattern '
+      + 'FieldsFieldGroups, PatternVersion 1.1 unless controlPattern says otherwise) whose nested <Controls> hold the '
+      + 'group and the field, the shape Visual Studio saves. A Tab holds only TabPages; a TabPage goes only into a Tab. '
+      + 'NAMES: always pass an explicit controlName. The designer defaults (FormTabPageControl1, FormGroupControl1) '
+      + 'say nothing about the control and are flagged. The AxFormExtensionControl wrapper is named "<controlName>Extension" '
+      + '(numbered when taken), the same on every run; rename-control changes names later. '
+      + 'A BASE-FORM parent is refused only when that parent control (or an ancestor) itself carries <DataGroup> '
+      + 'in the base form XML. A group that is merely NAMED like a table field group is fine.',
+  },
+  'rename-control': {
+    required: ['controlName', 'newControlName'],
+    optional: [],
+    note:
+      'objectType="form-extension". Renames a control THE EXTENSION defines: its <Name>, its wrapper ' +
+      '<AxFormExtensionControl> name (when that is the generated "<control>Extension" or FormExtensionControl<random> ' +
+      'kind; a hand-chosen wrapper name is kept) and every <Parent> / <PreviousSibling> in the same extension that ' +
+      'points at it. A control of the BASE form cannot be renamed from an extension, and a new name the base form ' +
+      'already uses is refused. Other occurrences left in the extension file are counted, as is AutoDeclaration=Yes; ' +
+      'X++ in other objects (formControlStr / element.<name> in CoC classes) is NOT searched or rewritten: check it ' +
+      'with find_references. ' +
+      'Idempotent: a second run, finding only the new name, changes nothing. This is the operation that ' +
+      'modify-property on a control Name points to.',
   },
   'remove-control': {
     required: ['controlName'],
@@ -953,8 +1121,8 @@ export const D365FO_FILE_OP_SPECS: Record<string, D365FileOpSpec> = {
       'reply so you can add it to the model\'s .rnrproj if Visual Studio does not pick it up.',
   },
   'add-module-reference': {
-    required: ['moduleReference'],
-    optional: [],
+    required: [],
+    optional: ['moduleReference', 'internalsVisibleTo'],
     note:
       'objectType="model-descriptor". Adds one <d2p1:string> to the model descriptor\'s ' +
       '<ModuleReferences> — the ONLY statement of what your model may see, since xppc resolves types ' +
@@ -970,11 +1138,13 @@ export const D365FO_FILE_OP_SPECS: Record<string, D365FileOpSpec> = {
       'root and a miss is WARNED about, not refused — a package can be absent on a dev box and present on ' +
       'the build agent — but a typo produces exactly that warning. ' +
       'A descriptor change needs a FULL build of the model to take effect. ' +
-      'Read the current list with get_workspace_info.',
+      'Read the current list with get_workspace_info. ' +
+      'params.internalsVisibleTo:"<TestModel>" (instead of moduleReference) writes the descriptor <InternalsVisibleTo> ' +
+      'the same way — the step that lets a test model see the internals of this model.',
   },
   'remove-module-reference': {
-    required: ['moduleReference'],
-    optional: [],
+    required: [],
+    optional: ['moduleReference', 'internalsVisibleTo'],
     note:
       'objectType="model-descriptor". Removes one <d2p1:string> from the descriptor\'s <ModuleReferences>. ' +
       'This is the one direction that BREAKS a build that currently passes — every type the model resolved ' +
@@ -985,12 +1155,12 @@ export const D365FO_FILE_OP_SPECS: Record<string, D365FileOpSpec> = {
   },
   'add-enum-value': {
     required: ['enumValueName'],
-    optional: ['enumValueLabel', 'enumValueHelpText', 'enumValueInt', 'enumValueCountryRegionCodes'],
+    optional: ['enumValueLabel', 'enumValueHelpText', 'enumValueInt', 'enumValueCountryRegionCodes', 'tags', 'tagsMode'],
   },
   'modify-enum-value': {
     required: ['enumValueName'],
-    optional: ['enumValueNewName', 'enumValueLabel', 'enumValueInt'],
-    mutationOneOf: ['enumValueNewName', 'enumValueLabel', 'enumValueInt'],
+    optional: ['enumValueNewName', 'enumValueLabel', 'enumValueInt', 'tags', 'tagsMode'],
+    mutationOneOf: ['enumValueNewName', 'enumValueLabel', 'enumValueInt', 'tags'],
   },
   'remove-enum-value': { required: ['enumValueName'], optional: [] },
   'add-menu-item-to-menu': {
@@ -1042,8 +1212,17 @@ export const D365FO_FILE_OP_SPECS: Record<string, D365FileOpSpec> = {
   },
   'modify-property': {
     required: ['propertyPath', 'propertyValue'],
-    optional: ['controlName'],
+    optional: ['controlName', 'dataSourceName', 'tagsMode'],
     note:
+      'On security-privilege, security-duty and security-role, propertyPath="Label" or "Description" is also served (element written in serializer order Name, Description, Label, Tags; empty propertyValue removes it; idempotent; plain text is turned into a label id unless autoCorrect=false). ' +
+      'propertyPath="Tags" (any object type, including security-privilege, security-duty, security-role and their extensions, where Tags is the only property modify-property accepts on the extensions) sets the <Tags> of the object in canonical position: replaces by default, tagsMode=add|remove combines with the existing ones, an empty propertyValue removes the element. ' +
+      'dataSourceName targets a DATA SOURCE the form or form extension defines: propertyPath is ' +
+      'JoinSource (must name another data source of the form), LinkType (InnerJoin | OuterJoin | ' +
+      'ExistJoin | NotExistJoin | Delayed | Active | Passive), a Yes/No property (AllowCreate, ' +
+      'AllowDelete, AllowEdit, AllowCheck, AutoNotify, AutoQuery, AutoSearch, CrossCompanyAutoQuery, ' +
+      'DelayActive, OnlyFetchActive, InsertAtEnd, InsertIfEmpty), Index, MaxAccessRight or ' +
+      'StartPosition. Replaced in place, or inserted in the element order measured on Microsoft ' +
+      'standard forms; an empty value removes it. Other data source properties are refused. ' +
       'controlName (or a dotted propertyPath, "MyButton.NeedsRecord") targets a form CONTROL. On ' +
       'objectType="form", and for a control a form extension ADDS, the property is written on that ' +
       'control (e.g. MenuItemName, MenuItemType, MultiSelect, NeedsRecord, Visible, Label) in the ' +
@@ -1070,7 +1249,9 @@ export const D365FO_FILE_OP_SPECS: Record<string, D365FileOpSpec> = {
       'alphabetically after Name), children in serializer order, xmlns="" on menu item children. An ' +
       'existing element is replaced. The reply says when the value differs from what xppbp expects: ' +
       'TempDB/InMemory/Staging tables Local + NoAccess, SaveDataPerCompany=No Shared + Read, other tables ' +
-      'Company + Read. Action menu item on a class NoAccess, Display on a class any right Allow. No hint for a menu item on a form or report: xppbp decides from its data sources (all Local, i.e. TempDB, gives Local + NoAccess, otherwise Read).',
+      'Company + Read. model-descriptor: propertyPath is one of Description, DisplayName, Publisher, Layer (name ' +
+      'or number), Version ("1.2.0.0") or VersionMajor/Minor/Build/Revision; Name, ModelModule and Id are the ' +
+      'model\'s identity and are refused (topic="model" says why). Action menu item on a class NoAccess, Display on a class any right Allow. No hint for a menu item on a form or report: xppbp decides from its data sources (all Local, i.e. TempDB, gives Local + NoAccess, otherwise Read).',
   },
 };
 
@@ -1127,7 +1308,8 @@ export const D365FO_FILE_CREATE_PROPERTY_SPECS: Record<string, string> = {
   edt: 'label, extends, edtType, stringSize',
   'edt-extension':
     'label?, helpText?, stringSize?, extends?, formHelp?, propertyModifications?[{name,value}] = the change',
-  form: 'caption, formTemplate, dataSource',
+  form: 'caption, pattern or formTemplate (an unknown name is refused), dataSource (omitted: taken from the form name), ' +
+    'linesDataSource, gridFields[], sections[]; sourceCode: the form class followed by its methods',
   'security-privilege':
     'label, targetObject, objectType (MenuItemDisplay|MenuItemAction|MenuItemOutput|ServiceOperation), ' +
     'accessLevel (view|read = Read only, maintain = Correct+Create+Delete+Read+Update, plus Invoke on a ServiceOperation — nothing else is accepted; "full"/"edit" ' +
@@ -1142,13 +1324,17 @@ export const D365FO_FILE_CREATE_PROPERTY_SPECS: Record<string, string> = {
   'menu-item-output': 'label, object, objectType, operationalDomain? (default Shared), subscriberAccessLevel? ' +
     '(default Read=Allow)',
   'data-entity':
-    'primaryTable + fields[{name,dataField?}] — BOTH REQUIRED (without them the entity has no query ' +
+    'primaryTable + fields[{name,dataField?}] (an entry with unmapped:true — {name, unmapped:true, type|enumType, edt?, ' +
+    'stringSize?, label?, mandatory?}; create has no index, so give type or enumType — is an UNMAPPED field: ' +
+    'AxDataEntityViewUnmappedField<Type>, filled in code, not in the query, never the key; with ' +
+    'dataManagementEnabled it gets a staging column too; at least one mapped field is still required) — BOTH REQUIRED (without them the entity has no query ' +
     'and returns no data, which builds clean; the create is refused instead), primaryKey?, ' +
     'primaryKeyFields?[], isPublic?, entityCategory? ' +
     '(Master|Configuration|Transaction|Reference|Document|Parameters — note the plural), ' +
     'dynamicFields?, allowRowVersionChangeTracking? (dual-write: set on the source ' +
-    'TABLES too), dataManagementEnabled? (writes the staging-table REFERENCE only — the staging table is NOT ' +
-    'created, so create it yourself or the full build fails; the reply says so), ' +
+    'TABLES too), dataManagementEnabled? (also creates the staging table <entity>Staging in the same model: DMF fields, ' +
+    'one field per public entity field, index StagingIdx, relation DataEntity. The reply names any field it ' +
+    'left out. An existing table is kept. autoCorrect=false skips it), ' +
     'isReadOnly?, tags?, configurationKey?, primaryCompanyContext? (e.g. "DataAreaId"), ' +
     'surrogateKey? (true: key EntityKey = a SourceKey field bound to RecId — instead of ' +
     'primaryKeyFields). Any other key is not read and is listed in the reply as NOT written. ' +
@@ -1159,8 +1345,45 @@ export const D365FO_FILE_CREATE_PROPERTY_SPECS: Record<string, string> = {
     'label?, developerDocumentation?, fields[{name,type?,edt?,enumType?,stringSize?}] — type is ' +
     'String|Integer|Int64|Real|Date|Time|UtcDateTime|Enum|Container|Guid (no Boolean: use Enum + ' +
     'enumType:"NoYes"), mappingTable?, mappings?[{mapField,mapFieldTo}] (one connection/field by default)',
-  query: 'title?, dataSource (root table; table also works), dataSourceName?, fields?[{name,field?}]',
-  view: 'query (existing AxQuery), fields[{name,dataField?}] — dataSource defaults to query',
+  'model-descriptor':
+    'Creates a MODEL: <root>/<Package>/Descriptor/<Model>.xml plus the empty <root>/<Package>/<Model>/ folder. ' +
+    'objectName = the new model\'s name (never defaulted; a letter, then letters/digits/_). properties: ' +
+    'displayName? (default the name), description?, publisher? and layer? (usr|cus|var|isv or their patch layers, ' +
+    'by name or number — both default from the models beside it, the workspace\'s model first; with no model to ' +
+    'copy from the create is refused and you ASK THE USER), version? ("1.0.0.0"), moduleReferences?[] (PACKAGE ' +
+    'folder names; default ["ApplicationPlatform"]; each must exist under a configured packages root, or pass ' +
+    'allowUnresolvedReferences:true; a self-reference or a reference cycle is refused), packageName? (an EXISTING ' +
+    'package to add the model to — it then compiles into that package\'s assembly and answers to the cross-model ' +
+    'guard; omitted = a new package named like the model), id? (default: one no visible descriptor uses), ' +
+    'project? ({projectName?, projectsRoot?, solutionMode?, …} — also create a VS project for it, same contract as ' +
+    'topic="project"). Top level: dryRun:true previews without writing; packagePath overrides the root (default: ' +
+    'the custom write root — ModelStoreFolder on UDE, PackagesLocalDirectory otherwise). The model is added to ' +
+    'CUSTOM_MODELS and D365FO_CROSS_MODEL_WRITE_MODELS in the server\'s .env so objects can be written into it ' +
+    'with modelName="<Model>"; the reply lists every change. Confirm with the user before creating a model. ' +
+    'Whole lifecycle (edit, delete, list, why there is no rename): get_knowledge(kind="op-spec", topic="model")',
+  query:
+    'title?, dataSource (root table; table also works), dataSourceName?, fields?[{name,field?}], ' +
+    'dynamicFields? (default true without fields), ranges?[{field,value?,name?}] on the root data source ' +
+    '(name defaults to field; value is the filter expression, e.g. "All"). Set ranges here: ' +
+    'modify add-query-range edits data entities only',
+  view:
+    'query (existing AxQuery), fields[{name,dataField?}], label? (omitted = no <Label>), ' +
+    'dataSource? (default: the query\'s root data source)',
+  tile:
+    'label?, menuItemName (opened on click), menuItemType? (Display|Output|Action), query? (counted), ' +
+    'size? (Medium|Wide|ShortWide|Large; platform default Medium), type? (Standard|Count|KPI|Link; ' +
+    'default Count with a query, else Standard — pass Count to count what the menu item shows), ' +
+    'refreshFrequency? (AsFastAsPermissible|TenMinutes|TwentyFourHours), helpText?, configurationKey?, ' +
+    'normalImage?, imageLocation?, tileDisplay?, openMode?, formViewOption?, copyCallerQuery?, ' +
+    'applyFilter?, allowUserCacheRefresh?, countryRegionCodes?, parameters?, kpi?, url?. ' +
+    'Any other key is listed in the reply as NOT written.\n' +
+    '  ⚠ CROSS-REFS (menuItemName, query, kpi) are written VERBATIM — pass the FINAL names.',
+  kpi:
+    'label?, helpText?, measurement? (aggregate measurement), measure? + measureGroup? (the <Value>), ' +
+    'goalValue?, scoringPattern? (LessIsBetter|MoreIsBetter|CloserIsBetter), ' +
+    'refreshFrequency? (AsFastAsPermissible|TenMinutes|TwentyFourHours), showStatus? (No|Yes), ' +
+    'configurationKey?. Any other key is listed in the reply as NOT written.\n' +
+    '  ⚠ CROSS-REFS (measurement, measure, measureGroup) are written VERBATIM — pass the FINAL names.',
   service:
     'serviceClass (defaults to the service name), externalName?, namespace?, description?, ' +
     'operations["opName"] or [{name?,method?,enableIdempotence?,subscriberAccessLevelRead?}]\n' +
@@ -1176,10 +1399,14 @@ export const D365FO_FILE_CREATE_PROPERTY_SPECS: Record<string, string> = {
  * Full `properties` contract for one [create] objectType — the create-side twin
  * of renderOpSpec(), used by the op-spec lookup and by create-path errors.
  */
+export const CREATE_TAGS_NOTE =
+  'All types: properties.tags ("INVENTORY" or a list) writes <Tags>; omitted = D365FO_DEFAULT_TAG; "" = none.';
+
 export function renderCreatePropertySpec(objectType: string): string {
   const spec = D365FO_FILE_CREATE_PROPERTY_SPECS[objectType];
   if (!spec) {
     return (
+      `${CREATE_TAGS_NOTE}\n` +
       `objectType '${objectType}' takes no extra \`properties\` beyond objectName/sourceCode ` +
       `(or is not a d365fo_file objectType). Types that do: ` +
       `${Object.keys(D365FO_FILE_CREATE_PROPERTY_SPECS).join(', ')}.`
@@ -1187,7 +1414,7 @@ export function renderCreatePropertySpec(objectType: string): string {
   }
   return (
     `d365fo_file(action="create", objectType="${objectType}") \`properties\` contract — ` +
-    `pass these NESTED inside \`properties\`:\n  ${spec}`
+    `pass these NESTED inside \`properties\`:\n  ${spec}\n  ${CREATE_TAGS_NOTE}`
   );
 }
 

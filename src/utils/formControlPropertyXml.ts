@@ -32,6 +32,7 @@
 import { type XmlNode, parseNodes, firstChild, textValueOf, lineIndentOf } from './xmlNodeTree.js';
 import { detectEol } from './eolUtils.js';
 import { FORM_CONTROL_ELEMENT_ORDER } from '../validation/formControlElementOrder.generated.js';
+import { enumValueProblem } from '../validation/formControlEnumValues.js';
 
 export type FormControlPropertyOutcome =
   | {
@@ -47,6 +48,9 @@ export type FormControlPropertyOutcome =
 /** An AOT element/property name. Anything else is a caller mistake, not a value to escape. */
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
+/** The <Name> text of a control element. */
+const name0 = (xml: string, control: XmlNode): string => textValueOf(xml, firstChild(control, 'Name')!);
+
 /** The elements that hold a form control: <AxFormControl> in a form, <FormControl> in an extension. */
 const CONTROL_ELEMENTS = new Set(['AxFormControl', 'FormControl']);
 
@@ -58,6 +62,19 @@ const CONTROL_ELEMENTS = new Set(['AxFormControl', 'FormControl']);
  * remove-control; a different type is a different control).
  */
 const STRUCTURAL = new Set(['name', 'type', 'controls', 'formcontrolextension']);
+
+/**
+ * Child order of an EXTENSIBLE control: a control element with no i:type that carries a
+ * <FormControlExtension> (#1286). Census of 5,039 such controls across 10,724 shipped
+ * AxForm / AxFormExtension files: only these 13 children ever occur, no pair of them is
+ * ever seen in both orders, and the order below is consistent with the typed-control census.
+ * HelpText and Label never occur on an extensible control, so they are refused rather than
+ * guessed from the typed controls.
+ */
+const EXTENSIBLE_CONTROL_ORDER: readonly string[] = [
+  'Name', 'AllowEdit', 'AutoDeclaration', 'ConfigurationKey', 'EnableFormRef', 'Enabled',
+  'Height', 'HeightMode', 'Skip', 'Visible', 'Width', 'WidthMode', 'FormControlExtension',
+];
 
 const ITYPE = /\bi:type\s*=\s*"([^"]+)"/;
 
@@ -132,31 +149,44 @@ export function upsertFormControlProperty(
   const control = found[0];
 
   const itype = ITYPE.exec(xml.slice(control.start, control.openEnd))?.[1];
-  const canonical = itype ? FORM_CONTROL_ELEMENT_ORDER[itype] : undefined;
-  if (!itype || !canonical) {
+  // An extensible control has no i:type; it is recognised by the <FormControlExtension> it carries.
+  const extensible = !itype && control.children.some(c => c.name === 'FormControlExtension');
+  const canonical = itype ? FORM_CONTROL_ELEMENT_ORDER[itype] : extensible ? EXTENSIBLE_CONTROL_ORDER : undefined;
+  if (!canonical) {
     return {
       ok: false,
-      reason: `control "${controlName}" has ${itype ? `type ${itype}, which` : 'no i:type, so it'} is not in the ` +
+      reason: `control "${controlName}" has ${itype ? `type ${itype}, which` : 'no i:type and no <FormControlExtension>, so it'} is not in the ` +
         `element-order census — there is no evidence where its properties belong, so nothing was written.`,
     };
   }
+  const typeLabel = itype ?? 'an extensible control (no i:type)';
 
   // The census spelling wins: a property written in the wrong case is a different element.
   const property = canonical.find(p => p.toLowerCase() === propertyName.toLowerCase());
   if (!property) {
     return {
       ok: false,
-      reason: `${itype} has no property "${propertyName}" in shipped metadata (309,668 controls) — ` +
+      reason: `${typeLabel} has no property "${propertyName}" in shipped metadata (${itype ? '309,668' : '5,039'} controls) — ` +
         `the platform would ignore it. If the control needs it, it is probably the wrong control type.`,
     };
   }
   if (STRUCTURAL.has(property.toLowerCase())) {
+    const renameHint = property.toLowerCase() === 'name'
+      ? root.name === 'AxFormExtension'
+        ? `To rename it use operation="rename-control" with controlName="${name0(xml, control)}" and ` +
+          `newControlName (it updates the control name, its wrapper name and the references to it in this extension).`
+        : `rename-control works on controls a form EXTENSION defines; on a form, X++ and other controls refer ` +
+          `to a control by name, so replace it (remove-control, then add-control with the new name).`
+      : `Use add-control / remove-control to change the structure; a different type is a different control.`;
     return {
       ok: false,
-      reason: `<${property}> is part of the control's structure, not a property value — use the operation ` +
-        `built for it (rename, add-control / remove-control).`,
+      reason: `<${property}> is part of the control's structure, not a property value, so modify-property ` +
+        `does not write it. ${renameHint}`,
     };
   }
+
+  const enumProblem = enumValueProblem(property, String(propertyValue));
+  if (enumProblem) return { ok: false, reason: enumProblem };
 
   const name = textValueOf(xml, firstChild(control, 'Name')!);
   const existing = control.children.find(c => c.name === property);
@@ -209,6 +239,6 @@ export function upsertFormControlProperty(
     ok: true,
     xml: applyEol(xml.slice(0, anchor.end) + block + xml.slice(anchor.end), eol),
     changed: true,
-    detail: `set ${name}.${property}='${value}' (added after <${anchor.name}>, in the order shipped ${itype} controls use)`,
+    detail: `set ${name}.${property}='${value}' (added after <${anchor.name}>, in the order shipped ${typeLabel} controls use)`,
   };
 }

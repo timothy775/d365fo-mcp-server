@@ -29,6 +29,31 @@ import type { XppSymbolIndex } from './symbolIndex.js';
  */
 const DEFAULT_LABEL_LANGUAGES = (settingByEnv('LABEL_LANGUAGES')!.default as string[]).join(',');
 
+/**
+ * Parse a LABEL_LANGUAGES value: the listed language codes in their configured
+ * spelling and order (`_` read as `-`, duplicates dropped ignoring case), or null
+ * for `all`, meaning no restriction. A value with no usable code (`" , "`) is an
+ * empty list — nothing is allowed — never "no restriction": the indexer would
+ * otherwise ingest every shipped language over a typo. The one parser of the
+ * setting, shared by the indexer and labels(action="create"). Matching against it
+ * is exact apart from case: `fi` and `fi-FI` are distinct label languages.
+ */
+export function parseLabelLanguages(value: string): string[] | null {
+  if (value.trim().toLowerCase() === 'all') return null;
+  const languages: string[] = [];
+  for (const raw of value.split(',')) {
+    const lang = raw.trim().replace(/_/g, '-');
+    if (lang && !languages.some(l => l.toLowerCase() === lang.toLowerCase())) languages.push(lang);
+  }
+  return languages;
+}
+
+/** True when `language` is one of the parsed `languages` (ignoring case and `_` vs `-`). */
+export function isListedLabelLanguage(languages: readonly string[], language: string): boolean {
+  const wanted = language.trim().replace(/_/g, '-').toLowerCase();
+  return languages.some(l => l.toLowerCase() === wanted);
+}
+
 export interface ParsedLabel {
   labelId: string;
   text: string;
@@ -69,7 +94,8 @@ export function parseLabelFile(
 ): ParsedLabel[] {
   const labels: ParsedLabel[] = [];
   // Normalise line endings
-  const lines = content.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+  // A UTF-8 BOM (what Visual Studio writes) would otherwise become part of the first label's id.
+  const lines = content.replace(/^﻿/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
 
   let current: ParsedLabel | null = null;
 
@@ -127,10 +153,7 @@ export async function discoverLabelFiles(
   }
 
   // Restrict indexing to configured languages to keep the label table small; LABEL_LANGUAGES=all indexes everything.
-  const langConfig = process.env.LABEL_LANGUAGES || DEFAULT_LABEL_LANGUAGES;
-  const SUPPORTED_LANGUAGES = langConfig.toLowerCase() === 'all'
-    ? null  // null = index all languages
-    : new Set(langConfig.split(',').map(l => l.trim()));
+  const SUPPORTED_LANGUAGES = parseLabelLanguages(process.env.LABEL_LANGUAGES || DEFAULT_LABEL_LANGUAGES);
 
   let locales: string[];
   try {
@@ -142,11 +165,7 @@ export async function discoverLabelFiles(
   for (const locale of locales) {
     // Locale directory names may be lowercased on Linux, so compare case-insensitively.
     if (SUPPORTED_LANGUAGES) {
-      const normalizedLocale = locale.toLowerCase();
-      const isSupported = Array.from(SUPPORTED_LANGUAGES).some(
-        supported => supported.toLowerCase() === normalizedLocale
-      );
-      if (!isSupported) {
+      if (!isListedLabelLanguage(SUPPORTED_LANGUAGES, locale)) {
         continue;
       }
     }

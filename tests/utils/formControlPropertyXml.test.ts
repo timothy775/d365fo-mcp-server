@@ -12,6 +12,7 @@
 
 import { describe, it, expect } from 'vitest';
 import { upsertFormControlProperty } from '../../src/utils/formControlPropertyXml';
+import { upsertFormExtensionControlProperty } from '../../src/utils/formExtensionControlModifications';
 import { findControlElementOrderViolations } from '../../src/validation/formControlElementOrder';
 
 /** A form with a menu-item button and a plain button, as Visual Studio writes them. */
@@ -190,5 +191,99 @@ describe('upsertFormControlProperty — refusals write nothing', () => {
     expect(upsertFormControlProperty(FORM, 'Post Button', 'NeedsRecord', 'Yes')?.ok).toBe(false);
     expect(upsertFormControlProperty(FORM, 'PostButton', 'Needs.Record', 'Yes')?.ok).toBe(false);
     expect(upsertFormControlProperty(FORM.replace('</Design>', ''), 'PostButton', 'NeedsRecord', 'Yes')?.ok).toBe(false);
+  });
+});
+
+/** An extensible control: no i:type, recognised by the <FormControlExtension> it carries (#1286). */
+const EXTENSIBLE = `<?xml version="1.0" encoding="utf-8"?>
+<AxForm xmlns:i="http://www.w3.org/2001/XMLSchema-instance" xmlns="Microsoft.Dynamics.AX.Metadata.V6">
+	<Name>MyForm</Name>
+	<Design>
+		<Controls xmlns="">
+			<AxFormControl xmlns="">
+				<Name>ContosoExpressionBuilder</Name>
+				<AutoDeclaration>Yes</AutoDeclaration>
+				<WidthMode>SizeToAvailable</WidthMode>
+				<FormControlExtension>
+					<Name>ContosoExpressionBuilder</Name>
+				</FormControlExtension>
+			</AxFormControl>
+		</Controls>
+	</Design>
+</AxForm>`;
+
+describe('upsertFormControlProperty — an extensible control (no i:type)', () => {
+  it('places properties in the order shipped extensible controls use', () => {
+    let xml = ok(upsertFormControlProperty(EXTENSIBLE, 'ContosoExpressionBuilder', 'Visible', 'No')).xml;
+    xml = ok(upsertFormControlProperty(xml, 'ContosoExpressionBuilder', 'Height', '200')).xml;
+    xml = ok(upsertFormControlProperty(xml, 'ContosoExpressionBuilder', 'AllowEdit', 'No')).xml;
+    const own = xml.slice(xml.indexOf('<AxFormControl'), xml.indexOf('</AxFormControl>'));
+    const order = [...own.matchAll(/^\t{4}<([A-Za-z]+)[\s>/]/gm)].map(m => m[1]);
+    expect(order).toEqual(['Name', 'AllowEdit', 'AutoDeclaration', 'Height', 'Visible', 'WidthMode', 'FormControlExtension']);
+  });
+
+  it('refuses a property no shipped extensible control carries, and writes nothing', () => {
+    const r = upsertFormControlProperty(EXTENSIBLE, 'ContosoExpressionBuilder', 'HelpText', 'x');
+    expect(r?.ok).toBe(false);
+    expect(r && !r.ok && r.reason).toMatch(/extensible control.*no property "HelpText"/);
+  });
+
+  it('still refuses an untyped control that carries no <FormControlExtension>', () => {
+    const bare = EXTENSIBLE.replace(/<FormControlExtension>[\s\S]*?<\/FormControlExtension>/, '');
+    const r = upsertFormControlProperty(bare, 'ContosoExpressionBuilder', 'Visible', 'No');
+    expect(r?.ok).toBe(false);
+    expect(r && !r.ok && r.reason).toMatch(/no i:type and no <FormControlExtension>/);
+  });
+});
+
+describe('enum-typed properties are checked against the platform value set', () => {
+  const STRING_FORM = FORM.replace(
+    `<Text>@MyModel:Plain</Text>
+					</AxFormControl>`,
+    `<Text>@MyModel:Plain</Text>
+					</AxFormControl>
+					<AxFormControl xmlns=""
+						i:type="AxFormStringControl">
+						<Name>Note</Name>
+						<Type>String</Type>
+						<FormControlExtension
+							i:nil="true" />
+						<DataField>Note</DataField>
+						<DataSource>MyTable</DataSource>
+					</AxFormControl>`,
+  );
+
+  it('refuses DisplayHeightMode=Exact (and Manual) and lists Auto and Fixed', () => {
+    for (const bad of ['Exact', 'Manual', 'fixed']) {
+      const r = upsertFormControlProperty(STRING_FORM, 'Note', 'DisplayHeightMode', bad);
+      expect(r?.ok).toBe(false);
+      expect(r && !r.ok && r.reason).toContain('Auto, Fixed');
+      expect(r && !r.ok && r.reason).toContain('nothing was written');
+    }
+  });
+
+  it('accepts Fixed and writes it in the element order of shipped forms', () => {
+    const r = upsertFormControlProperty(STRING_FORM, 'Note', 'DisplayHeightMode', 'Fixed');
+    expect(r?.ok).toBe(true);
+    if (!r || !r.ok) return;
+    expect(r.xml).toContain('<DisplayHeightMode>Fixed</DisplayHeightMode>');
+    expect(findControlElementOrderViolations(r.xml)).toEqual([]);
+  });
+
+  it('checks the property case-insensitively and lets an empty value (reset) through', () => {
+    expect(upsertFormControlProperty(STRING_FORM, 'Note', 'displaylengthmode', 'Exact')?.ok).toBe(false);
+    expect(upsertFormControlProperty(STRING_FORM, 'Note', 'DisplayHeightMode', '')?.ok).toBe(true);
+  });
+
+  it('also refuses it when the control is a base-form control modified from an extension', () => {
+    const ext = `<?xml version="1.0" encoding="utf-8"?>
+<AxFormExtension xmlns:i="http://www.w3.org/2001/XMLSchema-instance">
+	<Name>CustTable.MyExt</Name>
+	<ControlModifications />
+	<Controls />
+</AxFormExtension>`;
+    const r = upsertFormExtensionControlProperty(ext, 'Note', 'DisplayHeightMode', 'Exact');
+    expect(r.ok).toBe(false);
+    expect(!r.ok && r.reason).toContain('Auto, Fixed');
   });
 });

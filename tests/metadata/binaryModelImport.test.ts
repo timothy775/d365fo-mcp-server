@@ -3,7 +3,7 @@
  * Fixture is hand-written in the extractor's output shape (no vendor data).
  */
 import { describe, it, expect } from 'vitest';
-import { convertBinaryModel, KERNEL_MODEL, type BinaryModelDump } from '../../src/metadata/binaryModelImport.js';
+import { convertBinaryModel, renderAttr, KERNEL_MODEL, type BinaryModelDump } from '../../src/metadata/binaryModelImport.js';
 
 const dump = (over: Partial<BinaryModelDump> = {}): BinaryModelDump => ({
   Model: 'Contoso Tools',
@@ -134,5 +134,36 @@ describe('convertBinaryModel', () => {
     expect(k.model).toBe(KERNEL_MODEL);
     expect(k.tables.find(t => t.name === 'ContosoChild')?.extends).toBe('ContosoBase');
     expect(k.tables.find(t => t.name === 'Common')?.methods).toHaveLength(1);
+  });
+
+  it('stores an EDT string size as integer text, the way extract-metadata does', () => {
+    // The dump carries JSON numbers. Stored as numbers they reached the TEXT column
+    // edt_metadata.string_size as REALs, and every reader printed "String Size 15.0".
+    const e = convertBinaryModel(
+      dump({
+        Edts: [
+          { Name: 'ContosoCode', BaseType: 'String', StringSize: 15 },
+          { Name: 'ContosoMemo', BaseType: 'String', StringSize: -1 },
+          { Name: 'ContosoQty', BaseType: 'Real' },
+        ],
+      }),
+    ).edts;
+    expect(e.find(x => x.name === 'ContosoCode')?.stringSize).toBe('15');
+    expect(e.find(x => x.name === 'ContosoMemo')?.stringSize).toBe('-1');
+    expect(e.find(x => x.name === 'ContosoQty')?.stringSize).toBeUndefined();
+  });
+});
+
+describe('renderAttr intrinsic arguments (#1277)', () => {
+  it('prints a full intrinsic expression unchanged', () => {
+    expect(renderAttr({ Name: 'ExtensionOf', Args: ['tableStr(ContosoRentEquipmentTable)'] }))
+      .toBe('[ExtensionOf(tableStr(ContosoRentEquipmentTable))]');
+    expect(renderAttr({ Name: 'SubscribesTo', Args: ['classStr(ContosoX)', 'delegateStr(ContosoX, onDone)'] }))
+      .toBe('[SubscribesTo(classStr(ContosoX), delegateStr(ContosoX, onDone))]');
+  });
+  it('restores the target of an old dump that kept only the intrinsic name', () => {
+    expect(renderAttr({ Name: 'ExtensionOf', Args: ['tableStr'] },
+      { baseObjectName: 'ContosoRentEquipmentTable', baseKind: 'table' }))
+      .toBe('[ExtensionOf(tableStr(ContosoRentEquipmentTable))]');
   });
 });

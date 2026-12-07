@@ -11,6 +11,10 @@ import { buildObjectTypeMismatchMessage } from '../../utils/metadataResolver.js'
 import { tryBridgeClass } from '../../bridge/bridgeAdapter.js';
 import { COMPACT_METHODS_HINT, SOURCE_UNAVAILABLE_HINT, INDEXED_BODIES_HINT, fullBodyHint } from '../../utils/methodBodyHint.js';
 import { readIndexedMethodSources } from '../../utils/indexedMethodSource.js';
+import { isBinaryIsvPath } from '../../metadata/binaryModelImport.js';
+import { methodOffsetPastEndNote, methodRangeText } from '../../utils/payloadBudget.js';
+import { diskFallbackNote, indexFromDisk, prependNote } from './diskFallback.js';
+import { canonicalSymbolName } from '../../utils/symbolLookup.js';
 
 const METHOD_PAGE_SIZE = 15;
 
@@ -60,8 +64,28 @@ export async function classInfoTool(request: CallToolRequest, context: XppServer
       return bridgeResult;
     }
 
-    // Query database next
-    const classSymbol = symbolIndex.getSymbolByName(args.className, 'class');
+    // Query database next. X++ names are case-insensitive and this lookup is not: fall
+    // back to the indexed spelling, which the method lookups below need too.
+    const findClass = () => {
+      const exact = symbolIndex.getSymbolByName(args.className, 'class');
+      if (exact) return exact;
+      const canonical = canonicalSymbolName(symbolIndex.getReadDb(), args.className, ['class']);
+      if (!canonical || canonical === args.className) return exact;
+      args.className = canonical;
+      return symbolIndex.getSymbolByName(canonical, 'class');
+    };
+    let classSymbol = findClass();
+
+    // Index miss: a class written outside this server is in the model folder before it is
+    // in the index. Index that file and answer from it (see diskFallback.ts).
+    let diskNote = '';
+    if (!classSymbol) {
+      const diskPath = await indexFromDisk('class', args.className, undefined, context);
+      if (diskPath) {
+        classSymbol = findClass();
+        if (classSymbol) diskNote = diskFallbackNote(diskPath);
+      }
+    }
 
     if (!classSymbol) {
       const typeMismatch = buildObjectTypeMismatchMessage(symbolIndex.getReadDb(), args.className);
@@ -78,7 +102,10 @@ export async function classInfoTool(request: CallToolRequest, context: XppServer
 
     // compact=true (default): serve entirely from DB — no filesystem access, instant response
     if (args.compact !== false) {
-      return buildDbOnlyResponse(args.className, classSymbol, symbolIndex, args.methodOffset ?? 0, 'compact');
+      return prependNote(
+        await buildDbOnlyResponse(args.className, classSymbol, symbolIndex, args.methodOffset ?? 0, 'compact'),
+        diskNote,
+      );
     }
 
     // compact=false: parse XML for source bodies, with timeout guard to avoid hanging
@@ -96,12 +123,15 @@ export async function classInfoTool(request: CallToolRequest, context: XppServer
 
     if (!classInfo.success || !classInfo.data) {
       // Fallback to DB when XML not available (build agent, no D365FO install, timeout)
-      return buildDbOnlyResponse(args.className, classSymbol, symbolIndex, args.methodOffset ?? 0, 'source-unavailable');
+      return prependNote(
+        await buildDbOnlyResponse(args.className, classSymbol, symbolIndex, args.methodOffset ?? 0, 'source-unavailable'),
+        diskNote,
+      );
     }
 
     const cls = classInfo.data;
 
-    let output = `# Class: ${cls.name}\n\n`;
+    let output = `${diskNote}# Class: ${cls.name}\n\n`;
     
     if (cls.extends) {
       output += `**Extends:** ${cls.extends}\n`;
@@ -129,9 +159,10 @@ export async function classInfoTool(request: CallToolRequest, context: XppServer
 
     output += `## Methods (${totalMethods} total`;
     if (totalMethods > METHOD_PAGE_SIZE) {
-      output += `, showing ${methodOffset + 1}–${Math.min(methodOffset + METHOD_PAGE_SIZE, totalMethods)}`;
+      output += methodRangeText(methodOffset, totalMethods, METHOD_PAGE_SIZE);
     }
     output += `)\n\n`;
+    output += methodOffsetPastEndNote(methodOffset, totalMethods, METHOD_PAGE_SIZE);
 
     for (const method of pagedMethods) {
       const params = method.parameters.map((p: { type: string; name: string }) => `${p.type} ${p.name}`).join(', ');
@@ -234,7 +265,7 @@ async function buildDbOnlyResponse(
   output += '\n\n';
 
   // Binary ISV model: no X++ source exists anywhere, so say so instead of promising bodies.
-  const isBinaryIsv = typeof classSymbol.filePath === 'string' && classSymbol.filePath.startsWith('binary-isv://');
+  const isBinaryIsv = isBinaryIsvPath(classSymbol.filePath);
   if (isBinaryIsv) {
     output += `> 🔒 **Binary ISV, signatures only** — compiled model, no X++ source or method bodies exist. ${classSymbol.description ?? ''}\n\n`;
   }
@@ -250,7 +281,8 @@ async function buildDbOnlyResponse(
     ? readIndexedBodies(symbolIndex, className, paged.map(m => m.name))
     : new Map();
 
-  output += `## Methods (${totalMethods} total, showing ${methodOffset + 1}–${Math.min(methodOffset + METHOD_PAGE_SIZE, totalMethods)})\n\n`;
+  output += `## Methods (${totalMethods} total${methodRangeText(methodOffset, totalMethods, METHOD_PAGE_SIZE)})\n\n`;
+  output += methodOffsetPastEndNote(methodOffset, totalMethods, METHOD_PAGE_SIZE);
   for (const m of paged) {
     const sig = m.signature || m.name;
     const body = bodies.get(m.name.toLowerCase());

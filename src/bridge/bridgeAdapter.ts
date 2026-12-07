@@ -27,15 +27,18 @@ import { markRefreshStarted } from './debouncedRefresh.js';
 import type { BridgeAttempt } from './bridgeFailure.js';
 import * as debouncedRefresh from './debouncedRefresh.js';
 import { debugLog } from '../utils/logger.js';
-import { xppMethodSourceForXml } from '../utils/xppFormat.js';
+import { xppMethodSourceForXml, methodBaseDepth } from '../utils/xppFormat.js';
+import { withEol, type Eol } from '../utils/eolUtils.js';
 import { ensureXppDocComment, ensureBlankLineBeforeClosingBrace } from '../utils/xppDocGen.js';
 import { parseXppDeclaration, parseXppClassHeader } from '../metadata/xppDeclaration.js';
+import { BINARY_ISV_LIST_FOOTNOTE, BINARY_ISV_NOTE } from '../metadata/binaryModelImport.js';
 import { rankCustomFirst, isExactNameMatch } from '../utils/exactMatchRanking.js';
 import { COMPACT_METHODS_HINT, fullBodyHint } from '../utils/methodBodyHint.js';
 import { subscriberAccessLevelValue } from '../utils/subscriberAccessLevel.js';
 import {
   pageFields, fieldsHeading, fieldsFooter,
   createControlBudget, chargeControl, chargeSkippedSubtree, controlsFooter,
+  methodOffsetPastEndNote, methodRangeText, moreMethodsNote, FORM_METHOD_PAGE_SIZE,
   type ControlBudget,
 } from '../utils/payloadBudget.js';
 import type {
@@ -248,9 +251,10 @@ function formatTable(
 
     out += `\n## Methods (${total} total`;
     if (total > page.limit) {
-      out += `, showing ${page.offset + 1}–${Math.min(page.offset + page.limit, total)}`;
+      out += methodRangeText(page.offset, total, page.limit);
     }
     out += `)\n\n`;
+    out += methodOffsetPastEndNote(page.offset, total, page.limit);
 
     for (const m of visible) {
       if (page.includeSource) {
@@ -369,9 +373,10 @@ function formatClass(cls: BridgeClassInfo, compact: boolean, methodOffset: numbe
 
   out += `## Methods (${total} total`;
   if (total > CLASS_METHOD_PAGE_SIZE) {
-    out += `, showing ${methodOffset + 1}–${Math.min(methodOffset + CLASS_METHOD_PAGE_SIZE, total)}`;
+    out += methodRangeText(methodOffset, total, CLASS_METHOD_PAGE_SIZE);
   }
   out += `)\n\n`;
+  out += methodOffsetPastEndNote(methodOffset, total, CLASS_METHOD_PAGE_SIZE);
 
   for (const m of visible) {
     if (compact) {
@@ -535,19 +540,20 @@ export async function tryBridgeForm(
   bridge: BridgeClient | undefined,
   formName: string,
   maxControls?: number,
+  methodOffset = 0,
 ): Promise<ToolResult | null> {
   if (!bridge?.isReady || !bridge.metadataAvailable) return null;
   try {
     const form = await bridge.readForm(formName);
     if (!form) return null;
-    return { content: [{ type: 'text', text: formatForm(form, maxControls) }] };
+    return { content: [{ type: 'text', text: formatForm(form, maxControls, methodOffset) }] };
   } catch (e) {
     recordBridgeFailure(`readForm(${formName})`, e);
     return null;
   }
 }
 
-function formatForm(form: BridgeFormInfo, maxControls?: number): string {
+function formatForm(form: BridgeFormInfo, maxControls?: number, methodOffset = 0): string {
   let out = `# Form: ${form.name}\n\n`;
   if (form.model) out += `**Model:** ${form.model}\n`;
   if (form.formPattern) out += `**Pattern:** ${form.formPattern}\n`;
@@ -576,10 +582,15 @@ function formatForm(form: BridgeFormInfo, maxControls?: number): string {
   out += buildControlTreeV2(form.controls, 0, budget);
   out += controlsFooter(budget);
 
-  // Methods
+  // Methods, paged like a class's: each carries up to 400 chars of source, and
+  // with the control tree capped this list was the largest part of a big form.
   if (form.methods && form.methods.length > 0) {
-    out += `\n## 🔧 Form Methods (${form.methods.length})\n\n`;
-    for (const m of form.methods) {
+    const total = form.methods.length;
+    out += `\n## 🔧 Form Methods (${total}`;
+    if (total > FORM_METHOD_PAGE_SIZE) out += methodRangeText(methodOffset, total, FORM_METHOD_PAGE_SIZE);
+    out += `)\n\n`;
+    out += methodOffsetPastEndNote(methodOffset, total, FORM_METHOD_PAGE_SIZE);
+    for (const m of form.methods.slice(methodOffset, methodOffset + FORM_METHOD_PAGE_SIZE)) {
       out += `### ${m.name}\n`;
       if (m.source) {
         const preview = m.source.substring(0, 400);
@@ -587,6 +598,7 @@ function formatForm(form: BridgeFormInfo, maxControls?: number): string {
       }
       out += '\n';
     }
+    out += moreMethodsNote(methodOffset, total, FORM_METHOD_PAGE_SIZE);
   }
 
   // Summary
@@ -1534,6 +1546,8 @@ const BRIDGE_MODIFY_OPS = new Set([
   // pass through the same modify gate.
   'add-delete-action', 'remove-delete-action',
   'add-field-group', 'remove-field-group', 'add-field-to-field-group',
+  // The bridge removes a whole group, never one field entry of it: XML only, like the two above.
+  'remove-field-from-field-group',
   'modify-property',
   'add-enum-value', 'modify-enum-value', 'remove-enum-value',
   'add-control', 'add-data-source',
@@ -1547,6 +1561,8 @@ const BRIDGE_MODIFY_OPS = new Set([
   // schema. Both this set AND XML_ONLY_MODIFY_PAIRS have to name it; either alone
   // still returns false. (eval case L2-object-delete-and-entry-point-cleanup)
   'remove-control', 'add-entry-point', 'remove-entry-point',
+  // Renaming a control an extension defines edits its own XML (name, wrapper, references): no C# op.
+  'rename-control',
   // The duty and privilege lists of a role or duty: XML-only for the same reason.
   'add-duty', 'remove-duty', 'add-privilege', 'remove-privilege',
   // AxIgnoreDiagnosticList is not an AOT object at all — MetadataWriteService has
@@ -1608,6 +1624,12 @@ const XML_ONLY_MODIFY_PAIRS: Record<string, ReadonlySet<string>> = {
   'remove-duty': new Set(['security-role', 'security-role-extension']),
   'add-privilege': new Set(['security-role', 'security-role-extension', 'security-duty', 'security-duty-extension']),
   'remove-privilege': new Set(['security-role', 'security-role-extension', 'security-duty', 'security-duty-extension']),
+  // Only propertyPath="Tags" is served (modifyObjectTagsProperty); the dispatcher refuses any
+  // other property on these types, since the bridge has no write path for security objects.
+  'modify-property': new Set([
+    'security-privilege', 'security-duty', 'security-role',
+    'security-duty-extension', 'security-role-extension',
+  ]),
   'remove-diagnostic-suppression': new Set(['ignore-diagnostic-list']),
   'add-diagnostic-suppression': new Set(['ignore-diagnostic-list']),
   'add-module-reference': new Set(['model-descriptor']),
@@ -1823,6 +1845,10 @@ export async function bridgeCreateSmartTable(
 
 /**
  * Adds/replaces a method via the C# bridge (IMetadataProvider.Update()).
+ *
+ * `eol` is the line ending of the file on disk. The bridge stores the source
+ * verbatim, so without it the method lands in a CRLF file with LF line breaks.
+ * Null leaves the formatted source on LF.
  */
 export async function bridgeAddMethod(
   bridge: BridgeClient | undefined,
@@ -1830,6 +1856,7 @@ export async function bridgeAddMethod(
   objectName: string,
   methodName: string,
   sourceCode: string,
+  eol: Eol | null = null,
 ): Promise<{ success: boolean; message: string } | null> {
   if (!bridge?.isReady || !bridge.metadataAvailable) return null;
   if (!BRIDGE_MODIFY_TYPES.has(objectType.toLowerCase())) return null;
@@ -1840,11 +1867,13 @@ export async function bridgeAddMethod(
     // from brace depth so ragged/flush-left input doesn't produce garbled formatting,
     // and add the doc comment `BPXmlDocNoDocumentationComments` asks for, so a method
     // added through the bridge is not the one shape of write that fails BP.
+    // The re-indenter joins with LF; the bridge then writes that verbatim, so the
+    // source goes over in the file's own line endings (as replace-code does).
     const result = await bridge.addMethod(
       objectType,
       objectName,
       methodName,
-      xppMethodSourceForXml(ensureXppDocComment(sourceCode)),
+      withEol(xppMethodSourceForXml(ensureXppDocComment(sourceCode), methodBaseDepth(objectType, methodName)), eol),
     );
     return {
       success: result.success,
@@ -3129,19 +3158,43 @@ export async function tryBridgeCocExtensions(
   bridge: XrefSource | undefined,
   baseClassName: string,
   methodName?: string,
+  /**
+   * Which of these extension classes belong to a binary ISV model, as lower-cased names. The
+   * cross-reference data cannot tell; the caller asks the symbol index. Omitted: none marked.
+   */
+  binaryIsvClasses?: (classNames: string[]) => ReadonlySet<string>,
 ): Promise<ToolResult | null> {
   if (!bridge?.isReady || !bridge.xrefAvailable) return null;
   try {
     const result = await bridge.findExtensionClasses(baseClassName);
     if (!result) return null;
-    return { content: [{ type: 'text', text: formatCocExtensions(result, methodName, xrefSourceLabel(bridge)) }] };
+    const binary = binaryIsvClasses?.(result.extensions.map(e => e.className)) ?? new Set<string>();
+    return { content: [{ type: 'text', text: formatCocExtensions(result, methodName, xrefSourceLabel(bridge), binary) }] };
   } catch (e) {
     recordBridgeFailure(`findExtensionClasses(${baseClassName})`, e);
     return null;
   }
 }
 
-function formatCocExtensions(r: BridgeExtensionClassResult, methodNameFilter: string | undefined, source: string): string {
+function formatCocExtensions(
+  r: BridgeExtensionClassResult,
+  methodNameFilter: string | undefined,
+  source: string,
+  binaryIsv: ReadonlySet<string>,
+): string {
+  const out = formatCocExtensionList(r, methodNameFilter, source, binaryIsv);
+  // Every class the list counts is printed in one of its sections, so one marked class
+  // anywhere in the result means one marked line above.
+  const marked = r.extensions.some(e => binaryIsv.has(e.className.toLowerCase()));
+  return marked ? `${out}${BINARY_ISV_LIST_FOOTNOTE}\n` : out;
+}
+
+function formatCocExtensionList(
+  r: BridgeExtensionClassResult,
+  methodNameFilter: string | undefined,
+  source: string,
+  binaryIsv: ReadonlySet<string>,
+): string {
   let out = `CoC Extensions of: ${r.baseClassName}\n`;
   out += `_Source: ${source}_\n\n`;
 
@@ -3163,7 +3216,7 @@ function formatCocExtensions(r: BridgeExtensionClassResult, methodNameFilter: st
 
   if (!methodNameFilter) {
     out += `Found ${unique.length} extension class(es):\n\n`;
-    return out + formatCocGroups(unique);
+    return out + formatCocGroups(unique, binaryIsv);
   }
 
   // With a method filter, "Found N … wrapping m" counts only the classes whose wrap list names
@@ -3184,21 +3237,21 @@ function formatCocExtensions(r: BridgeExtensionClassResult, methodNameFilter: st
   }
 
   out += `Found ${wrappers.length} extension class(es) wrapping "${methodNameFilter}":\n\n`;
-  out += formatCocGroups(wrappers);
+  out += formatCocGroups(wrappers, binaryIsv);
   if (others.length > 0) {
     out += `Other extension classes of ${r.baseClassName} (no wrap of "${methodNameFilter}" recorded): ${others.length}\n\n`;
-    out += formatCocGroups(others);
+    out += formatCocGroups(others, binaryIsv);
   }
   if (unknown.length > 0) {
     out += `Extension classes of ${r.baseClassName}, wraps unknown (the source sent no wrap list): ${unknown.length}\n\n`;
-    out += formatCocGroups(unknown);
+    out += formatCocGroups(unknown, binaryIsv);
   }
   return out;
 }
 
 type CocExtensionEntry = BridgeExtensionClassResult['extensions'][number];
 
-function formatCocGroups(extensions: CocExtensionEntry[]): string {
+function formatCocGroups(extensions: CocExtensionEntry[], binaryIsv: ReadonlySet<string>): string {
   let out = '';
   // Grouped by the element each class actually extends, never pooled into one list. A name can
   // denote several objects at once — "SalesTable" is a table (14 extensions) AND a form (17),
@@ -3220,7 +3273,10 @@ function formatCocGroups(extensions: CocExtensionEntry[]): string {
     if (element) out += `### ${describeXrefElement(element)} — ${exts.length}\n\n`;
     for (const ext of exts) {
       out += `- **${ext.className}**`;
-      if (ext.module) out += ` (${ext.module})`;
+      const binary = binaryIsv.has(ext.className.toLowerCase());
+      if (ext.module || binary) {
+        out += ` (${[ext.module, binary ? BINARY_ISV_NOTE : ''].filter(Boolean).join(', ')})`;
+      }
       if (ext.wrappedMethods && ext.wrappedMethods.length > 0) {
         // Deliberately no `Uses 'next' keyword: ✓` line on THIS path, unlike the index /
         // filesystem path in findCocExtensions.ts. That one earns it — fsExtensionScanner

@@ -24,9 +24,9 @@
  *  rather than to it (the payload had 124 chars of headroom). */
 export const LABELS_OVERRIDE_PARAMS: Record<string, string> = {
   packageName:
-    '[create|rename] Package name for the model. Auto-resolved if omitted.',
+    '[create|rename|delete] Package name for the model. Auto-resolved if omitted.',
   packagePath:
-    '[create|rename] Root packages path. Auto-detected from environment config if omitted.',
+    '[create|rename|delete] Root packages path. Auto-detected from environment config if omitted.',
   projectPath:
     '[create] Path to the .rnrproj project file. Auto-detected from .mcp.json if omitted.',
   solutionPath:
@@ -48,7 +48,10 @@ export const LABELS_OVERRIDE_PARAMS: Record<string, string> = {
     'false = append at end).',
   languages:
     '[create] string[] — restrict which language .label.txt files are written (e.g. ["en-US"]). ' +
-    'Omitted = every language the label file already has, plus the supplied translations.',
+    'Omitted = every language the label file already has; a supplied translation adds a language ' +
+    'only when LABEL_LANGUAGES lists it (exact code, fi is not fi-FI), else it is reported as "Not ' +
+    'written"; a label file with no language yet starts with every LABEL_LANGUAGES language. Pass ' +
+    'it only to add a language to a label file on purpose.',
   defaultComment:
     '[create] Developer comment for languages without an explicit comment. On update, an existing ' +
     'comment is replaced only by a comment, defaultComment or description the call states.',
@@ -56,13 +59,28 @@ export const LABELS_OVERRIDE_PARAMS: Record<string, string> = {
     '[create] Label description (comment line in .label.txt). Defaults to the VS project name from ' +
     '.rnrproj when omitted, then falls back to labelFileId. Per-translation comment and ' +
     'defaultComment take priority.',
+  force:
+    '[delete] Delete the label even though X++ / XML still references it (default false: the delete is ' +
+    'refused and the references are listed). The references then no longer resolve.',
   searchPaths:
-    '[rename] string[] — additional absolute directory paths to scan for X++ / XML references.',
+    '[rename|delete] string[] — additional absolute directory paths to scan for X++ / XML references.',
   updateIndex:
     '[create|rename] Update the MCP label index after writing (default: true).',
   allowExtensionLabelFile:
-    '[create|rename] Allow writing to a label file EXTENSION ("_Extension" marker). Default false — ' +
+    '[create|rename|delete] Allow writing to a label file EXTENSION ("_Extension" marker). Default false — ' +
     "new labels belong in the model's ORIGINAL label file.",
+  idPrefix:
+    '[list] Only labels whose id starts with this text (case-insensitive).',
+  comment:
+    '[list] Only labels whose developer comment (the " ;text" line under the label, any language) contains ' +
+    'this text, case-insensitive substring — e.g. a ticket tag "TICKET-101". (search matches comments too, ' +
+    'through the index.)',
+  missingLanguage:
+    '[list] Only labels with no non-empty translation in this language, e.g. "fi" (exact code, case-insensitive). ' +
+    'Judged from the .label.txt files on disk, so a language left out of LABEL_LANGUAGES is not "missing". ' +
+    'Labels whose translation merely equals en-US are NOT detected.',
+  offset:
+    '[list] Labels to skip (default 0). The answer names the next offset; repeat the same filters with it.',
   exact:
     '[search] true = exact lookup: the labels whose TEXT equals the given text after normalising both ' +
     'sides (Unicode NFC, trimmed, inner whitespace runs as one space, case-insensitive incl. umlauts). ' +
@@ -92,7 +110,7 @@ export const LABELS_OVERRIDE_PARAMS: Record<string, string> = {
 /** The contract rendered for get_knowledge(kind="op-spec", topic="labels"). */
 export function renderLabelsOpSpec(): string {
   return [
-    'labels — write plumbing (action=create / action=rename) and exact search (action=search, exact=true)',
+    'labels — list filters (action=list), write plumbing (create / rename / delete) and exact search (action=search, exact=true)',
     '',
     'Exact lookup — "which label\'s text is exactly X?", one call per label is fine:',
     '  labels(action="search", exact=true, query="Posting")',
@@ -108,10 +126,28 @@ export function renderLabelsOpSpec(): string {
     '    reuses when present, so the create IS the search.',
     '  • labels=[{labelId, translations}, …] — every label of an object in ONE',
     '    call, shared labelFileId/model at the top level.',
+    '  • labels[] works the same under action="update": every entry overwrites',
+    '    its label\'s text, a failed entry does not stop the rest, and the reply',
+    '    header counts updated / unchanged / failed.',
     '  • query=["…","…","…"] on search — several phrasings in ONE call.',
     '  • best of all, no `labels` call at all: d365fo_file create/modify resolve a',
     '    raw-text label / fieldLabel to an existing or new @Ref by themselves and',
     '    report which one they used (autoCorrect=false opts out).',
+    '',
+    'List — labels(action="list", model, labelFileId [, language, maxResults, verbose, params={idPrefix, comment, missingLanguage, offset}]):',
+    '  the labels of ONE label file, read from its .label.txt files on disk (every language, not only the indexed ones),',
+    '  in file order: one line per label, `@File:Id — "text"  ;comment` (text and comment in `language`, default en-US),',
+    '  verbose=true = every language per label. Filters combine (AND). Paged: maxResults default 50, max 500, and the',
+    '  page is also cut at ~10,000 characters; the footer then reports how many more matched, the total and the exact',
+    '  next call (params={offset:N}). Example — labels of one ticket still missing Finnish:',
+    '    labels(action="list", model="ContosoExt", labelFileId="ContosoExt", params={comment:"TICKET-101", missingLanguage:"fi"})',
+    '',
+    'Delete — labels(action="delete", labelId="MyLabel" | "@MyFile:MyLabel", labelFileId, model):',
+    '  removes the label line and its " ;comment" line(s) from the .label.txt of EVERY language of the',
+    '  label file (encoding, line endings and order kept) and from the index. X++ and AOT XML of the',
+    '  model (+ searchPaths) are scanned for "@File:Id" first; any reference refuses the delete and is',
+    '  listed, unless force=true. dryRun=true shows what would be removed and writes nothing. A label',
+    '  file EXTENSION is refused unless allowExtensionLabelFile=true.',
     '',
     'These are accepted flat or nested in `params`; all are optional and',
     'auto-resolved when omitted, which is why they are not in the wire schema.',

@@ -10,9 +10,11 @@
  */
 
 import * as fs from 'fs/promises';
+import path from 'path';
+import { indexedMenuExtensions } from '../../utils/menuFiles.js';
 import {
-  findD365FileOnDisk, findD365FileViaIndex, modelsHoldingObject,
-  type SymbolFileLookupSource,
+  binaryIsvObjectRows, findAotFilesInAllPackages, findD365FileOnDisk, findD365FileViaIndex,
+  modelsHoldingObject, type BinaryIsvObjectRow, type SymbolFileLookupSource,
 } from '../../utils/objectFileLookup.js';
 import { readIndexedXml, indexedXmlSourceLabel, symbolTypesFor } from '../../utils/indexedXmlLookup.js';
 
@@ -107,13 +109,22 @@ export function objectXmlNotFound(
   elsewhere: string[] = [],
 ): ObjectXmlResult {
   const where = elsewhere.filter(m => m !== modelName);
+  // The index does hold it, in the very model asked for: "no model holds it" would be
+  // false, and it is the answer a caller gets after following the retry hint above.
+  const listedHere = !!modelName && elsewhere.includes(modelName);
   const hint = where.length > 0
     ? `The index has it in ${where.map(m => `"${m}"`).join(' · ')} — retry with ` +
       `options.modelName="${where[0]}". If that also misses, the index row is stale ` +
       `(the file was moved or deleted since the last index run).`
-    : `No model in the symbol index holds a ${objectType} of that name, so retrying with ` +
-      `a different options.modelName will not help — check the spelling and the ` +
-      `objectType, or the object does not exist yet.`;
+    : listedHere
+      ? `The index lists it in model "${modelName}", but its file is not on disk: the ` +
+        `index row is stale (the file was moved or deleted since the last index run), or ` +
+        `this host has only the database and no stored copy of the XML. Retrying with ` +
+        `another options.modelName will not help; get_object_info without include:"xml" ` +
+        `still answers from the index.`
+      : `No model in the symbol index holds a ${objectType} of that name, so retrying with ` +
+        `a different options.modelName will not help — check the spelling and the ` +
+        `objectType, or the object does not exist yet.`;
   return {
     isError: true,
     text:
@@ -122,7 +133,65 @@ export function objectXmlNotFound(
   };
 }
 
+/**
+ * The message for an object of a binary ISV model: compiled only, so no XML exists
+ * anywhere and no modelName can change that. Without it the reader fell through to
+ * objectXmlNotFound, which sent the caller to retry with that model's name and then,
+ * on the retry, said no model holds the object at all — for an object get_object_info
+ * had just described.
+ */
+export function objectXmlBinaryIsv(
+  objectType: string,
+  objectName: string,
+  rows: BinaryIsvObjectRow[],
+): ObjectXmlResult {
+  const models = [...new Set(rows.map(r => r.model))];
+  const modelText = models.length === 1
+    ? `the binary ISV model "${models[0]}"`
+    : `the binary ISV models ${models.map(m => `"${m}"`).join(' · ')}`;
+  return {
+    isError: true,
+    text:
+      `🔒 get_object_info(include="xml"): ${objectType} "${objectName}" is in ${modelText} ` +
+      `(compiled only, signatures only): no XML or X++ source exists. get_object_info ` +
+      `without include:"xml" gives its signatures.\n` +
+      rows.map(r => `**Indexed path:** ${r.filePath}`).join('\n'),
+  };
+}
+
+/**
+ * readObjectXmlCore, and for a menu extension that is not found the extensions that
+ * do exist for the same base menu: a wrong "Base.Suffix" guess used to end at "no
+ * file on disk", with nothing to guess the right one from.
+ */
 export async function readObjectXml(
+  objectType: string,
+  objectName: string,
+  options: ObjectXmlOptions = {},
+): Promise<ObjectXmlResult> {
+  const result = await readObjectXmlCore(objectType, objectName, options);
+  if (!result.isError || objectType !== 'menu-extension' || !result.text.includes('no file on disk')) return result;
+  // The core already named the model that holds this very extension: a list of "existing"
+  // extensions would repeat it as if it were missing.
+  if (result.text.includes('retry with options.modelName')) return result;
+  const base = objectName.split('.')[0];
+  const known = options.index ? indexedMenuExtensions(base, options.index) : [];
+  const files = await findAotFilesInAllPackages('AxMenuExtension',
+    f => f.toLowerCase().startsWith(`${base.toLowerCase()}.`) && f.toLowerCase().endsWith('.xml')).catch(() => []);
+  const names = new Map<string, string>();
+  for (const f of files) {
+    const n = path.basename(f, '.xml');
+    names.set(n.toLowerCase(), `${n} (model ${path.basename(path.dirname(path.dirname(f)))})`);
+  }
+  for (const k of known) if (!names.has(k.name.toLowerCase())) names.set(k.name.toLowerCase(), `${k.name} (model ${k.model})`);
+  names.delete(objectName.toLowerCase());
+  const text = names.size
+    ?`${result.text}\nExtensions that exist for menu "${base}":\n${[...names.values()].map(n => `- ${n}`).join('\n')}`
+    : `${result.text}\nNo extension of menu "${base}" exists. List a model's extensions: get_object_info(objectType="menu-extension", name="*", options={"modelName":"<model>"}).`;
+  return { ...result, text };
+}
+
+async function readObjectXmlCore(
   objectType: string,
   objectName: string,
   options: ObjectXmlOptions = {},
@@ -132,6 +201,16 @@ export async function readObjectXml(
   // common case — reading something in the model being worked in — off the DB.
   const onDisk = await findD365FileOnDisk(objectType, objectName, options.modelName);
   if (onDisk) return renderObjectXml(onDisk, objectType, objectName, options);
+
+  // Menus have no bridge read, and a write-only companion no index: a standard menu
+  // (or another model's menu extension) is found only in the package folders.
+  const menuFolder = { menu: 'AxMenu', 'menu-extension': 'AxMenuExtension' }[objectType];
+  if (menuFolder && !options.modelName) {
+    const indexed = options.index ? await findD365FileViaIndex(options.index, objectType, objectName) : null;
+    if (indexed) return renderObjectXml(indexed.filePath, objectType, objectName, options);
+    const [file] = await findAotFilesInAllPackages(menuFolder, n => n.toLowerCase() === `${objectName.toLowerCase()}.xml`).catch(() => []);
+    if (file) return renderObjectXml(file, objectType, objectName, options);
+  }
 
   // Then the index, which knows every model rather than just the configured one.
   if (options.index) {
@@ -152,6 +231,13 @@ export async function readObjectXml(
         : `**File:** ${found.ref.localPath}`;
       return renderXmlContent(found.xml.replace(/^\uFEFF/, ''), header, objectType, objectName, options);
     }
+
+    // No file and no stored copy. For a binary ISV object that is the whole answer.
+    const binary = binaryIsvObjectRows(
+      options.index, symbolTypesFor(objectType), objectName, options.modelName,
+    );
+    if (binary.length > 0) return objectXmlBinaryIsv(objectType, objectName, binary);
+
     return objectXmlNotFound(
       objectType, objectName, options.modelName,
       modelsHoldingObject(options.index, objectType, objectName),

@@ -18,6 +18,7 @@
 
 import type { XppServerContext } from '../../types/context.js';
 import { indexOneFile } from '../sdlc/updateSymbolIndex.js';
+import { resetMenuFileCache } from '../readers/menuPlacement.js';
 
 /**
  * Suffix appended to a write response, or '' when there is nothing to say.
@@ -31,6 +32,8 @@ export async function upsertWrittenFileIntoIndex(
   filePath: string | undefined,
   context: Partial<XppServerContext> | undefined,
 ): Promise<string> {
+  // A menu or menu extension just written must show in the next placement lookup.
+  if (filePath && /Ax(Menu|MenuExtension)[\\/]/.test(filePath)) resetMenuFileCache();
   if (!filePath || !context?.symbolIndex) return '';
 
   try {
@@ -44,7 +47,10 @@ export async function upsertWrittenFileIntoIndex(
     // a claim about a symbol that does not exist, on a path where the old
     // behaviour really did invent one.
     if (result.skipped) return '';
-    return '\n🔎 Symbol index updated in place — no update_symbol_index call needed.';
+    // Success is silent. "🔎 Symbol index updated in place — no
+    // update_symbol_index call needed." rode on every write: the agent only
+    // needs telling when it DOES have to call update_symbol_index (below).
+    return '';
   } catch (e: any) {
     return `\n⚠️ Written, but the symbol index could not be updated: ${e?.message ?? e}\n` +
            `   Run update_symbol_index(filePath="${filePath}") before searching for it.`;

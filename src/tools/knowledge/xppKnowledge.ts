@@ -635,7 +635,61 @@ final class SalesFormLetter_MyModel_Extension
       'Entity-level properties on an extension go through properties.propertyModifications = [{ name, value }] — an extension owns no properties directly',
       'A data entity (extension) with no matching AxSecurityPrivilege raises the BP ERROR DataEntitySecurityPrivilegeCheck — create the privilege alongside it',
     ],
-    related: ['query-patterns'],
+    related: ['query-patterns', 'data-entity-import-traps', 'data-entity-methods'],
+  },
+
+  // ── Data entity import traps (#1285) ────────────────────────────────────
+  {
+    id: 'data-entity-import-traps',
+    title: 'Data entity and table traps that only show at DMF / OData import',
+    keywords: ['import trap', 'savedatasources', 'the record already exists', 'record already exists',
+      'findentitydatasource', 'insertentitydatasource', 'duplicate child table', 'discriminator',
+      'allowduplicates', 'lookup index', 'unique index', 'alternate key', 'set-based entity',
+      'entity sync', 'staging alternate key', 'executionid', 'definitiongroup', 'userelations',
+      'dmf', 'odata', 'import completed'],
+    summary:
+      'Five metadata shapes that build clean, pass BP and fail only when data is imported through DMF or '
+      + 'OData, usually with a misleading "The record already exists" or a silent partial write. Each is '
+      + 'visible in the XML. validate_code reports the first and the staging half of the third as warnings '
+      + '(ENT001, XML011); the rest are judgement calls a tool cannot decide, so they live here.',
+    rules: [
+      'CHILD DATA SOURCE WITHOUT A RELATION (validate_code ENT001): a child data source of an entity view with '
+        + 'UseRelations = Yes and an empty Relations list gives the compiler no static path to the parent, and '
+        + 'the generated saveDataSources() can leave the child out. The import reports Completed and writes only '
+        + 'the root. Give the child an explicit data source relation to its parent, then import one row and check '
+        + 'the child table. Some shipped entities have this shape and import correctly, so ENT001 is a warning',
+      'SEVERAL COPIES OF ONE CHILD TABLE, EACH NARROWED BY A RANGE ON A DISCRIMINATOR FIELD: a range filters '
+        + 'READS only. On write every copy resolves to the same child row, so the second copy fails with "The '
+        + 'record already exists", even into an empty table. Override findEntityDataSource and '
+        + 'insertEntityDataSource on the entity, switch on _dataSourceCtx.name() and set the discriminator '
+        + '(or look the row up with it) before the write; get_knowledge("data-entity-methods") has the '
+        + 'signatures. Nothing can detect this statically: two copies of a table with ranges are also the '
+        + 'correct shape for a read-only entity',
+      'STAGING TABLE ALTERNATE KEY (validate_code XML011 checks the first half): the alternate key of a staging '
+        + 'table must be DefinitionGroup, ExecutionId and then the entity key fields. A key of ExecutionId alone '
+        + 'allows one staging row per execution, and every row after the first fails with "The record already '
+        + 'exists" with no duplicates in the source. A key that stops after DefinitionGroup and ExecutionId is '
+        + 'only right for a single-row (parameter) entity. Whether the key lists ALL the entity key fields '
+        + 'needs the entity and its staging table together, so it is not checked; compare the two by hand',
+      'CHANGED ALTERNATE KEY ON A TABLE BEHIND A SET-BASED ENTITY: the entity sync is built against the '
+        + 'alternate key that existed when the entity was generated. Add, remove or reorder fields of that '
+        + 'key (or move the AlternateKey flag to another index) and the sync breaks after deployment, not at '
+        + 'build. Treat the alternate key of a table that a data entity reads as part of the entity contract: '
+        + 'find the entities that use the table first (find_references), then regenerate and re-sync them with '
+        + 'the table change in the same deployment',
+      'LOOKUP INDEX WITHOUT <AllowDuplicates>Yes</AllowDuplicates>: AllowDuplicates defaults to No, so an index '
+        + 'written without the element is a UNIQUE index in SQL. An index that exists only to speed a lookup '
+        + 'then fails with "The record already exists" on the second row with the same values, on an empty '
+        + 'table. The element is easy to miss because its absence reads as "nothing set". It is deliberately '
+        + 'not a validate_code rule: in the shipped AOT 14,451 of 24,455 table indexes carry no '
+        + 'AllowDuplicates element and almost all are intended unique indexes, and "lookup" is a purpose, not '
+        + 'something the XML states. State the purpose when you write an index: unique means no element (or No), '
+        + 'a plain lookup means AllowDuplicates Yes',
+      'None of the five is caught by the build or by run_bp_check. After writing or changing an entity or the '
+        + 'tables behind it, an import of two or three rows (two rows with the same parent, to hit the duplicate '
+        + 'cases) is the only test that proves it',
+    ],
+    related: ['data-entities', 'data-entity-methods'],
   },
 
   // ── Temp Tables ─────────────────────────────────────────────────────────
@@ -1120,6 +1174,7 @@ MyRentEquipmentId newId = numSeq.num();
       'ALWAYS use form extensions — never modify standard forms (overlayering is blocked)',
       'Form extension file: AxFormExtension XML — holds new controls, data sources, property overrides',
       'Form extension class: [ExtensionOf(formStr(Target))] — holds CoC logic for form methods',
+      'Display/edit methods defined in table extension classes must be referenced as <ExtensionClass>.<method> in DataMethod (e.g. ContosoCustTable_Extension.contosoName, not contosoName). A bare name passes an incremental build and fails the pipeline\'s full build: "The data method \'contosoName\' was not found on the data source". d365fo_file rewrites a bare name to Class.method when exactly one extension class declares it, and refuses it when none or several do.',
       'Use get_object_info(objectType="form", name=formName, options={searchControl:"..."}) to find exact control names before extending',
       'New controls: add via d365fo_file(action="modify", operation="add-control", parentControl="TabGeneral") — the control type is checked against the parent container\'s sub-pattern',
       'Data sources: add via d365fo_file(action="modify", operation="add-data-source")',
@@ -2513,10 +2568,13 @@ public class MyReportDP extends SrsReportDataProviderBase
       'Nullable, MultiValue (when present), PromptString, UserVisibility, DefaultValue, Values — zero contradicting instances. ' +
       'DataType written after PromptString is silently lost and a DateTime parameter becomes a string',
       'After the scaffold, d365fo_file(action="modify", objectType="report", operation="report-design") is the ' +
-      'write path for the two changes that are bookkeeping, not layout: reportAction="refresh-dataset" copies the ' +
-      'temp table\'s fields onto the dataset, reportAction="add-parameter" declares a parameter and binds it to the ' +
-      'dataset in one write. Placing either in the DESIGN (a column, a dialog control) is still Report Designer ' +
-      'work — there is no add-column, deliberately, because an RDL error surfaces only in the SSRS renderer',
+      'write path: reportAction="refresh-dataset" copies the temp table\'s fields onto the dataset, ' +
+      '"add-parameter" declares a parameter and binds it, "fix-labels" rewrites bare @label ids in RDL textboxes ' +
+      'to =Labels!@Id (a bare id renders literally), and "add-column" (fieldName) appends a dataset field to the ' +
+      'tablix. The two RDL actions validate the edited RDL BEFORE writing (well-formed, Fields!/Parameters! ' +
+      'resolve, unique names, tablix rows match columns) and refuse a design they do not recognise — but an RDL ' +
+      'error surfaces only in the SSRS renderer and nothing here renders it, so check the layout in the Report ' +
+      'Designer. Other layout changes (dialog controls, new regions) stay Report Designer work',
     ],
     examples: [
       {
@@ -2821,6 +2879,12 @@ public final class MyEnhancedValidationFeature implements IFeatureMetadata
     }
 
     [Hookable(false)]
+    public WebSiteURL learnMoreUrl()
+    {
+        return '';
+    }
+
+    [Hookable(false)]
     public boolean isEnabledByDefault()
     {
         return false;
@@ -2876,7 +2940,7 @@ else
       'Error handling: dual-write has a retry mechanism — failed records go to an error queue',
       'Live sync: changes in one system propagate to the other in near-real-time (~seconds)',
       'Virtual entities: NO data copy — F&O data accessed via OData at runtime in Dataverse; read-only by default',
-      'For custom entities: IsPublic=Yes + PublicEntityName/CollectionName. DataManagementEnabled is a DMF concern, NOT a dual-write prerequisite — turning it on without an existing DataManagementStagingTable fails the build',
+      'For custom entities: IsPublic=Yes + PublicEntityName/CollectionName. DataManagementEnabled is a DMF concern, NOT a dual-write prerequisite — turning it on needs the DataManagementStagingTable to exist, or the build fails (the data-entity create writes that table with the entity)',
       'Match on a stable business key, not RecId: give the entity an AxDataEntityViewKey over a real alternate key (unique index, AlternateKey=Yes, backed by ReplacementKey on the table)',
       'NEVER put complex business logic in dual-write transform — keep transforms simple (field mapping, default value)',
       'For custom pre/post processing: use business events + Power Automate instead of dual-write plug-ins',
@@ -4573,8 +4637,9 @@ public static void runIfPresent(ClassId _classId, str _methodName)
       'and opening a menu item when clicked. A KPI is the analytical sibling: it scores a measure from an ' +
       'aggregate measurement against a goal. Both are metadata-only elements — no X++ is required.',
     rules: [
-      'AxTile properties that matter: Name, Label, Query (the AOT query whose row count is displayed), MenuItemName (what opens on click) and Size (Small / Medium / Wide / Large)',
-      'A tile without a Query is a link tile — it just navigates; with a Query it becomes a Cue and shows a live count',
+      'AxTile properties that matter: Name, Label, MenuItemName (what opens on click), Query (the AOT query to count), Size (Medium / Wide / ShortWide / Large; there is no Small) and Type (Standard / Count / KPI / Link)',
+      'Type decides what the tile shows, not the presence of a Query: the default Standard only navigates, Count makes it a Cue with a live count. A Count tile may omit Query — 199 of 246 shipped Application* count tiles do',
+      'The root element is in xmlns="Microsoft.Dynamics.AX.Metadata.V1" and the elements after <Name> are in alphabetical order; one out of order is silently dropped',
       'The tile\'s query is executed per user per refresh: keep it narrow (indexed ranges, firstonly-friendly) or the workspace becomes the slowest page in the app',
       'Range the query on the CURRENT user/company where that is the intent — a tile query without a user range shows a count nobody can act on',
       'Surface a tile on a workspace form through a tile/cue-group control that references the tile by name; the tile element itself carries no layout',
@@ -4594,6 +4659,7 @@ public static void runIfPresent(ClassId _classId, str _methodName)
 	<MenuItemName>MyRequestListPage</MenuItemName>
 	<Query>MyOpenRequestsQuery</Query>
 	<Size>Wide</Size>
+	<Type>Count</Type>
 </AxTile>`,
       },
       {

@@ -20,9 +20,11 @@ import { isStandardModel, resolveRegularObjectPrefixToken, resolveObjectPrefix, 
 import { normalizeModelToken } from '../../utils/modelToken.js';
 import { normalizeObjectName } from '../../utils/objectNaming.js';
 import { findBaseObjectXml, findBaseFormXml } from '../../utils/baseObjectXml.js';
+import { fitAddedGridColumnFor } from '../../utils/gridColumnDisplayHeight.js';
 import { describeTableAlreadyBound } from './formDataSourceNote.js';
 import { assertWritePathAllowed } from '../../utils/pathContainment.js';
 import { writeFileAtomic } from '../../utils/atomicFileWrite.js';
+import { recheckWrittenForm } from './formDataMethodGate.js';
 import {
   bridgeValidateAfterWrite, canBridgeModify,
   bridgeAddField, bridgeSetProperty, bridgeReplaceCode,
@@ -32,7 +34,7 @@ import {
   bridgeAddTableMapping, bridgeRemoveTableMapping,
   bridgeAddFieldGroup, bridgeRemoveFieldGroup, bridgeAddFieldToFieldGroup,
   bridgeAddEnumValue, bridgeModifyEnumValue, bridgeRemoveEnumValue,
-  bridgeAddControl, bridgeAddDataSource,
+  bridgeAddDataSource,
   bridgeAddFieldModification, bridgeAddMenuItemToMenu,
   bridgeRefreshProvider,
 } from '../../bridge/index.js';
@@ -45,11 +47,17 @@ import {
 } from './preserveMetadataElements.js';
 import { ProjectFileFinder, registerFileInActiveProject } from '../../workspace/projectFile.js';
 import { heuristicEdtBaseType, resolveEdtBaseType, isEnumName, resolveEdtEnumType, bridgeEdtBaseType } from '../smart/generateSmartTable.js';
+import { getFieldControlMap } from '../../utils/fieldControlTypes.js';
 import { normalizeD365Xml } from '../../utils/d365XmlNormalizer.js';
 import {
-  entityAddDataSource, entityAddFieldBindingError, entityAddField, modifyFieldOp, ENTITY_AND_FIELD_ZOD_PARAMS,
+  entityAddDataSource, entityRemoveField, entityAddFieldBindingError, entityAddField, isUnmappedEntityField, entityAddUnmappedField, entityAddRelation, entityRemoveRelation, modifyFieldOp, ENTITY_AND_FIELD_ZOD_PARAMS,
 } from './dataEntityOps.js';
 import { formStructureOp, FORM_STRUCTURE_ZOD_PARAMS } from './formStructureOps.js';
+import { bridgeAddFormControl, pickAddControlType } from './referenceGroupControl.js';
+import {
+  describeFieldGroupRendering, describeUnrenderedFieldGroup, warnBaseFieldGroupUnrendered, baseObjectDefinesFieldGroup,
+} from './fieldGroupRenderProbe.js';
+import { resolveChildControlTypes } from './addControlChildren.js';
 import {
   upsertFormExtensionControlProperty, resolveControlPropertyTarget,
 } from '../../utils/formExtensionControlModifications.js';
@@ -57,16 +65,17 @@ import { enforceGrounding } from '../../utils/provenanceStore.js';
 import { gateOnReferenceErrors } from './resolveReferences.js';
 import {
   checkAddControlAgainstParentPattern,
-  checkAddControlAgainstDataGroup,
-  findDataGroupRenderers,
-  listDataGroupRenderers,
+  checkAddControlTabPairing,
+  checkNewControlNamesAgainstBase,
   isFormPatternEnforceEnabled,
 } from '../analysis/validateFormPattern.js';
+import { gateAddControlUnderDataGroup } from './dataGroupGate.js';
 import { validateEdtExtensionChange } from '../../utils/edtExtensionValidator.js';
 import { upsertWrittenFileIntoIndex } from './inlineIndexUpsert.js';
 import { applySecurityReferenceOperation, securityReferenceTypeRefusal } from './securityReferences.js';
-import { verifyWrittenFile, renderWriteVerification, runInlineBpCheck, membershipOf, renderBatchEditHint, verifyFormElementOrder } from './inlineWriteVerification.js';
+import { verifyWrittenFile, renderWriteVerification, runInlineBpCheck, membershipOf, bridgeMessageNote, renderBatchEditHint, verifyFormElementOrder, readBackAfterModify } from './inlineWriteVerification.js';
 import { lintXppSelect } from '../../utils/xppSelectLint.js';
+import { scanXpp } from '../../utils/xppLexer.js';
 import { validateWrittenXpp } from './inlineXppValidation.js';
 import { createPhaseTimer } from '../../utils/phaseTimer.js';
 import {
@@ -75,6 +84,7 @@ import {
   paramCorrectionCandidates, canonicalParamForAlias, D365FO_FILE_OP_SPECS,
 } from '../specs/d365foFileOpSpecs.js';
 import { isPublishedDefault } from '../specs/opSpecs.js';
+import { applyOperationTags, modifyObjectTagsProperty, modifySecurityScalarProperty, securityLabelTextParams, securityPropertyRefusal, tagsOnlyResult } from './tagsApply.js';
 import { lookupSymbolNocase } from '../../utils/symbolLookup.js';
 import { isValidModuleReferenceName } from '../../metadata/modelDescriptor.js';
 import { decodeXmlEntitiesFromXppSource } from '../../utils/xmlEscape.js';
@@ -87,13 +97,15 @@ import {
 import { resolveAnchorModel, resolveModelDependency } from './writeAnchorGuard.js';
 import { resolveOrCreateLabelRef, type AutoLabelTarget } from './createLabel.js';
 import { isRawLabelText } from '../../utils/labelReference.js';
+import { ignoreEdtRelationOnConstrainedFields } from './relationEdtIgnore.js';
 import { readFileEol, withEol } from '../../utils/eolUtils.js';
 import { methodScopedLines } from '../../utils/methodSourceSpans.js';
 import { nextEnumValue } from '../../utils/axEnumProperties.js';
+import { checkDeleteActionRelation } from './deleteActionRelation.js';
 // The direct-XML writers moved to their own module; this file dispatches to them.
 import {
   directXmlReplaceCode,
-  directXmlModifyProperty, directXmlSetBpAccessProperty, directXmlSetRelationOnDelete,
+  directXmlModifyProperty, directXmlSetBpAccessProperty, directXmlSetEdtTableReference,directXmlSetRelationOnDelete,
   directXmlAddMenuItemToMenu,
   directXmlAddMenuItemToMenuExtension,
   directXmlAddSubmenu,
@@ -101,26 +113,30 @@ import {
   directXmlAddControl,
   coerceNoYesFlag,
   directXmlAddIndex,
-  directXmlSetIndexValidTimeState,
+  directXmlSetIndexValidTimeState, withRemovedFieldCleanup,
   directXmlClearEmptyProperty,
+  directXmlClearRemovedIndexRoles,
   directXmlAddQueryRange,
   directXmlRemoveQueryRange,
   directXmlAddDataEntityExtensionField,
   DELETE_ACTION_TYPES,
   directXmlDeleteAction,
   directXmlRemoveControl,
+  directXmlRenameControl,
+  directXmlRemoveFieldFromFieldGroup,
   addBaseFormControl,
   addControlMovesExisting,
   directXmlAddEntryPoint,
   directXmlRemoveEntryPoint,
   directXmlRemoveDiagnosticSuppression,
   directXmlAddDiagnosticSuppression,
-  directXmlAddModuleReference,
+  directXmlAddModuleReference, directXmlInternalsVisibleTo,
   directXmlRemoveModuleReference,
-  directXmlEnsureRelationProperties, directXmlModifyControlProperty, directXmlAddViewField, directXmlSetFormDataSourceInsertIfEmpty,
+  directXmlEnsureRelationProperties, directXmlModifyControlProperty, directXmlAddViewField, directXmlSetFormDataSourceInsertIfEmpty, directXmlModifyFormDataSourceProperty,
 } from './directXmlWriters.js';
 import { addMethodWithXmlFallback, removeMethodWithXmlFallback } from './methodXmlFallback.js';
 import { addReportParameter, refreshReportDataset } from './reportDesignXml.js';
+import { addReportColumn, fixReportLabelIds } from './reportRdlXml.js';
 
 
 /**
@@ -167,34 +183,20 @@ export function assertCleanXppSource(source: string | undefined, paramName: stri
   }
 }
 
-/** Strip X++ line/block/doc comments and string literals so their braces/parens
- *  don't skew structural scans. Returns a same-ish-length cleaned string. */
-function stripXppCommentsAndStrings(s: string): string {
-  let out = '';
-  let i = 0;
-  while (i < s.length) {
-    const two = s.slice(i, i + 2);
-    if (two === '//') {                       // line comment (incl. /// doc comments)
-      const nl = s.indexOf('\n', i);
-      i = nl === -1 ? s.length : nl;
-      continue;
-    }
-    if (two === '/*') {                        // block comment
-      const end = s.indexOf('*/', i + 2);
-      i = end === -1 ? s.length : end + 2;
-      continue;
-    }
-    if (s[i] === '"') {                         // string literal
-      i++;
-      while (i < s.length && s[i] !== '"') { if (s[i] === '\\') i++; i++; }
-      i++;
-      out += '""';
-      continue;
-    }
-    out += s[i];
-    i++;
+/** X++ source with comments and string-literal content blanked, so their braces
+ *  and parens don't skew structural scans. Built on the shared lexer (maskXpp's
+ *  scan): this used to be its own scanner that knew only double-quoted strings,
+ *  so the '{' in strScan(message, '{4:', ...) opened a block and add-method
+ *  merged every method after it into one. Unlike maskXpp, the `//` of a line
+ *  comment is blanked too, so `public void a() // note` still ends in ')'.
+ *  Same length as the source, so offsets address the original. */
+function maskXppForStructure(s: string): string {
+  const { masked, spans } = scanXpp(s);
+  const out = masked.split('');
+  for (const span of spans) {
+    if (span.kind === 'line-comment') out[span.start] = out[span.start + 1] = ' ';
   }
-  return out;
+  return out.join('');
 }
 
 /** Count top-level X++ method bodies: a `{` opened at brace-depth 0 immediately
@@ -202,7 +204,7 @@ function stripXppCommentsAndStrings(s: string): string {
  *  body (depth > 0) and a class wrapper opens after an identifier, so neither is
  *  miscounted. */
 export function countTopLevelMethodBodies(source: string): number {
-  const cleaned = stripXppCommentsAndStrings(source);
+  const cleaned = maskXppForStructure(source);
   let depth = 0;
   let count = 0;
   let prevSignificant = '';
@@ -225,21 +227,18 @@ export function countTopLevelMethodBodies(source: string): number {
  *  one <Method> at a time. */
 export function splitTopLevelMethodBodies(source: string): string[] {
   const s = source;
+  // Braces are read from the masked copy, the slices are cut from the original.
+  const masked = maskXppForStructure(s);
   const methods: string[] = [];
   let depth = 0;
   let methodStart = -1;
-  let i = 0;
-  while (i < s.length) {
-    const ch = s[i];
+  for (let i = 0; i < s.length; i++) {
     // Start a method slice at the first significant char (incl. leading /// doc
-    // comments and [Attribute] blocks) after the previous method closed.
-    if (methodStart === -1 && !/\s/.test(ch)) methodStart = i;
+    // comments and [Attribute] blocks) after the previous method closed. Checked
+    // on the original, where a comment is not blank.
+    if (methodStart === -1 && !/\s/.test(s[i])) methodStart = i;
 
-    const two = s.slice(i, i + 2);
-    if (two === '//') { const nl = s.indexOf('\n', i); i = nl === -1 ? s.length : nl; continue; }
-    if (two === '/*') { const end = s.indexOf('*/', i + 2); i = end === -1 ? s.length : end + 2; continue; }
-    if (ch === '"') { i++; while (i < s.length && s[i] !== '"') { if (s[i] === '\\') i++; i++; } i++; continue; }
-
+    const ch = masked[i];
     if (ch === '{') {
       depth++;
     } else if (ch === '}') {
@@ -249,7 +248,6 @@ export function splitTopLevelMethodBodies(source: string): string[] {
         methodStart = -1;
       }
     }
-    i++;
   }
   // Trailing brace-less content (e.g. an interface/abstract method declaration).
   if (methodStart !== -1) {
@@ -288,7 +286,7 @@ export function assertSingleMethodSource(source: string | undefined): void {
  */
 export function extractMethodNameFromSource(source: string | undefined): string | null {
   if (!source) return null;
-  const cleaned = stripXppCommentsAndStrings(source).replace(/\[[^\]]*\]/g, ' ');
+  const cleaned = maskXppForStructure(source).replace(/\[[^\]]*\]/g, ' ');
   const m = cleaned.match(/\b([A-Za-z_]\w*)\s*\(/);
   return m ? m[1] : null;
 }
@@ -536,11 +534,11 @@ export const ModifyD365FileArgsSchema = z.object({
     'add-table-mapping', 'remove-table-mapping',
     'add-relation', 'remove-relation',
     'add-delete-action', 'remove-delete-action',
-    'add-field-group', 'remove-field-group', 'add-field-to-field-group',
+    'add-field-group', 'remove-field-group', 'add-field-to-field-group', 'remove-field-from-field-group',
     'add-field-modification',
     'add-data-source',
     'modify-property',
-    'add-control', 'remove-control',
+    'add-control', 'remove-control', 'rename-control',
     'add-entry-point', 'remove-entry-point', 'add-duty', 'remove-duty', 'add-privilege', 'remove-privilege',
     'remove-diagnostic-suppression', 'add-diagnostic-suppression',
     'add-module-reference', 'remove-module-reference',
@@ -641,12 +639,27 @@ export const ModifyD365FileArgsSchema = z.object({
   ),
   controlType: z.string().optional().describe(
     'Form control type (default: String). Determines i:type and <Type> in the XML. ' +
-    'Supported values: String, Integer, Real, CheckBox, ComboBox, Date, DateTime, Int64, Group, Button, CommandButton, MenuFunctionButton. ' +
+    'Supported values: String, Integer, Real, CheckBox, ComboBox, Date, DateTime, Int64, Group, TabPage, Button, CommandButton, MenuFunctionButton, ReferenceGroup. ' +
     'Use CheckBox for NoYes/boolean fields. Use ComboBox for enum fields. ' +
-    'If omitted the tool auto-picks based on the EDT base type if controlDataField is provided.'
+    'If omitted the tool auto-picks based on the EDT base type if controlDataField is provided, and ReferenceGroup for a surrogate foreign key.'
   ),
   controlLabel: z.string().optional().describe(
     'Caption of the new control (add-control); Label, Text or Caption by type.'
+  ),
+  controlPattern: z.string().optional().describe(
+    'Form pattern of a new Group or TabPage (add-control, form-extension), e.g. "FieldsFieldGroups". ' +
+    'A TabPage defaults to FieldsFieldGroups 1.1, as the form designer writes it; "none" writes no pattern.'
+  ),
+  controlPatternVersion: z.string().optional().describe(
+    'PatternVersion for controlPattern (add-control). Defaults to "1.1" for FieldsFieldGroups.'
+  ),
+  controlChildren: z.array(z.record(z.string(), z.any())).optional().describe(
+    'add-control on a form-extension: controls to create INSIDE the new one, in the same write. Each entry takes ' +
+    'controlName (required), controlType, controlDataSource, controlDataField, controlLabel, controlPattern, ' +
+    'controlPatternVersion and its own controlChildren — e.g. a TabPage holding a Group holding the bound field.'
+  ),
+  newControlName: z.string().optional().describe(
+    'rename-control: the new name of the control. controlName is the current one.'
   ),
   positionType: z.string().optional().describe(
     'Optional positioning: AfterItem (needs previousSibling) | Begin | End. Omit to append at the ' +
@@ -757,15 +770,15 @@ export const ModifyD365FileArgsSchema = z.object({
     mapFieldTo: z.string().describe('Field name on THIS table.'),
   })).optional().describe('Field pairings for add-table-mapping. Both sides are required per connection.'),
 
-  // For add-relation / remove-relation (table, table-extension)
+  // For add-relation / remove-relation (table, table-extension, data-entity)
   relationName: z.string().optional().describe('Relation name for add-relation / remove-relation.'),
-  relatedTable: z.string().optional().describe('Name of the related (foreign key) table.'),
+  relatedTable: z.string().optional().describe('Name of the related (foreign key) table; on a data-entity the related ENTITY.'),
   relationConstraints: z.array(z.object({
     fieldName: z.string().describe('Local field name.'),
     relatedFieldName: z.string().describe('Field name in the related table.'),
   })).optional().describe('Field constraints for the relation (field = relatedField pairs).'),
   relationCardinality: z.string().optional().describe('Cardinality on local side: ZeroMore | ZeroOne | ExactlyOne (default: ZeroMore).'),
-  relatedTableCardinality: z.string().optional().describe('Cardinality on related side: ZeroMore | ZeroOne | ExactlyOne (default: ExactlyOne).'),
+  relatedTableCardinality: z.string().optional().describe('Cardinality on related side: ZeroOne | ExactlyOne (default: ExactlyOne).'),
   relationshipType: z.string().optional().describe('Relationship type: Association | Composition | Aggregation | Link | Specialization (default: Association).'),
   relationOnDelete: z.string().optional().describe('OnDelete for add-relation: None | Restricted | Cascade | CascadeRestricted. On a relation that already exists (table or table-extension) it sets only OnDelete.'),
 
@@ -872,9 +885,9 @@ export const ModifyD365FileArgsSchema = z.object({
   moduleReference: z.string().optional().describe(
     'add-module-reference / remove-module-reference: REQUIRED — the module (package) name to add to or ' +
     'remove from the descriptor\'s <ModuleReferences>, spelled exactly as its package folder is ' +
-    '(e.g. "ApplicationSuite", "Ledger", or an ISV package name).'
+    '(e.g. "ApplicationSuite", "Ledger", or an ISV package name). Pass this OR internalsVisibleTo.'
   ),
-
+  internalsVisibleTo: z.string().optional(), // add-/remove-module-reference: a model for <InternalsVisibleTo>
   // For add-field-modification (table-extension only)
   // uses fieldName, fieldLabel, fieldMandatory (already defined above)
 
@@ -901,11 +914,11 @@ export const ModifyD365FileArgsSchema = z.object({
   // ── report-design ─────────────────────────────────────────────────────────
   // Declared here so a strict MCP client can send them: these are top-level keys,
   // and an undeclared one is dropped before it reaches the handler.
-  reportAction: z.enum(['refresh-dataset', 'add-parameter']).optional().describe(
-    'report-design: which half to do. "refresh-dataset" copies the temp table fields into the ' +
-    'dataset (needs tableName); "add-parameter" declares a parameter and binds it (needs parameterName). ' +
-    'There is deliberately no "add-column" — that edits the RDL, whose failures surface only in the ' +
-    'SSRS renderer.'
+  reportAction: z.enum(['refresh-dataset', 'add-parameter', 'fix-labels', 'add-column']).optional().describe(
+    'report-design: "refresh-dataset" copies temp table fields into the dataset (needs tableName); ' +
+    '"add-parameter" declares and binds one (needs parameterName); "fix-labels" rewrites bare @label ids ' +
+    'in RDL textboxes to =Labels!; "add-column" appends a dataset field (fieldName) to the tablix. The ' +
+    'RDL ones validate before writing and refuse designs they do not recognise.'
   ),
   tableName: z.string().optional().describe(
     'report-design(refresh-dataset): the temp table whose fields the dataset should carry. Read off ' +
@@ -970,7 +983,11 @@ export const ModifyD365FileArgsSchema = z.object({
     'propertyPath="CountryRegionCodes" propertyValue="CZ,SK" (table-extension)'
   ),
   propertyValue: z.string().optional().describe('New property value'),
-  
+
+  // Tags (free-text label): tools/write/tagsApply.ts, d365fo_file op-spec "tags"
+  tags: z.union([z.string(), z.array(z.string())]).optional().describe('<Tags> for the element an add-* adds or modify-field / modify-enum-value edits; "" = none. Else D365FO_DEFAULT_TAG applies to an add-*.'),
+  tagsMode: z.enum(['replace', 'add', 'remove']).optional().describe('With an explicit tags / propertyPath="Tags".'),
+
   // Options
   autoCorrect: z.boolean().optional().default(true).describe(
     'Apply a correction the server has already fully determined (exactly one valid reading, derivable ' +
@@ -1517,10 +1534,7 @@ async function runModify(
       && await addControlMovesExisting(args as any, objectType, objectName, explicitFilePath, symbolIndex);
 
     // ── DataGroup pre-flight for add-control ──────────────────────────────────
-    // A parent carrying <DataGroup> is filled by the compiler from that table
-    // field group. A hand-added bound control there duplicates the generated
-    // one — an error that exists only after compilation, so it cannot be found
-    // by inspecting the XML on disk.
+    // Refuses a field the parent's <DataGroup> already lists; see dataGroupGate.ts.
     if (
       !isControlMove &&
       operation === 'add-control' &&
@@ -1534,49 +1548,55 @@ async function runModify(
           : ((args as any).baseFormName || objectName.split('.')[0]);
       const baseXml = await findBaseFormXml(baseFormName, symbolIndex);
       if (baseXml) {
-        const dgVerdict = await checkAddControlAgainstDataGroup(
-          baseXml,
-          args.parentControl,
-          (args as any).controlDataField,
-          (args as any).controlName,
-        );
-        if (dgVerdict) {
-          const field = (args as any).controlDataField;
-          const onTable = dgVerdict.dataSource ? ` on \`${dgVerdict.dataSource}\`` : '';
-          if (isFormPatternEnforceEnabled()) {
-            return {
-              content: [{
-                type: 'text',
-                text:
-                  `⛔ add-control blocked — parent control "${args.parentControl}" renders field group ` +
-                  `**${dgVerdict.dataGroup}**${onTable} via \`<DataGroup>\`.\n\n` +
-                  `The compiler generates one control per member of that field group, named ` +
-                  `\`${dgVerdict.generatedName}\`. Adding \`${field}\` to the field group AND an explicit ` +
-                  `control for it fails the build with "The duplicate name '${dgVerdict.generatedName}' ` +
-                  `was detected"` +
-                  (dgVerdict.exactNameCollision
-                    ? ` — and your \`controlName\` is exactly that generated name, so this is certain.\n\n`
-                    : `.\n\n`) +
-                  `That duplicate is NOT visible in the XML on disk — only one of the two controls is ` +
-                  `ever written to a file.\n\n` +
-                  `Do this instead:\n` +
-                  `  1. Add the field to the field group only — d365fo_file(action="modify", ` +
-                  `objectType="table-extension", operations=[{operation:"add-field-to-field-group", ` +
-                  `fieldGroupName:"${dgVerdict.dataGroup}", fieldName:"${field}", extendBaseFieldGroup:true}]). ` +
-                  `The control appears on the form by itself; no form extension is needed.\n` +
-                  `  2. Only if you need a different position, type or properties: keep this add-control, ` +
-                  `but remove ${field} from field group ${dgVerdict.dataGroup} first.\n` +
-                  `  3. Set FORM_PATTERN_ENFORCE=false to bypass this check.`,
-              }],
-              isError: true,
-            };
-          }
-          addControlNote +=
-            `\n\n> ⚠️ DataGroup warning: parent "${args.parentControl}" renders field group ` +
-            `${dgVerdict.dataGroup} via <DataGroup>, which generates \`${dgVerdict.generatedName}\`. ` +
-            `If ${field} is also in that field group the build fails with a duplicate-name error. ` +
-            `FORM_PATTERN_ENFORCE is disabled — proceeding anyway.`;
-        }
+        const gate = await gateAddControlUnderDataGroup(baseXml, args as any, symbolIndex);
+        if (gate.refusal) return { content: [{ type: 'text', text: gate.refusal }], isError: true };
+        addControlNote += gate.note;
+      }
+    }
+
+    // ── Tab / TabPage pairing pre-flight for add-control ──────────────────────
+    // Structural, so it refuses regardless of FORM_PATTERN_ENFORCE: a Group directly in a Tab, or a
+    // TabPage in a Group, is not a form the designer can open.
+    if (
+      !isControlMove &&
+      operation === 'add-control' &&
+      (objectType === 'form' || objectType === 'form-extension') &&
+      args.parentControl
+    ) {
+      // An omitted controlType is never a TabPage: the writer picks a field control (String by default).
+      const pairingType: string = (args as any).controlType ?? 'String';
+      const baseFormName =
+        objectType === 'form'
+          ? objectName
+          : ((args as any).baseFormName || objectName.split('.')[0]);
+      const baseXml = await findBaseFormXml(baseFormName, symbolIndex);
+      const pairing = baseXml
+        ? await checkAddControlTabPairing(baseXml, args.parentControl, pairingType)
+        : null;
+      if (pairing) {
+        return {
+          content: [{ type: 'text', text: `⛔ add-control blocked — ${pairing} Nothing was written.` }],
+          isError: true,
+        };
+      }
+    }
+
+    // ── Base-form name clash for a form extension: add-control (and its controlChildren), rename-control ──
+    if (objectType === 'form-extension' && (operation === 'add-control' || operation === 'rename-control')) {
+      const names: string[] = [];
+      const collect = (c: any): void => {
+        if (c?.controlName) names.push(String(c.controlName));
+        for (const k of c?.controlChildren ?? []) collect(k);
+      };
+      if (operation === 'rename-control') {
+        if ((args as any).newControlName) names.push(String((args as any).newControlName));
+      } else {
+        collect(args);
+      }
+      const baseXml = names.length ? await findBaseFormXml((args as any).baseFormName || objectName.split('.')[0], symbolIndex) : null;
+      const clash = baseXml ? await checkNewControlNamesAgainstBase(baseXml, names) : null;
+      if (clash) {
+        return { content: [{ type: 'text', text: `⛔ ${operation} blocked — ${clash} Nothing was written.` }], isError: true };
       }
     }
 
@@ -1652,8 +1672,8 @@ async function runModify(
           throw new Error(
             `No descriptor found for model "${modelName || objectName}".\n\n` +
             `A descriptor lives at <root>\\<Package>\\Descriptor\\<Model>.xml and is NOT created ` +
-            `here — a model without one is a wrong model name or a packages root this server is not ` +
-            `configured for, not a model waiting to be given a manifest.\n` +
+            `by a modify — usually a wrong model name or a packages root this server is not configured ` +
+            `for. (A NEW model: action="create", objectType="model-descriptor".)\n` +
             `  1. Check the model name (get_workspace_info reports the configured one).\n` +
             `  2. Pass packagePath="<root that contains the package>" if the metadata lives outside ` +
             `the configured PackagesLocalDirectory.\n` +
@@ -1958,6 +1978,8 @@ async function runModify(
     const preImage: string | null = await timer.time('pre-write image',
       async () => readForMatching(actualFilePath).catch(() => null));
     if (outcome?.captureOriginal && outcome.originalBytes === undefined) outcome.originalBytes = await fs.readFile(actualFilePath).catch(() => null);
+    // The form as it was, so the DataMethods this write introduces can be judged (formDataMethodGate.ts).
+    const formBefore = objectType === 'form' || objectType === 'form-extension' ? await fs.readFile(actualFilePath, 'utf-8').catch(() => null) : null;
     let _bridgeRetried = false;
     const addMethodOrXml = (methodName: string, source: string) =>
       addMethodWithXmlFallback(context.bridge, objectType, objectName, actualFilePath, methodName, source);
@@ -2093,6 +2115,7 @@ async function runModify(
         // so none of the fieldType/fieldBaseType resolution below applies. It goes
         // through the same bridge op with the mapped-field binding attached; the bridge
         // routes on that binding, not on the object name.
+        if ((objectType === 'data-entity' || objectType === 'data-entity-extension') && args.fieldName && isUnmappedEntityField(args as any)) { bridgeResult = await entityAddUnmappedField(actualFilePath, args as any, symbolIndex); break; } // unmapped field
         if (objectType === 'data-entity-extension' && args.fieldName) {
           const dataField = (args as any).dataField as string | undefined;
           const dataSource = (args as any).dataSource as string | undefined;
@@ -2360,7 +2383,7 @@ async function runModify(
         break;
       }
       case 'modify-field': {
-        if (args.fieldName) bridgeResult = await modifyFieldOp(context.bridge, objectName, actualFilePath, args as any, symbolIndex);
+        if (args.fieldName) bridgeResult = (await tagsOnlyResult(actualFilePath, operation, args as any)) ?? await modifyFieldOp(context.bridge, objectName, actualFilePath, args as any, symbolIndex);
         break;
       }
       case 'rename-field': {
@@ -2375,12 +2398,13 @@ async function runModify(
         break;
       }
       case 'remove-field': {
+        if (objectType === 'data-entity') { bridgeResult = await entityRemoveField(actualFilePath, args as any); break; }
         if (args.fieldName) {
-          bridgeResult = await bridgeRemoveField(
+          bridgeResult = await withRemovedFieldCleanup(await bridgeRemoveField(
             context.bridge,
             objectName,
             args.fieldName,
-          );
+          ), actualFilePath, args.fieldName);
         }
         break;
       }
@@ -2472,6 +2496,11 @@ async function runModify(
             objectName,
             (args as any).indexName,
           );
+          if (bridgeResult?.success && !bridgeResult.skipped) {
+            const roles = await directXmlClearRemovedIndexRoles(actualFilePath, (args as any).indexName);
+            if (roles) bridgeResult = { ...bridgeResult, message: `${bridgeResult.message}
+${roles.message}` };
+          }
         }
         break;
       }
@@ -2523,6 +2552,7 @@ async function runModify(
         break;
       }
       case 'add-relation': {
+        if (objectType === 'data-entity') { bridgeResult = await entityAddRelation(actualFilePath, objectName, args as any, symbolIndex); break; }
         const onDel = (args as any).relationOnDelete && (args as any).relationName ? await directXmlSetRelationOnDelete(actualFilePath, objectName, (args as any).relationName, (args as any).relationOnDelete) : null;
         if (onDel) { if (!onDel.success) return { content: [{ type: 'text', text: onDel.message }], isError: true }; bridgeResult = viaXmlFallback(onDel); break; }
         if ((args as any).relationName && (args as any).relatedTable) {
@@ -2578,10 +2608,19 @@ async function runModify(
           }
           const newOnDel = bridgeResult?.success && (args as any).relationOnDelete ? await directXmlSetRelationOnDelete(actualFilePath, objectName, (args as any).relationName, (args as any).relationOnDelete) : null;
           if (newOnDel && bridgeResult) bridgeResult = { ...bridgeResult, success: newOnDel.success, message: `${bridgeResult.message}\n${newOnDel.message}` };
+          if (bridgeResult?.success && !bridgeResult.skipped && objectType === 'table' && constraints?.length) {
+            const edtNote = await ignoreEdtRelationOnConstrainedFields(
+              actualFilePath,
+              constraints.map(c => c.field).filter((f): f is string => !!f),
+              (() => { try { return symbolIndex?.getReadDb?.(); } catch { return undefined; } })(),
+            );
+            if (edtNote) bridgeResult = { ...bridgeResult, message: `${bridgeResult.message}${edtNote}` };
+          }
         }
         break;
       }
       case 'remove-relation': {
+        if (objectType === 'data-entity') { bridgeResult = await entityRemoveRelation(actualFilePath, args as any); break; }
         if ((args as any).relationName) {
           bridgeResult = await bridgeRemoveRelation(
             context.bridge,
@@ -2595,6 +2634,18 @@ async function runModify(
       case 'remove-delete-action': {
         // No bridge op exists for DeleteActions (#36) — this is the only path.
         const daName = (args as any).deleteActionName ?? (args as any).deleteActionTable;
+        let relationNote = '';
+        if (daName && operation === 'add-delete-action' && (args as any).deleteActionRelation) {
+          // A relation that carries OnDelete cannot also be named by a delete action: xppc fails the table.
+          const check = await checkDeleteActionRelation(
+            context.symbolIndex,
+            objectName,
+            (args as any).deleteActionTable ?? daName,
+            (args as any).deleteActionRelation,
+          );
+          if (check.kind === 'conflict') return { content: [{ type: 'text', text: check.message }], isError: true };
+          if (check.kind === 'unchecked') relationNote = check.note;
+        }
         if (daName) {
           bridgeResult = viaXmlFallback(await directXmlDeleteAction(
             actualFilePath,
@@ -2604,6 +2655,7 @@ async function runModify(
             (args as any).deleteActionType,
             (args as any).deleteActionRelation,
           ));
+          if (relationNote && bridgeResult?.success) bridgeResult = { ...bridgeResult, message: bridgeResult.message + relationNote };
         }
         break;
       }
@@ -2680,11 +2732,35 @@ async function runModify(
         }
         break;
       }
+      case 'remove-field-from-field-group': {
+        // The bridge removes a whole group, never one entry — XML only. Works on a group the extension
+        // owns and on a <FieldGroupExtensions> entry of a base-table group.
+        if ((args as any).fieldGroupName && args.fieldName) {
+          bridgeResult = viaXmlFallback(await directXmlRemoveFieldFromFieldGroup(
+            actualFilePath,
+            (args as any).fieldGroupName,
+            args.fieldName,
+          ));
+        }
+        break;
+      }
       case 'modify-property': {
         if (args.propertyPath && args.propertyValue !== undefined) {
+          const tagsWrite = await modifyObjectTagsProperty(actualFilePath, args as any);
+          if (tagsWrite) { if (!tagsWrite.success) return { content: [{ type: 'text', text: tagsWrite.message }], isError: true }; bridgeResult = viaXmlFallback(tagsWrite); break; }
+          const secWrite = await modifySecurityScalarProperty(actualFilePath, objectType, args as any);
+          if (secWrite) { if (!secWrite.success) return { content: [{ type: 'text', text: secWrite.message }], isError: true }; bridgeResult = viaXmlFallback(secWrite); break; }
+          const secRefusal = securityPropertyRefusal(objectType, args.propertyPath, args as any);
+          if (secRefusal) return { content: [{ type: 'text', text: secRefusal }], isError: true };
           // OperationalDomain / SubscriberAccessLevel on a table or menu item: XML only, never the bridge.
           const bpWrite = await directXmlSetBpAccessProperty(actualFilePath, objectType, objectName, args.propertyPath, args.propertyValue);
           if (bpWrite) { if (!bpWrite.success) return { content: [{ type: 'text', text: bpWrite.message }], isError: true }; bridgeResult = viaXmlFallback(bpWrite); break; }
+          // ReferenceField on an EDT: a child of <TableReferences>, XML only as well.
+          const edtRef = await directXmlSetEdtTableReference(actualFilePath, objectType, objectName, args.propertyPath, args.propertyValue);
+          if (edtRef) { if (!edtRef.success) return { content: [{ type: 'text', text: edtRef.message }], isError: true }; bridgeResult = viaXmlFallback(edtRef); break; }
+          // dataSourceName: a property of a data source the form itself defines (JoinSource, LinkType, …).
+          const dsName = (args as { dataSourceName?: string }).dataSourceName;
+          if (dsName) { bridgeResult = viaXmlFallback(await directXmlModifyFormDataSourceProperty(actualFilePath, objectType, objectName, dsName, args.propertyPath, String(args.propertyValue))); break; }
           const own = await directXmlModifyControlProperty(actualFilePath, objectType, objectName, args.propertyPath, String(args.propertyValue), (args as { controlName?: string }).controlName);
           if (own) { bridgeResult = viaXmlFallback(own); break; } // a control this file defines (own form, or one an extension adds)
           // ── Form extension targeting a BASE-FORM control ─────────────────────
@@ -2891,7 +2967,7 @@ async function runModify(
           if ((args as any).enumValueNewName) evProps.name = (args as any).enumValueNewName;
           if ((args as any).enumValueLabel) evProps.label = (args as any).enumValueLabel;
           if ((args as any).enumValueInt !== undefined) evProps.value = String((args as any).enumValueInt);
-          bridgeResult = await bridgeModifyEnumValue(
+          bridgeResult = (await tagsOnlyResult(actualFilePath, operation, args as any)) ?? await bridgeModifyEnumValue(
             context.bridge,
             objectName,
             (args as any).enumValueName,
@@ -2912,14 +2988,13 @@ async function runModify(
       }
       case 'add-control': {
         if ((args as any).controlName && (args as any).parentControl) {
-          const resolvedControlType =
+          // A surrogate foreign key gets the designer's reference group (referenceGroupControl.ts).
+          const { controlType: resolvedControlType, note: controlTypeNote } = await pickAddControlType(
+            args as any, objectType, objectName, actualFilePath, symbolIndex,
             (args as any).controlType
-            ?? resolveControlTypeForField(
-                 (args as any).controlDataSource,
-                 (args as any).controlDataField,
-                 symbolIndex?.getReadDb?.(),
-               )
-            ?? 'String';
+              ?? resolveControlTypeForField((args as any).controlDataSource, (args as any).controlDataField, symbolIndex?.getReadDb?.())
+              ?? 'String');
+          addControlNote += controlTypeNote;
           // The bridge's AddControl resolves its target via _provider.Forms, which
           // never contains a form EXTENSION (keyed "Base.Suffix" in FormExtensions).
           // Calling it would always fail with 'Form "<ext>" not found' and log a
@@ -2927,18 +3002,28 @@ async function runModify(
           // to the XML writer. Metadata-root freshness is not a factor either way.
           const isFormExtension = objectType === 'form-extension';
 
+          // Nested creation and patterns are written by the form-extension XML writer; the bridge's
+          // AddControl on a plain form takes one control and no pattern, and would drop the rest in silence.
+          if (!isFormExtension && ((args as any).controlChildren?.length || (args as any).controlPattern || (args as any).controlPatternVersion)) {
+            return {
+              content: [{
+                type: 'text',
+                text:
+                  `❌ controlChildren / controlPattern / controlPatternVersion are supported on objectType="form-extension" only — ` +
+                  `nothing was written. On a form, call add-control once per control (parent first).`,
+              }],
+              isError: true,
+            };
+          }
+          if (isFormExtension && (args as any).controlChildren?.length) {
+            (args as any).controlChildren = resolveChildControlTypes((args as any).controlChildren, (ds, field) =>
+            resolveControlTypeForField(ds, field, symbolIndex?.getReadDb?.()));
+          }
+
           if (!isFormExtension) {
             // The bridge appends; addBaseFormControl moves the control to previousSibling/positionType.
-            bridgeResult = await addBaseFormControl(actualFilePath, args as any, () => bridgeAddControl(
-              context.bridge,
-              objectName,
-              (args as any).controlName,
-              (args as any).parentControl,
-              resolvedControlType,
-              (args as any).controlDataSource,
-              (args as any).controlDataField,
-              (args as any).controlLabel,
-            ));
+            bridgeResult = await addBaseFormControl(actualFilePath, args as any, () => bridgeAddFormControl(
+              context.bridge, actualFilePath, objectName, args as any, resolvedControlType));
           }
 
           if (isFormExtension && (!bridgeResult || !bridgeResult.success)) {
@@ -2956,6 +3041,8 @@ async function runModify(
             );
             if (xmlFallbackResult) bridgeResult = viaXmlFallback(xmlFallbackResult);
           }
+          // A String column that would render multi-line in a grid gets DisplayHeight=1 / Fixed.
+          if (bridgeResult?.success) addControlNote += await fitAddedGridColumnFor(actualFilePath, args as any, resolvedControlType, objectName, symbolIndex);
         }
         break;
       }
@@ -2968,6 +3055,24 @@ async function runModify(
             actualFilePath,
             (args as any).controlName,
             (args as any).removeSeparator,
+          ));
+        }
+        break;
+      }
+      case 'rename-control': {
+        // XML only: no bridge operation exists, and only a form EXTENSION's own controls are renamed here.
+        if (objectType !== 'form-extension') {
+          bridgeResult = {
+            success: false,
+            message:
+              `rename-control applies to controls a form-extension defines. On a form, X++ and other controls refer ` +
+              `to a control by name, so replace it instead: remove-control, then add-control with the new name.`,
+          };
+        } else if ((args as any).controlName && (args as any).newControlName) {
+          bridgeResult = viaXmlFallback(await directXmlRenameControl(
+            actualFilePath,
+            (args as any).controlName,
+            (args as any).newControlName,
           ));
         }
         break;
@@ -3036,7 +3141,6 @@ async function runModify(
       case 'add-module-reference':
       case 'remove-module-reference': {
         // Not an AOT object at all — no bridge write path exists (see the writer).
-        //
         // The objectType is re-checked here, and not left to canBridgeModify:
         // that gate is `op ∈ OPS && (type ∈ TYPES || pair)`, so an operation
         // listed for the XML-only pair is ALSO admitted on every ordinary bridge
@@ -3053,6 +3157,7 @@ async function runModify(
           });
           break;
         }
+        if ((args as any).internalsVisibleTo !== undefined) { bridgeResult = viaXmlFallback(await directXmlInternalsVisibleTo(actualFilePath, operation, args as any)); break; }
         const moduleRef = String((args as any).moduleReference ?? '').trim();
         if (!isValidModuleReferenceName(moduleRef)) {
           // Refused before the existence probe, which would otherwise join an
@@ -3122,10 +3227,8 @@ async function runModify(
         break;
       }
       case 'report-design': {
-        // The first write path an AxReport has ever had, and deliberately a
-        // narrow one: metadata only, additive only, and the RDL inside the
-        // <![CDATA[…]]> block is never touched. A malformed RDL fails in the
-        // SSRS renderer at run time, where no build and no test can see it.
+        // refresh-dataset / add-parameter: metadata only. fix-labels / add-column edit the
+        // RDL (reportRdlXml.ts), validated before any write and refusing unknown designs.
         const reportAction = String((args as any).reportAction ?? '').trim();
         if (reportAction === 'refresh-dataset') {
           bridgeResult = viaXmlFallback(await refreshReportDataset(
@@ -3144,15 +3247,21 @@ async function runModify(
               datasetName: (args as any).datasetName,
             },
           ));
+        } else if (reportAction === 'fix-labels') {
+          bridgeResult = viaXmlFallback(await fixReportLabelIds(actualFilePath));
+        } else if (reportAction === 'add-column') {
+          bridgeResult = viaXmlFallback(await addReportColumn(
+            actualFilePath,
+            String((args as any).fieldName ?? ''),
+            { datasetName: (args as any).datasetName, caption: (args as any).promptString },
+          ));
         } else {
           bridgeResult = viaXmlFallback({
             success: false,
             message:
               `❌ report-design: reportAction '${reportAction || '(missing)'}' is not one this operation ` +
-              'knows. Pass "refresh-dataset" (sync the dataset with its temp table) or "add-parameter". ' +
-              'There is deliberately no "add-column": placing a column edits the RDL, and a malformed ' +
-              'RDL fails in the SSRS renderer at run time rather than at build time — that half stays ' +
-              'with the Report Designer.',
+              'knows. Pass "refresh-dataset", "add-parameter", "fix-labels" (bare @label ids in textboxes ' +
+              'to =Labels!) or "add-column". Other layout changes stay with the Report Designer.',
           });
         }
         break;
@@ -3344,6 +3453,14 @@ async function runModify(
     }
 
     console.error(`[modify_d365fo_file] ✅ Bridge ${operation}: ${bridgeResult.message}`);
+    if (formBefore !== null) {
+      const dm = await recheckWrittenForm(actualFilePath, formBefore, objectType, objectName, symbolIndex, `${operation} on ${objectType} ${objectName}`);
+      if (dm.error) { if (context.bridge) void debouncedRefresh.refresh(context.bridge); throw new Error(dm.error); }
+      if (dm.note) noteAutoCorrection(autoCorrectNotes, dm.note);
+    }
+
+    // Tags on the element this operation added or edited (explicit `tags`, else D365FO_DEFAULT_TAG for an add).
+    const tagsNote = bridgeResult.skipped === true ? '' : await timer.time('tags', () => applyOperationTags(actualFilePath, operation, args as any));
 
     const bridgeValidation = '';
     // Schedule the provider rebuild so the NEXT read sees this write — toolHandler's
@@ -3386,27 +3503,26 @@ async function runModify(
       const configManager = getConfigManager();
       await configManager.ensureLoaded();
 
+      // The object's own model, not the active one: its project is that model's (#1332).
+      const objectModel = owningModel || (modelName !== 'any' && modelName) || configManager.getModelName() || undefined;
       let resolvedProjectPath = args.projectPath || await configManager.getProjectPath() || undefined;
       const resolvedSolutionPath = args.solutionPath || await configManager.getSolutionPath() || undefined;
 
       if (!resolvedProjectPath && resolvedSolutionPath) {
-        resolvedProjectPath = await ProjectFileFinder.findProjectInSolution(
-          resolvedSolutionPath,
-          modelName || configManager.getModelName() || ''
-        ) || undefined;
+        resolvedProjectPath = await ProjectFileFinder.findProjectInSolution(resolvedSolutionPath, objectModel || '') || undefined;
       }
 
       projectMessage = await registerFileInActiveProject(
         objectType,
         objectName,
-        modelName || configManager.getModelName() || undefined,
+        objectModel,
         resolvedProjectPath,
       );
       // The "no project references this, and none is configured" variant is a
       // fact about the workspace and repeats verbatim on every write. Adding a
       // file to a project is an ACTION and is never collapsed.
       if (projectMessage.includes('No project of model')) {
-        const model = modelName || configManager.getModelName() || '(unknown)';
+        const model = objectModel || '(unknown)';
         projectMessage = sayOncePerSession(
           'no-project',
           model,
@@ -3553,6 +3669,17 @@ async function runModify(
         fieldGroupRenderNote = await timer.time('field-group reach probe', () =>
           describeUnrenderedFieldGroup(baseTableName, groupName, symbolIndex));
       }
+      // The group is the BASE table's (a <FieldGroupExtensions> entry): the one
+      // sentence that keeps the developer from assuming it reaches a form.
+      if (
+        !fieldGroupRenderNote &&
+        operation === 'add-field-to-field-group' &&
+        objectType === 'table-extension' &&
+        (await baseObjectDefinesFieldGroup(baseTableName, groupName, symbolIndex))
+      ) {
+        fieldGroupRenderNote = await timer.time('base field-group unrendered probe', () =>
+          warnBaseFieldGroupUnrendered(baseTableName, groupName, symbolIndex));
+      }
     }
 
     // Written, not refused — but name the existing bindings (formDataSourceNote.ts).
@@ -3616,35 +3743,36 @@ async function runModify(
     // silence. Only checkable after the operation has applied (#989).
     const formOrderNote = await timer.time('form element order',
       () => verifyFormElementOrder(actualFilePath, objectType));
+    // Is what this operation asked for in the file? No bridge round trip, every object type (#1161).
+    const readBackNote = wasSkipped ? '' : await timer.time('read-back comparison', () => readBackAfterModify(actualFilePath, operation, objectType,
+      args as unknown as Record<string, unknown>, preservationNote, s => countTopLevelMethodBodies(s) > 1 ? splitTopLevelMethodBodies(s).map(extractMethodNameFromSource) : null));
 
     return {
       content: [
         {
           type: 'text',
           text:
-            // A skip is not an application. Saying "✅ … applied via
-            // IMetadataProvider.Update()" over a write the provider declined is
-            // how three dropped data sources read as three successes; the 🔧 API
-            // line below carries the bridge's own reason.
+            // A skip is not an application. Saying "✅ … applied" over a write the
+            // provider declined is how three dropped data sources read as three
+            // successes; a skip keeps the bridge's own message, which carries the
+            // reason.
+            //
+            // An applied write says only what varies with the call, plus the one
+            // fixed tail below. Gone: "— applied via IMetadataProvider.Update()"
+            // (or "via this server's XML writer") and a `🔧 API: ✅ <thing> added
+            // via <Api>` line restating the headline.
             (bridgeResult.skipped
-              ? `⏭️ ${operation} on ${objectType} "${objectName}" — SKIPPED, nothing was written${crossModelNotice}${autoCorrectNote}\n\n`
-              : `✅ ${operation} on ${objectType} "${objectName}" — applied via ${bridgeResult.viaXmlFallback
-                  ? "this server's XML writer (no bridge path for this operation)"
-                  : 'IMetadataProvider.Update()'}${crossModelNotice}${autoCorrectNote}\n\n`) +
-            `**File:** ${actualFilePath}${addControlNote}${generationNote}${bridgeValidation}${projectMessage}\n` +
-            `🔧 API: ${bridgeResult.message}${preservationNote}${changedLinesNote}${xppLintNote}${xppRuleNote}${addFieldBpNote}${fieldGroupRenderNote}${dataSourceTableNote}${backupNote}${verifyNote}${indexNote}${bpNote}${formOrderNote}${timer.render()}` +
+              ? `⏭️ ${operation} on ${objectType} "${objectName}" — SKIPPED, nothing was written${crossModelNotice}${autoCorrectNote}\n`
+              : `✅ ${operation} on ${objectType} "${objectName}"${crossModelNotice}${autoCorrectNote}\n`) +
+            `**File:** ${actualFilePath}${tagsNote}${addControlNote}${generationNote}${bridgeValidation}${projectMessage}` +
+            (bridgeResult.skipped ? `\n${bridgeResult.message}` : bridgeMessageNote(bridgeResult.message, actualFilePath)) +
+            `${preservationNote}${changedLinesNote}${xppLintNote}${xppRuleNote}${addFieldBpNote}${fieldGroupRenderNote}${dataSourceTableNote}${backupNote}${verifyNote}${indexNote}${bpNote}${formOrderNote}${readBackNote}${timer.render()}` +
             // "Review changes in Visual Studio" is not something the caller can act
             // on, and it rode along on every write.
             (ignoredParamsWarning ? `\n\n${ignoredParamsWarning}` : '') +
-            // One tool that builds AND runs the best-practice check. The old line
-            // named build_d365fo_project alone, and the sampled sessions then spent
-            // 35 verify_d365fo_project and 39 run_bp_check calls, largely right
-            // after writes that had already verified themselves.
-            //
-            // Suppressed inside a batch, along with the batch-edit hint:
-            // runModifyBatch emits one of each for the whole call, and telling an
-            // operation that is already batched to batch itself reads as a defect.
-            (inBatch
+            // Fixed, but measured: see the create tail in createD365File.ts. Not in a
+            // batch (runModifyBatch emits one for the call) or after a skip.
+            (inBatch || bridgeResult.skipped
               ? ''
               : `\n\nNext: build_d365fo_project(bpCheck:true) — builds and runs the best-practice check in one call.` +
                 renderBatchEditHint(objectType, objectName)),
@@ -4264,7 +4392,7 @@ async function autoResolveOperationLabels(
   if (!target.model) return [];
   const notes: string[] = [];
 
-  for (const { key, noun, nameKey } of LABEL_OP_PARAMS) {
+  for (const { key, noun, nameKey } of [...LABEL_OP_PARAMS, ...securityLabelTextParams(args)]) {
     if (!isRawLabelText(args[key])) continue;
     const name = typeof args[nameKey] === 'string' ? args[nameKey] as string : undefined;
     const outcome = await resolveOrCreateLabelRef(
@@ -4322,150 +4450,6 @@ function isBaseFieldGroupMissError(message: string | undefined): boolean {
   if (!message) return false;
   return /field group .* not found on table-extension/i.test(message)
     && /extendBaseFieldGroup=true/i.test(message);
-}
-
-/** How many forms on the base table are opened looking for a <DataGroup> renderer. */
-const DATA_GROUP_FORM_PROBE_LIMIT = 3;
-
-/**
- * Note for a successful add-field-to-field-group: is this field group already
- * rendered on a form through a container's <DataGroup>?
- *
- * If it is, the compiler puts the new field on that form by itself and any
- * hand-added control for it collides with the generated one. The add-control
- * guard says the same thing, but only once a form extension exists and a control
- * is being added to it — a create that then has to be undone. Said here it costs
- * one indexed lookup.
- *
- * Returns '' on any miss — no form on the table, no container with that
- * DataGroup, an unreadable form, a database that cannot answer — which leaves
- * the reactive guard exactly as it was.
- */
-export async function describeFieldGroupRendering(
-  baseTableName: string,
-  groupName: string,
-  fieldName: string,
-  symbolIndex: any,
-): Promise<string> {
-  try {
-    const rdb = symbolIndex?.getReadDb?.();
-    if (!rdb) return '';
-
-    // BINARY probe on idx_form_datasources_table first; table_name casing comes
-    // from the form XML, so fall back to NOCASE only when that misses
-    // (form_datasources is small — the scan is cheap).
-    const sql = (collate: string) =>
-      `SELECT DISTINCT form_name, datasource_name FROM form_datasources ` +
-      `WHERE table_name = ?${collate} LIMIT ${DATA_GROUP_FORM_PROBE_LIMIT}`;
-    let rows = rdb.prepare(sql('')).all(baseTableName) as
-      Array<{ form_name: string; datasource_name: string }>;
-    if (rows.length === 0) {
-      rows = rdb.prepare(sql(' COLLATE NOCASE')).all(baseTableName) as typeof rows;
-    }
-
-    for (const row of rows) {
-      const xml = await findBaseFormXml(row.form_name, symbolIndex);
-      if (!xml) continue;
-      const renderers = await findDataGroupRenderers(xml, groupName);
-      // A container bound to a different datasource renders a different table's
-      // group of the same name — not this field's.
-      const hit = renderers.find(
-        r => !r.dataSource || r.dataSource.toLowerCase() === row.datasource_name.toLowerCase(),
-      );
-      if (!hit) continue;
-
-      return (
-        `\n\n🖼️ Form \`${row.form_name}\` renders field group **${groupName}** via ` +
-        `\`<DataGroup>\` on control "${hit.controlName}" — the compiler generates ` +
-        `\`${hit.generatedNameFor(fieldName)}\` for this field, so **it is already on the form**. ` +
-        `Do not create a form extension or an add-control for it: that control and the ` +
-        `generated one collide as a duplicate name, which only the build reports.`
-      );
-    }
-  } catch {
-    // A hint must never be the reason a successful write reports failure.
-  }
-  return '';
-}
-
-/**
- * The other half of {@link describeFieldGroupRendering}: the field group reaches
- * no form, and these are the groups on this table that do.
- *
- * A field group a form does not name in `<DataGroup>` generates no controls, so a
- * field parked in a brand-new group on a table extension is on no form at all.
- * Nothing said so, and the two paths look identical from the outside: put the
- * field in a rendered base group and it appears for free, or invent a group and
- * then need a form extension, an add-control, the duplicate-name guard and an
- * undo. Run 81803f01 spent ~24 AIU discovering the difference.
- *
- * Returns '' whenever the answer would be a guess — no form on the table, no
- * `<DataGroup>` anywhere, an unreadable form, an index that cannot answer — and
- * also when the group IS rendered, which is the sibling's sentence to say.
- */
-export async function describeUnrenderedFieldGroup(
-  baseTableName: string,
-  groupName: string,
-  symbolIndex: any,
-): Promise<string> {
-  try {
-    const rdb = symbolIndex?.getReadDb?.();
-    if (!rdb) return '';
-
-    const sql = (collate: string) =>
-      `SELECT DISTINCT form_name, datasource_name FROM form_datasources ` +
-      `WHERE table_name = ?${collate} LIMIT ${DATA_GROUP_FORM_PROBE_LIMIT}`;
-    let rows = rdb.prepare(sql('')).all(baseTableName) as
-      Array<{ form_name: string; datasource_name: string }>;
-    if (rows.length === 0) {
-      rows = rdb.prepare(sql(' COLLATE NOCASE')).all(baseTableName) as typeof rows;
-    }
-
-    const needle = groupName.trim().toLowerCase();
-    const rendered = new Map<string, string>();
-    for (const row of rows) {
-      const xml = await findBaseFormXml(row.form_name, symbolIndex);
-      if (!xml) continue;
-      for (const r of await listDataGroupRenderers(xml)) {
-        // A container bound to another datasource renders another table's group.
-        if (r.dataSource && r.dataSource.toLowerCase() !== row.datasource_name.toLowerCase()) continue;
-        // Rendered after all — describeFieldGroupRendering owns this case.
-        if (r.dataGroup.toLowerCase() === needle) return '';
-        if (!rendered.has(r.dataGroup.toLowerCase())) {
-          rendered.set(r.dataGroup.toLowerCase(), `\`${r.dataGroup}\` (form \`${row.form_name}\`, control "${r.controlName}")`);
-        }
-      }
-    }
-    if (rendered.size === 0) return '';
-
-    return (
-      `\n\n🖼️ No form checked on \`${baseTableName}\` renders field group **${groupName}** — a group ` +
-      `no container names in \`<DataGroup>\` generates no controls, so a field in it is on no form.\n` +
-      `Rendered instead: ${[...rendered.values()].join(', ')}.\n` +
-      `Add the field to one of those (\`add-field-to-field-group\` with \`extendBaseFieldGroup=true\`) and it ` +
-      `appears with no form extension. Keeping **${groupName}** means a form extension plus an explicit ` +
-      `control — and that control must not collide with a generated one.`
-    );
-  } catch {
-    // A hint must never be the reason a successful write reports failure.
-  }
-  return '';
-}
-
-/** True when the base table's own <FieldGroups> defines `groupName`. */
-async function baseObjectDefinesFieldGroup(
-  baseTableName: string,
-  groupName: string,
-  symbolIndex: any,
-): Promise<boolean> {
-  const xml = await findBaseObjectXml('table', baseTableName, symbolIndex);
-  if (!xml) return false;
-  // <Name> is the first child of every <AxTableFieldGroup>, so a non-greedy hop
-  // from the opening tag to the first Name reads one group name per block.
-  for (const m of xml.matchAll(/<AxTableFieldGroup>[\s\S]*?<Name>([^<]+)<\/Name>/g)) {
-    if (m[1].trim().toLowerCase() === groupName.trim().toLowerCase()) return true;
-  }
-  return false;
 }
 
 /**
@@ -4585,6 +4569,13 @@ export function resolveControlTypeForField(
   db: any,
 ): string | undefined {
   if (!dataField) return undefined;
+
+  // The field's own AxTableField type is the one thing that cannot be wrong. The EDT chain cannot tell a
+  // root Real/Date EDT from a String one (the index stores no primitive for it), so a Real-based EDT used
+  // to fall through to the String default and fail the build with "Data type mismatch". Strings and enums
+  // stay with the paths below (an enum's control depends on WHICH enum).
+  const own = dataSource && db ? getFieldControlMap(db, dataSource).get(dataField.toLowerCase()) : undefined;
+  if (own && own.typeValue !== 'String' && own.typeValue !== 'ComboBox' && own.typeValue !== 'CheckBox') return own.typeValue;
 
   // The field's declared EDT or enum type, via the data source's table. Form
   // data sources are conventionally named after the table they bind.
@@ -4827,3 +4818,5 @@ export { resetRepeatedNoteMemory };
 // can read a form without importing this write tool. Re-exported because it was
 // part of this module's surface.
 export { findBaseObjectXml, findBaseFormXml };
+// Where the field-group render probes live; re-exported so existing importers keep working.
+export { describeFieldGroupRendering, describeUnrenderedFieldGroup, warnBaseFieldGroupUnrendered };

@@ -220,6 +220,25 @@ const CHARS_PER_TOKEN = 4;
 // remove-privilege (+60). Paid for in `properties`, whose description listed example
 // properties the op-spec it points to returns, and said "creation" under a [create]
 // tag (-68). Measured payload after: 45_070, with `deploy` above. The ceiling holds.
+//
+// get_object_info's objectType enum gained menu and menu-extension. Paid for in its
+// description, which spelled out the six *-extension types its own enum already
+// lists. Measured payload after: 45_020 (was 45_072). The ceiling holds.
+//
+// run_systest_class's className says that on UDE it takes several classes of one model,
+// comma-separated, sent as one run (+40, no new parameter, the type stays string). Its
+// description says "classes". Measured payload after: 45_060. The ceiling holds.
+//
+// get_object_info's options name methodOffset for forms too, now that form methods
+// are paged like a class's (+13, no new parameter). Measured payload after: 45_089
+// (was 45_076). The ceiling holds.
+//
+// build_d365fo_project published `xref` (refresh the cross-reference database with an
+// xppc -xrefonly pass after a successful build), ~140 chars. Paid for in the same schema:
+// the tool description's "(wait:false = legacy polling mode)" restated `wait`, bpCheck's
+// round-trip sentence and waitTimeoutMs's "still running" snapshot said their part in
+// fewer words, and `force` lost "any … processes". Measured payload after: 45_098. The
+// ceiling holds.
 const TOTAL_BUDGET = 45_100;
 // axdb_sql is published only once SQL is configured, so TOTAL_BUDGET above —
 // the payload every default install sends — does not carry it. A configured
@@ -231,6 +250,10 @@ const SQL_CONFIGURED_ALLOWANCE = 330;
 // allowance for an opt-in surface asserted on its own, not part of TOTAL_BUDGET.
 // Measured 381 chars for the tool (schema, description, annotations).
 const TRACE_ENABLED_ALLOWANCE = 400;
+// tfvc likewise: published only once tfvc.enabled is true. Its parameters live in its contract
+// (action=contract), so the published surface is the action enum, description and annotations.
+// Measured 457 chars with history and view in the action enum.
+const TFVC_ENABLED_ALLOWANCE = 500;
 const LARGEST_TOOL_BUDGET = 5_780;
 
 async function getTools(): Promise<Array<{ name: string }>> {
@@ -266,6 +289,21 @@ describe('tool schema token budget', () => {
       // eslint-disable-next-line no-console
       console.error(`[tool-budget] trace_d365fo ${traceChars} chars`);
       expect(JSON.stringify(tools).length).toBeLessThan(TOTAL_BUDGET + TRACE_ENABLED_ALLOWANCE);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('adds no more than the tfvc allowance once TFVC is enabled', async () => {
+    vi.stubEnv('D365FO_TFVC_ENABLED', 'true');
+    try {
+      const tools = await getTools();
+      expect(tools.map(t => t.name)).toContain('tfvc');
+      expect(tools.length).toBe(21);
+      const tfvcChars = JSON.stringify(tools.find(t => t.name === 'tfvc')).length;
+      // eslint-disable-next-line no-console
+      console.error(`[tool-budget] tfvc ${tfvcChars} chars`);
+      expect(JSON.stringify(tools).length).toBeLessThan(TOTAL_BUDGET + TFVC_ENABLED_ALLOWANCE);
     } finally {
       vi.unstubAllEnvs();
     }

@@ -1,14 +1,32 @@
-# Tool Reference — 22 tools
+<sub>[README](../README.md) › [Docs](README.md) › Tool reference</sub>
 
-The optional `axdb_sql` and `trace_d365fo` count toward that total but are published only once configured — see SDLC & Build below.
+# 🧰 Tool reference — 23 tools
 
-Every tool the server exposes, grouped by purpose. The AI agent picks tools automatically — the *example prompts* show what to ask to trigger them; you never name tools yourself.
+Every tool the server exposes, grouped by purpose. The AI agent picks tools automatically — the
+*example prompts* show what to ask to trigger them; you never name tools yourself. The optional
+`axdb_sql`, `trace_d365fo` and `tfvc` count toward the total but are published only once configured — see
+[SDLC & Build](#️-sdlc--build-7).
 
+| Area | Tools |
+|---|---|
+| [🔍 Search & Discovery](#-search--discovery-1) | `search` |
+| [📊 Advanced Object Info](#-advanced-object-info-2) | `get_object_info` · `find_references` |
+| [🏷️ Label Management](#️-label-management-1) | `labels` |
+| [🧠 Code Intelligence](#-code-intelligence-2) | `get_knowledge` · `analyze_code` |
+| [🎨 Code Generation](#-code-generation-1) | `generate_object` |
+| [📈 Pattern Analysis](#-pattern-analysis-1) | `object_patterns` |
+| [📝 File Operations](#-file-operations-1) | `d365fo_file` |
+| [🔐 Security & Extensions](#-security--extensions-5) | `security_info` · `extension_info` · `validate_object_naming` · `get_workspace_info` · `verify_d365fo_project` |
+| [🏗️ SDLC & Build](#️-sdlc--build-7) | `build_d365fo_project` · `run_bp_check` · `run_systest_class` · `axdb_sql` · `trace_d365fo` · `tfvc` · `update_symbol_index` |
+| [✅ Quality & Grounding](#-quality--grounding-2) | `prepare` · `validate_code` |
+
+> [!TIP]
 > Several tools are **unified** behind a discriminator parameter (`action` / `mode` / `domain` / `kind` / `objectType` / `include`) instead of one tool per variant — e.g. `search`, `d365fo_file`, `analyze_code`, `object_patterns`, `prepare`, `security_info`, `extension_info`, `get_knowledge`, `labels`, `get_object_info`, `generate_object`, `validate_code`. Fewer tools to choose from, same coverage.
 
+> [!NOTE]
 > **C# bridge first:** on Windows D365FO VMs, the bridge-backed read tools (marked †) query the live `IMetadataProvider` (always-fresh metadata) and `DYNAMICSXREFDB` (compiler-resolved cross-references), falling back to SQLite transparently on Azure/Linux. Without the bridge, the xref-backed tools read a SQLite export of `DYNAMICSXREFDB` when `D365FO_XREF_SQLITE_PATH` names one (as current as that export; the `_Source:` line gives its date). All write operations go exclusively through the bridge. See [ARCHITECTURE.md](ARCHITECTURE.md).
 >
-> **Server modes:** `full` = all 22 tools · `read-only` (Azure) = everything except the eight local build/verify tools · `write-only` (hybrid companion) = those eight local tools plus the four always-on ones (`get_object_info`, `labels`, `d365fo_file`, `find_references`). Independently, **`MCP_TOOL_PROFILE=core`** publishes only the 17-tool create-and-build loop, for workspaces that already run other MCP servers. See [MCP_CONFIG.md](MCP_CONFIG.md).
+> **Server modes:** `full` = all 23 tools · `read-only` (Azure) = everything except the nine local build/verify tools · `write-only` (hybrid companion) = those nine local tools plus the four always-on ones (`get_object_info`, `labels`, `d365fo_file`, `find_references`). Independently, **`MCP_TOOL_PROFILE=core`** publishes only the 18-tool create-and-build loop, for workspaces that already run other MCP servers. See [MCP_CONFIG.md](MCP_CONFIG.md).
 
 ---
 
@@ -34,14 +52,21 @@ flowchart LR
         C3 --> C4["object_patterns<br/>(domain=form, action=validate)"]
         C4 --> C5["d365fo_file<br/>(action=create)"]
     end
+
+    classDef gate fill:#bc4c00,stroke:#bc4c00,color:#ffffff
+    classDef write fill:#1a7f37,stroke:#1a7f37,color:#ffffff
+    class A3,B3,C4 gate
+    class A4,B4,C5 write
 ```
+
+<sub>🟧 gate — the write is refused until it passes · 🟩 write</sub>
 
 | Workflow | Chain | Gate |
 |----------|-------|------|
 | CoC / event handler / extension | `prepare(mode="change")` → generate → `validate_code(mode="both")` → `d365fo_file(action="modify")` | grounding token + reference proof |
 | New class / table / enum | `prepare(mode="create")` → generate → `validate_code(mode="both")` → `d365fo_file(action="create")` | grounding token + collision check |
 | A rule, test first | `prepare(mode="test")` → `generate_object(pattern="systest")` → `d365fo_file(action="create")` → `build_d365fo_project` (must COMPILE) → `run_systest_class` (expect RED) → implement → build → run again (expect green) | the red run is the proof the assertion is not empty |
-| New form | `object_patterns(domain="form", action="analyze", recommend)` → `object_patterns(domain="form", action="spec")` → `generate_object(mode="scaffold", objectType="form", cloneFrom)` → `object_patterns(domain="form", action="validate")` → `d365fo_file(action="create")` | structural pattern gate (FP001–FP010) |
+| New form | `object_patterns(domain="form", action="analyze", recommend)` → `object_patterns(domain="form", action="spec")` → `generate_object(mode="scaffold", objectType="form", cloneFrom)` → `object_patterns(domain="form", action="validate")` → `d365fo_file(action="create")` | structural pattern gate (FP000–FP011) |
 
 ---
 
@@ -64,7 +89,7 @@ One unified reader covers every object type via `objectType`; type-specific flag
 
 `get_object_info` in detail:
 
-- **`objectType`** — `class`, `table`, `form`, `query`, `view`, `enum`, `edt`, `report`, `data-entity`, `menu-item`, `service`, `map`, `config-key`, `security-policy`, `macro`, plus the extension variants (`table-extension`, `class-extension`, `form-extension`, `enum-extension`, `edt-extension`, `data-entity-extension`).
+- **`objectType`** — `class`, `table`, `form`, `query`, `view`, `enum`, `edt`, `report`, `data-entity`, `menu-item`, `menu` (the submenu tree with items; `{"submenusOnly": true}` for submenus alone), `service`, `map`, `config-key`, `security-policy`, `macro`, plus the extension variants (`table-extension`, `class-extension`, `form-extension`, `enum-extension`, `edt-extension`, `data-entity-extension`, `menu-extension` — a full extension name shows that one, a base menu name all of them, `name="*"` with `options={"modelName":"<model>"}` those of one model). `menu-item` also lists the menus and menu extensions that place it, with the parent submenu; `find_references` with `targetType="menu-item"` adds the same section.
 - **Batch** — for 2+ objects pass `objects: [{objectType, objectName}, …]` (max 10): one call, all lookups in parallel, per-object sections back (absorbs the former `batch_get_info`). A top-level `options` applies to every entry.
 - **Objects without AOT files** — on a host that has only the database (the Azure read-only instance), forms, views, data entities, maps, queries and reports are read from the copy the index stored when it was built, and `options: {include: "xml"}` returns the whole XML of any stored object (paged), `data-entity` and `class-extension` included. The answer says it is a stored copy and when it was written; a file on the host always wins over it. Extensions are not stored. Needs a database built from metadata extracted by this version or later (see [SETUP_AZURE.md](SETUP_AZURE.md)).
 - **Type-specific `options`** — `{includeRdl}` (report), `{searchControl}` (form), `{compact: false}` (class), `{mode: "hierarchy"}` (edt), `{filter}` (macro).
@@ -76,8 +101,9 @@ One unified tool covers all label operations via `action` (mirrors the `get_obje
 
 | Tool | What it does | Example prompt |
 |------|--------------|----------------|
-| `labels` | `action=search` — full-text query across 20M+ label rows, all languages; with `exact=true` (op-spec, flat or in `params`) the labels whose text *equals* a given text (case, NFC and whitespace ignored), several languages per call via `texts=[{language, text}]`, each with its other translations, custom models listed first, `maxMatches` (default 20) per text plus a per-model/label-file count of all matches, outside the search-call budget · `action=info` — all translations of a labelId (or list label files when omitted) · `action=create` — add a label to all language files of a model · `action=update` — overwrite the text of an existing label (same arguments as create, with the corrected translations; languages you do not supply keep their text and comment) · `action=rename` — rename a label ID across .label.txt, X++ and XML | *"Is there a label for 'payment terms'?"* · *"Which label says exactly 'Posting'?"* · *"Show translations of @SYS12345"* · *"Create label 'Priority tier' in en-US, cs, de"* · *"Fix the typo in @MyModel:PriorityTier"* · *"Rename label MyOldId to MyNewId everywhere"* |
+| `labels` | `action=search` — full-text query across 20M+ label rows, all languages; with `exact=true` (op-spec, flat or in `params`) the labels whose text *equals* a given text (case, NFC and whitespace ignored), several languages per call via `texts=[{language, text}]`, each with its other translations, custom models listed first, `maxMatches` (default 20) per text plus a per-model/label-file count of all matches, outside the search-call budget · `action=list` — page the labels of one label file (`model` + `labelFileId`), one line each; filters `idPrefix` / `comment` / `missingLanguage` in `params`; `maxResults` + `offset` paging with the total reported · `action=info` — all translations of a labelId (or list label files when omitted) · `action=create` — add a label to all language files of a model · `action=update` — overwrite the text of an existing label (same arguments as create, with the corrected translations; languages you do not supply keep their text and comment) · `action=rename` — rename a label ID across .label.txt, X++ and XML | *"Is there a label for 'payment terms'?"* · *"Which label says exactly 'Posting'?"* · *"Show translations of @SYS12345"* · *"Create label 'Priority tier' in en-US, cs, de"* · *"Fix the typo in @MyModel:PriorityTier"* · *"Rename label MyOldId to MyNewId everywhere"* |
 
+> [!TIP]
 > **Label where-used** (which objects reference a label) is not a `labels` action — use `find_references` with `targetType="label"` or an `@…` id. See Advanced Object Info above.
 
 ## 🧠 Code Intelligence (2)
@@ -104,6 +130,7 @@ One unified tool covers all label operations via `action` (mirrors the `get_obje
 
 Mode-specific parameters go in a single `params` object (flat top-level keys still accepted) and come from `get_knowledge(kind="op-spec", topic="<mode>")`; a missing required one returns the complete per-mode spec (source: `generateObjectOpSpecs.ts`).
 
+> [!NOTE]
 > `suggest_edt` was retired: EDT suggestions come from `prepare(mode="create", fieldsHint=[...])`, which returns them alongside the collision check, naming and mined property defaults in the same call. Its handler stays routable under the old name.
 
 ## 📈 Pattern Analysis (1)
@@ -131,7 +158,7 @@ Mode-specific parameters go in a single `params` object (flat top-level keys sti
 `d365fo_file` actions:
 
 - **`create`** — create any of 39 AOT object types in the correct location + register in `.rnrproj` (gated by grounding token and form-pattern validation).
-- **`modify`** — safe metadata edits via the C# bridge, 48 operations: add-field, add-control, remove-control, add-entry-point, add-method, replace-code, modify-property, report-design, … plus the ones the bridge has no concept of and a direct-XML writer serves: `add-`/`remove-diagnostic-suppression` on `objectType="ignore-diagnostic-list"`, `add-`/`remove-module-reference` on `objectType="model-descriptor"`, `add-`/`remove-duty` on `objectType="security-role"` / `"security-role-extension"`, `add-`/`remove-privilege` on those and `"security-duty"` / `"security-duty-extension"`, and `add-submenu` (and `add-menu-item-to-menu` into a submenu) on `objectType="menu"` / `"menu-extension"`, and `move-control` / `wrap-controls` on `objectType="form"`.
+- **`modify`** — safe metadata edits via the C# bridge, 50 operations: add-field, add-control, remove-control, rename-control, remove-field-from-field-group, add-entry-point, add-method, replace-code, modify-property, report-design, … plus the ones the bridge has no concept of and a direct-XML writer serves: `add-`/`remove-diagnostic-suppression` on `objectType="ignore-diagnostic-list"`, `add-`/`remove-module-reference` on `objectType="model-descriptor"`, `add-`/`remove-duty` on `objectType="security-role"` / `"security-role-extension"`, `add-`/`remove-privilege` on those and `"security-duty"` / `"security-duty-extension"`, and `add-submenu` (and `add-menu-item-to-menu` into a submenu) on `objectType="menu"` / `"menu-extension"`, and `move-control` / `wrap-controls` on `objectType="form"`. `add-field` on `data-entity` / `data-entity-extension` takes either a mapped binding (`dataField` + `dataSource`) or, with a type (`fieldType` / `fieldBaseType` / `fieldEnumType`) and no binding, an unmapped field (`AxDataEntityViewUnmappedField<Type>`; `unmapped=true` makes it explicit; the DMF staging table needs the same column).
 - **`delete`** — remove an object's XML and un-register it from every `.rnrproj` of the model that lists it (irreversible; guarded against standard-model and cross-model targets).
 - **`undo`** — roll `filePath` back: git-tracked → `git checkout HEAD`, which discards ALL uncommitted changes to that file, not just the last edit; untracked → deleted only if this session created it, otherwise refused; the symbol/label index is re-synced either way.
 - **`generate`** — XML preview without writing (cloud-friendly).
@@ -141,11 +168,13 @@ Mode-specific parameters go in a single `params` object (flat top-level keys sti
 | objectType | File | Operations |
 |---|---|---|
 | `ignore-diagnostic-list` | `{Model}/AxIgnoreDiagnosticList/{Model}_BPSuppressions.xml` | `add-diagnostic-suppression`, `remove-diagnostic-suppression` |
-| `model-descriptor` | `{Package}/Descriptor/{Model}.xml` | `add-module-reference`, `remove-module-reference` |
+| `model-descriptor` | `{Package}/Descriptor/{Model}.xml` | `add-module-reference`, `remove-module-reference`, `modify-property` — and `action="create"` / `action="delete"` for the model itself, see [MODEL_LIFECYCLE.md](MODEL_LIFECYCLE.md) |
 
 `<ModuleReferences>` is the only statement of what a model may see — xppc resolves types against the referenced packages and nothing else — so adding an entry is a mandatory step BEFORE writing code that names a type from another model; a missing one is a `classStr`/`delegateStr`/"type not found" error at compile time, not a code bug. Add is idempotent by refusal (a duplicate is reported, never written twice), the referenced package is probed on disk and a miss is warned about rather than refused, and NOTHING is created implicitly: a model with no descriptor, or a descriptor with no `<ModuleReferences>` element, is reported as such. A descriptor change needs a **full** build to take effect. Read the current list with `get_workspace_info(diagnostics=true)`.
 
-Neither type participates in grounding: `prepare` has no mode that produces a token for a file with no base object, so gating them would make them unreachable under `GROUNDING_ENFORCE=true`. Both are still held to path containment, and only the active model's own descriptor is writable.
+Neither type participates in grounding: `prepare` has no mode that produces a token for a file with no base object, so gating them would make them unreachable under `GROUNDING_ENFORCE=true`. Both are still held to path containment, and only the active model's own descriptor is writable (or that of a model on the cross-model allow-list).
+
+**Models.** `objectType="model-descriptor"` also creates and deletes whole models — `action="create"` writes the descriptor and the model folder (Id, layer and publisher defaulted and collision-checked, module references validated), `action="delete"` removes one (dry run first; refused while it holds objects or other models reference it). `get_object_info(objectType="model", name="*")` lists the models with their references, dependents and reference problems. Rename is deliberately not offered. Details: [MODEL_LIFECYCLE.md](MODEL_LIFECYCLE.md).
 
 Two things shared by `create` and `modify`:
 
@@ -162,23 +191,30 @@ Two things shared by `create` and `modify`:
 | `get_workspace_info` | Detected paths, model, project, server mode + **index staleness warning** — call first in every session · `diagnostics: true` additionally lists the model's `<ModuleReferences>` — the packages xppc will resolve types against · `changes: true` returns the uncommitted X++ diff (`git diff HEAD`) plus per-file rollback hints instead of the configuration, and says so plainly when the workspace is not a git work tree | *"Check my workspace configuration"* · *"Review my changes"* |
 | `verify_d365fo_project` | Objects exist on disk and in the `.rnrproj` | *"Verify everything we created is in the project"* |
 
-## 🏗️ SDLC & Build (6)
+## 🏗️ SDLC & Build (7)
 
-**On UDE, `build_d365fo_project` also accepts `deploy: true`.** A UDE runs its code, and the tests `run_systest_class` sends there, in the environment's cloud runtime, so a change counts only once it is deployed. After a successful build, `deploy: true` deploys the package that holds the model (only that package) through Power Platform Tools for Visual Studio, the library Visual Studio deploys with, signed in with the same Dataverse sign-in as `run_systest_class` (`environment.dataverseUrl`). The default is a Dev package without a database sync, about 3 minutes. With `dbSync: true` as well it is a Release package with a full sync in the environment, about 20 minutes, needed after a table, view, data entity, enum or EDT change. Requirements: Power Platform Tools for Visual Studio and Windows PowerShell 5.1, both present on a UDE machine. The full status log is saved next to the build log, and its path is in the result. Example: *"Build and deploy, then run ContosoRentEquipmentTest"*.
+**On UDE, `build_d365fo_project` also accepts `deploy: true`.** A UDE runs its code, and the tests `run_systest_class` sends there, in the environment's cloud runtime, so a change counts only once it is deployed. After a successful build, `deploy: true` deploys the package that holds the model (only that package) through Power Platform Tools for Visual Studio, the library Visual Studio deploys with, signed in with the same Dataverse sign-in as `run_systest_class` (`environment.dataverseUrl`), which on Windows is kept between sessions (`D365FO_DATAVERSE_TOKEN_CACHE`). The default is a Dev package without a database sync, about 3 minutes. With `dbSync: true` as well it is a Release package with a full sync in the environment, about 20 minutes, needed after a table, view, data entity, enum or EDT change. Requirements: Power Platform Tools for Visual Studio and Windows PowerShell 5.1, both present on a UDE machine. The full status log is saved next to the build log, and its path is in the result. Example: *"Build and deploy, then run ContosoRentEquipmentTest"*.
 
 `build_d365fo_project` also accepts `restartAos: true`, with the local environment root in `aosUrl` — optional on a classic AOSService VM, where it defaults to `Infrastructure.HostUrl` from `AosService\WebRoot\web.config`. After successful compilation, runtime metadata generation and requested database synchronization, it restarts the matching IIS/IIS Express AOS and checks host readiness. This is opt-in; the default `wait: true` behavior is unchanged. Collecting a completed result does not repeat the restart, and a blocked or unsuccessful restart is reported explicitly. See [Optional AOS restart](AOS_RUNTIME_RESTART.md) for requirements and limitations.
 
 **OData actions need a full build.** xppc writes a package's OData resources to `bin\Dynamics.AX.<Package>.ODataExtends.runtime`, one entry per data entity, and the AOS reads the actions from it at startup. An incremental compile rewrites the entry of every entity it recompiles *without its actions*; a full build — like Visual Studio's — writes them. So when an incremental build would recompile an entity, entity extension or class that declares a `SysODataActionAttribute` action, or an entity's entry already lacks one, `build_d365fo_project` runs a full build instead and says why (`full build, switched from incremental`). A successful build whose entries still lack a declared action reports `⚠️ Build succeeded; OData actions missing`, and after an incremental build `restartAos` is withheld until a full build has written them.
 
-> Local-only — require a Windows D365FO VM; excluded from the Azure `read-only` mode.
+**A changed table, EDT or enum needs a full build.** An incremental compile recompiles only the elements whose own source changed, so code that uses a changed table, EDT or enum is not checked and the build can report 0 errors where a full build fails. When a table, table extension, EDT, EDT extension, enum or enum extension of the target model changed since its last build, `build_d365fo_project` runs a full build instead and names what changed (`full build, switched from incremental`). A model that was never built is built as asked.
+
+**Form patterns are checked after every successful build.** A pipeline build (MSBuild and Microsoft's BuildTask) compiles the whole package and rejects a form whose controls break their pattern, for example a `FieldsFieldGroups` container without `ColumnsMode` `Fill`. An incremental xppc build does not report those errors for forms it does not recompile, so `build_d365fo_project` runs the form pattern validator (the platform's own pattern definitions, the same rules as `object_patterns(domain="form", action="validate")`) over every form of the package once xppc succeeds. Errors turn the result into `❌ Compiled; form pattern errors a pipeline build rejects`, listing `AxForm/<form>: <control path>: <finding> (<rule>)`. With `FORM_PATTERN_ENFORCE=false` they are listed under `⚠️ Build succeeded; form pattern errors` and the result is not an error.
+
+> [!IMPORTANT]
+> Local-only — these tools require a Windows D365FO VM (or UDE) and are excluded from the Azure
+> `read-only` mode.
 
 | Tool | What it does | Example prompt |
 |------|--------------|----------------|
-| `build_d365fo_project` | MSBuild compilation with structured xppc diagnostics (severity, object, line, fix hints for the first errors). `bpCheck: true` appends the best-practice report to a GREEN build, saving the usual follow-up `run_bp_check`; advisory, never fails the build. `dbSync: true` runs the database sync (SyncEngine.exe) on a GREEN build — partial over the project's syncable objects, full-model when it has none; `dbSync: ["CustTable"]` syncs exactly those. Also advisory. A green build returns its diagnostics and summary rather than the raw phase-timing table | *"Build the project and show the errors"* · *"Build and sync the database"* |
+| `build_d365fo_project` | MSBuild compilation with structured xppc diagnostics (severity, object, line, fix hints for the first errors). `bpCheck: true` appends the best-practice report to a GREEN build, saving the usual follow-up `run_bp_check`; advisory, never fails the build. `dbSync: true` runs the database sync (SyncEngine.exe) on a GREEN build — partial over the project's syncable objects, full-model when it has none; `dbSync: ["CustTable"]` syncs exactly those. Also advisory. `xref: true` refreshes the cross-reference database `find_references` reads with an `xppc -xrefonly` pass over the whole model after a GREEN build (slower, so opt-in; a failure only warns). Use it when that database is empty, after a platform update, or out of date. A green build returns its diagnostics and summary rather than the raw phase-timing table | *"Build the project and show the errors"* · *"Build and sync the database"* |
 | `run_bp_check` | Microsoft Best Practices (xppbp.exe) analysis — `objects: [{objectType, objectName}]` checks several objects in one call (shared preamble once, findings grouped per object) | *"Run a BP check on my model"* · *"BP check the table, its extension class and the enum"* |
-| `run_systest_class` | Execute SysTest unit tests via `SysTestConsole.exe`, or the versioned `SysTestConsole.<version>.exe` current platforms ship, run with `/unattended` and reported per method. Reads the red-first phase off the results rather than asking for a flag: while the scaffold's `this.fail(...)` lines are still there it reports **Red phase confirmed**, and if every method passes on a class created in this session it warns that a test passing on its first run has proven nothing about its assertion. When the runner cannot start at all, it names the assembly-binding fault behind it instead of blaming the test model. On UDE, where SysTestConsole has no local AOS to run against, it runs the tests in the environment's cloud runtime the way Visual Studio does — against the code deployed there, with `testMethod` running one method alone — after `environment.dataverseUrl` is set and you sign in once in the browser | *"Run the MyServiceTest class"* |
+| `run_systest_class` | Execute SysTest unit tests via `SysTestConsole.exe`, or the versioned `SysTestConsole.<version>.exe` current platforms ship, run with `/unattended` and reported per method. Reads the red-first phase off the results rather than asking for a flag: while the scaffold's `this.fail(...)` lines are still there it reports **Red phase confirmed**, and if every method passes on a class created in this session it warns that a test passing on its first run has proven nothing about its assertion. When the runner cannot start at all, it names the assembly-binding fault behind it instead of blaming the test model. On UDE, where SysTestConsole has no local AOS to run against, it runs the tests in the environment's cloud runtime the way Visual Studio does — against the code deployed there, with `testMethod` running one method alone — after `environment.dataverseUrl` is set and you sign in once in the browser. On Windows that sign-in is kept encrypted for your user (`D365FO_DATAVERSE_TOKEN_CACHE`), so later sessions and an unattended agent renew it silently. There, `className` also takes several classes of one model, comma-separated, and sends them as one run: the environment runs one test operation at a time at about a minute each, so a model's classes one call each queue up, and one run reports a line per class plus the methods that failed | *"Run the MyServiceTest class"*, *"Run MyServiceTest, MyHelperTest and MyBatchTest"* |
 | `axdb_sql` | **Optional — published only once SQL is configured.** Read-only live SQL against AxDB on the development VM, through the bridge with Windows authentication: `contract` (strict schema and rules), `status`, `schema` (physical columns, keys, defaults), `query` (one parameterized SELECT, bounded rows, run in a transaction that is always rolled back). For debugging persisted data — data is changed through the application or X++. [Setup and policy](AXDB_SQL.md) | *"What did my posting class write to CUSTTRANS for USMF?"* |
 | `trace_d365fo` | **Optional — published only once `trace.enabled` is true.** Measures where X++ and SQL time goes with an ETW capture on the development VM, instead of timer code or CoC wrappers: `contract`, `start` (`mode: auto` — the agent reproduces the scenario itself, e.g. through a browser extension; `mode: manual` — the user does it in the client while the capture runs), `stop`, `status`, `analyze` (runs the bridge binary in its own process: per-thread method enter/exit pairing, exclusive/inclusive time, SQL time by statement and by caller, statements repeated in loops, row fetch; never parameter values) and `delete`. Captures stop by themselves at a time and size limit. Without a folder, or without space on it, `start` lists the drives and the chosen folder is remembered. [Setup and accuracy](TRACE.md) | *"Trace the BOM calculation batch for a minute and tell me where the time goes"* |
+| `tfvc` | **Optional — published only once `tfvc.enabled` is true.** Team Foundation Version Control for a local workspace on the VM: `contract`, `status` (pending and detected changes), `add`, `delete`, `undo`, `diff` (also against older versions), `history` and `view` (a file's changesets and its content at a version), `checkin` (comment required, dry run by default; links work items and resolves them to the state Visual Studio would, via the REST API) and `workitem`, plus `tfignore` (a suggested `.tfignore`, never written). Every path must be inside the active model, its descriptor, the active project folder or a configured extra folder — never the PackagesLocalDirectory root. [Setup](TFVC.md) | *"Check in my changes for work item 1234 and resolve it"* |
 | `update_symbol_index` | Re-index file(s) changed **outside** this server, without a restart — `d365fo_file` create/modify already refresh the index themselves, so no follow-up call is needed after a write | *"I edited that table in Visual Studio — re-index it"* |
 
 ## ✅ Quality & Grounding (2)
@@ -186,14 +222,16 @@ Two things shared by `create` and `modify`:
 | Tool | What it does | When it runs |
 |------|--------------|--------------|
 | `prepare` | `mode="change"` — one call before extending: signature + existing CoC wrappers + eligibility + strategy + **grounding token** · `mode="create"` — one call before creating: collision check + naming + EDT/label suggestions + property defaults + **grounding token** · `mode="test"` — one call before writing a SysTest: the target's methods worth covering with their real signatures, the test classes that already cover it, whether the model references `TestEssentials`, the ready-made scaffold call and the red-first order + **grounding token**. It also picks the test's SHAPE — class, table, `coc`, `event-handler`, `service` or `report-dp` — and reduces an extension name to the object it extends, because a CoC wrapper is transparent to a test and one that names the `_Extension` class passes with `next` never reached | automatically, before modifications / new objects / a test |
-| `validate_code` | `mode="both"` — runs both checks below in ONE call and merges them; prefer it, since both are wanted before every write · `mode="references"` — proves every type/field/method/label in generated code against the index (anti-hallucination gate) · `mode="syntax"` — offline BP validator, < 50 ms: 40 static rules (deprecated APIs, CoC correctness, select and transaction anti-patterns, C#-isms that cannot compile in X++, SSRS report wiring) plus 4 XML property rules mined from standard models. `codeType` picks the dialect: `xpp` (default), `xml-table`, `xml-report`, `xml-any` | automatically, after generation |
+| `validate_code` | `mode="both"` — runs both checks below in ONE call and merges them; prefer it, since both are wanted before every write · `mode="references"` — proves every type/field/method/label in generated code against the index (anti-hallucination gate) · `mode="syntax"` — offline BP validator, < 50 ms: static rules (deprecated APIs, CoC correctness, select and transaction anti-patterns, C#-isms that cannot compile in X++, SSRS report wiring) plus XML property rules mined from standard models — the full roster is in [ARCHITECTURE.md § Quality gates](ARCHITECTURE.md#quality-gates--the-grounding-chain). `codeType` picks the dialect: `xpp` (default), `xml-table`, `xml-report`, `xml-any` | automatically, after generation |
 
+> [!IMPORTANT]
 > **Grounding enforcement:** `prepare` issues a SHA-256 provenance token (30-min TTL) **bound to the object it was issued for**. When enforcement is on (`behavior.groundingEnforce` in the config, env `GROUNDING_ENFORCE=true`):
 > - extension patterns in `generate_object(mode="pattern")` and extension objectTypes in `d365fo_file(action="create"/"modify")` require a valid token for the target object, and
 > - X++ source passed to `d365fo_file(action="create"/"modify")` is run through `validate_code(mode="references")` — the write is rejected while any identifier cannot be proven against the index.
 >
 > This ensures generated code is grounded in your actual codebase, not AI training data.
->
+
+> [!WARNING]
 > **Hybrid deployment note:** grounding tokens live in the issuing process's memory by default. In `write-only` mode (local companion) `prepare` is not exposed and in-memory tokens issued by the read-only/Azure instance cannot be validated locally, so `GROUNDING_ENFORCE=true` is **ignored** there (with a startup warning) — otherwise the agent would loop forever between the two servers. To enforce grounding end-to-end in a hybrid deployment, set the same `GROUNDING_SECRET` on **both** instances: tokens are then HMAC-signed and the companion validates them statelessly.
 
 ---
@@ -206,7 +244,8 @@ And **5 workspace resources** (read-only JSON for clients that consume MCP resou
 
 ---
 
-## Tips
+## 💡 Tips
+
 - **Describe goals, not tools.** The instruction files route requests automatically — *"add a priority field to CustTable and show it on the form"* triggers the whole chain.
 - **Let the gates work.** `FORM_PATTERN_ENFORCE` (default on) rejects structurally invalid form writes, and `GROUNDING_ENFORCE` (default **off** — see [CONFIGURATION.md](CONFIGURATION.md)) rejects writes that were never grounded in a `prepare` call. Turn grounding enforcement on once your workflow reliably calls `prepare` first; that's the feature, not friction.
 - **Verify after writing.** `verify_d365fo_project` confirms disk + project registration in one call.

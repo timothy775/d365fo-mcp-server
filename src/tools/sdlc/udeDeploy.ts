@@ -16,12 +16,11 @@
  * The library does not always throw when the deployment fails — an upload error ends in a status
  * line and a normal return — so success is read from the status lines (classifyDeployOutcome).
  */
-import { execFile, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { appendFile, lstat, mkdtemp, readdir, rmdir, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import { getConfigManager } from '../../utils/configManager.js';
 import {
   type DataverseAuthSettings,
@@ -31,9 +30,9 @@ import {
 } from '../../utils/dataverseAuth.js';
 import { withOperationLock } from '../../utils/operationLocks.js';
 import type { ProgressReporter } from '../../utils/progressReporter.js';
+import { extensionFolders, parseVswhereOutput, visualStudioInstallations } from '../../utils/visualStudio.js';
+import { decideSyncScope, recordDeploy, recordSyncedDeploy } from './udeSyncScope.js';
 import { UDE_DEPLOY_LOADER, UDE_DEPLOY_POWERSHELL } from './udeDeployPowerShell.js';
-
-const execFileAsync = promisify(execFile);
 
 /** A full sync took ~20 min for a tiny model; past this the child is stopped. */
 const DEPLOY_TIMEOUT_MS = 60 * 60_000;
@@ -138,56 +137,13 @@ export async function signInForDeploy(dataverse: DataverseAuthSettings): Promise
 
 // ── locating things ─────────────────────────────────────────────────────────
 
-/** Installation folders from `vswhere -property installationPath`, one per line. */
-export function parseVswhereOutput(stdout: string): string[] {
-  return stdout.split(/\r?\n/).map(l => l.trim()).filter(l => /^[A-Za-z]:\\/.test(l));
-}
+export { parseVswhereOutput };
 
-/**
- * Visual Studio installation folders: every instance vswhere knows (2022, 2026, previews, any
- * edition), else the standard paths. Power Platform Tools may be in any of them.
- */
-async function visualStudioInstallations(): Promise<string[]> {
-  const programFilesX86 = process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)';
-  const vswhere = path.join(programFilesX86, 'Microsoft Visual Studio', 'Installer', 'vswhere.exe');
-  const found = new Set<string>();
-  if (existsSync(vswhere)) {
-    try {
-      const { stdout } = await execFileAsync(vswhere, ['-all', '-prerelease', '-products', '*', '-property', 'installationPath'],
-        { timeout: 15_000, windowsHide: true });
-      for (const p of parseVswhereOutput(stdout)) found.add(p);
-    } catch { /* fall back to the standard paths */ }
-  }
-  const programFiles = process.env.ProgramFiles ?? 'C:\\Program Files';
-  for (const version of ['18', '2022']) {
-    for (const edition of ['Enterprise', 'Professional', 'Community']) {
-      const p = path.join(programFiles, 'Microsoft Visual Studio', version, edition);
-      if (existsSync(p)) found.add(p);
-    }
-  }
-  return [...found];
-}
-
-/**
- * Extension folders holding Power Platform Tools' deployment library. VSIX extensions live one
- * level below Common7\IDE\Extensions, in a folder with a random name.
- */
+/** Extension folders holding Power Platform Tools' deployment library, in any Visual Studio installation. */
 export async function findPowerPlatformToolsDirs(installations?: string[]): Promise<string[]> {
-  const dirs: string[] = [];
-  for (const install of installations ?? await visualStudioInstallations()) {
-    const extensions = path.join(install, 'Common7', 'IDE', 'Extensions');
-    let entries: string[];
-    try {
-      entries = await readdir(extensions);
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
-      const dir = path.join(extensions, entry);
-      if (existsSync(path.join(dir, 'Microsoft.PowerPlatform.VSShared.Util.dll'))) dirs.push(dir);
-    }
-  }
-  return dirs;
+  return (await extensionFolders(installations ?? await visualStudioInstallations()))
+    .map(e => e.dir)
+    .filter(dir => existsSync(path.join(dir, 'Microsoft.PowerPlatform.VSShared.Util.dll')));
 }
 
 /** A single folder or file name: no path separator, drive colon or NUL, and not `.` or `..`. */
@@ -378,7 +334,10 @@ export interface DeployOptions {
   customPackagesPath: string;
   microsoftPackagesPath: string;
   dataverse: DataverseAuthSettings;
-  fullSync: boolean;
+  /** Undefined: chosen from what changed since the last synced deployment (udeSyncScope.ts). */
+  fullSync?: boolean;
+  /** Where the last-sync times are kept; a file in the user's home by default. */
+  syncStateFile?: string;
   /** Where the complete status log is written. */
   logFile: string;
   onProgress?: ProgressReporter;
@@ -393,8 +352,9 @@ export interface DeployResult {
 
 /** Deploys the package holding `modelName`; never throws — failures come back as a section. */
 export async function deployModelToUde(options: DeployOptions): Promise<DeployResult> {
-  const { modelName, dataverse, fullSync } = options;
-  const kind = fullSync ? 'Release package, full database sync' : 'Dev package, no database sync';
+  const { modelName, dataverse } = options;
+  let fullSync = options.fullSync === true;
+  let kind = '';
   const failed = (text: string): DeployResult => ({
     section: `\n\n--- Deployment (deploy) — FAILED, the build did not ---\n❌ ${text}`,
     failed: true,
@@ -427,6 +387,14 @@ export async function deployModelToUde(options: DeployOptions): Promise<DeployRe
   async function deployWithProgress(): Promise<DeployResult> {
     const pkg = await findModelPackage(options.customPackagesPath, modelName);
     if (!pkg) return failed(`No package folder in ${options.customPackagesPath} declares model ${modelName}. Nothing was deployed.`);
+    let chosen = '';
+    if (options.fullSync === undefined) {
+      const decision = await decideSyncScope(dataverse.url, path.join(options.customPackagesPath, pkg), options.syncStateFile);
+      fullSync = decision.fullSync;
+      chosen = `\nSync scope chosen from what changed: ${fullSync ? 'full database sync' : 'no database sync'}. ` +
+        `${decision.reason} Pass dbSync: true or false to decide yourself.`;
+    }
+    kind = fullSync ? 'Release package, full database sync' : 'Dev package, no database sync';
     const toolsDirs = await findPowerPlatformToolsDirs();
     if (toolsDirs.length === 0) {
       return failed('Power Platform Tools for Visual Studio was not found in any Visual Studio installation. It is a UDE ' +
@@ -493,6 +461,8 @@ export async function deployModelToUde(options: DeployOptions): Promise<DeployRe
             `Manager app of ${dataverse.url} before deploying again.\nLog: ${options.logFile}`);
         }
         const outcome = classifyDeployOutcome(lines, run.exitCode);
+        if (outcome.succeeded) await recordDeploy(dataverse.url, pkg, started, options.syncStateFile);
+        if (outcome.succeeded && fullSync) await recordSyncedDeploy(dataverse.url, pkg, started, options.syncStateFile);
         if (!outcome.succeeded) {
           const detail = run.stderr && !lines.some(l => l.type === 'error') ? `\n${run.stderr.slice(0, 2000)}` : '';
           return failed(`Deploying ${pkg} to ${dataverse.url} (${kind}) failed after ${seconds}s: ${outcome.reason}${detail}\n` +
@@ -503,6 +473,7 @@ export async function deployModelToUde(options: DeployOptions): Promise<DeployRe
             `(${kind}) in ${seconds}s${waited >= 5 ? `, after waiting ${waited}s for another deployment to this environment` : ''}. ` +
             'run_systest_class now runs against this build.' +
             (fullSync ? '' : '\nNo database sync ran: after a table, view, data entity, enum or EDT change, deploy with dbSync: true.') +
+            chosen +
             `\nLog: ${options.logFile}`,
           failed: false,
         };
